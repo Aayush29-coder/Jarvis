@@ -54,6 +54,9 @@ def default_settings() -> Dict[str, Any]:
         "user_context": "",
         "default_mode": "cloud",
         "ollama_model": "qwen3.5:4b",
+        "offline_stt_model": "base.en",
+        "offline_tts_voice": "alba",
+        "speak_offline_text_replies": False,
         "doc_search_root": str(Path.home() / "Documents"),
         "auto_open_hud": True,
         "enabled_plugins": plugins,
@@ -75,6 +78,12 @@ def _normalize_settings(raw: Any) -> Dict[str, Any]:
         base["default_mode"] = raw["default_mode"]
     if isinstance(raw.get("ollama_model"), str) and raw["ollama_model"].strip():
         base["ollama_model"] = raw["ollama_model"].strip()
+    if raw.get("offline_stt_model") in ("tiny.en", "base.en", "small.en"):
+        base["offline_stt_model"] = raw["offline_stt_model"]
+    if isinstance(raw.get("offline_tts_voice"), str) and raw["offline_tts_voice"].strip():
+        base["offline_tts_voice"] = raw["offline_tts_voice"].strip()
+    if "speak_offline_text_replies" in raw:
+        base["speak_offline_text_replies"] = bool(raw["speak_offline_text_replies"])
     if isinstance(raw.get("doc_search_root"), str) and raw["doc_search_root"].strip():
         base["doc_search_root"] = raw["doc_search_root"].strip()
     if "auto_open_hud" in raw:

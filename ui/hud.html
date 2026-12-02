@@ -698,6 +698,25 @@ html,body{
           <div class="field-label"><span>Local Documents Search Folder</span></div>
           <input id="setDocRoot" class="field-input" type="text" placeholder="Documents folder path"/>
         </div>
+        <div class="field">
+          <div class="field-label"><span>Pocket TTS Voice</span></div>
+          <div class="input-row">
+            <select id="setOfflineVoice" class="field-select"></select>
+            <button class="btn-sm" type="button" onclick="testConn('offline_voice','setOfflineVoice','saveMsg')">Test Voice</button>
+          </div>
+        </div>
+        <div class="field">
+          <div class="field-label"><span>Offline STT Model</span></div>
+          <select id="setOfflineStt" class="field-select">
+            <option value="tiny.en">tiny.en (fastest)</option>
+            <option value="base.en">base.en (balanced)</option>
+            <option value="small.en">small.en (highest accuracy)</option>
+          </select>
+        </div>
+        <div class="toggle-row">
+          <span class="toggle-name">Speak text-dock replies offline</span>
+          <label class="switch"><input type="checkbox" id="setSpeakTextReplies"/><span class="slider"></span></label>
+        </div>
       </div>
 
       <div class="tab-pane" id="paneKeys">
@@ -736,6 +755,16 @@ html,body{
             <input id="setGoogleOAuth" class="field-input" type="password" placeholder="Paste OAuth JSON or load file"/>
             <label class="btn-sm" style="cursor:pointer;">File<input type="file" accept=".json" style="display:none" onchange="loadOAuthFile(this,'setGoogleOAuth','keysTestMsg')"/></label>
             <button class="btn-sm" type="button" onclick="clearKey('google_oauth_json','keysTestMsg')">Clear</button>
+          </div>
+        </div>
+        <div class="field">
+          <div class="field-label">
+            <span>Hugging Face Token (optional — custom .wav voice cloning)</span>
+            <span id="hfTokenStatus" class="status-chip">Not configured</span>
+          </div>
+          <div class="input-row">
+            <input id="setHfToken" class="field-input" type="password" placeholder="hf_... (leave blank to keep)"/>
+            <button class="btn-sm" type="button" onclick="clearKey('hf_token','keysTestMsg')">Clear</button>
           </div>
         </div>
         <div id="keysTestMsg" class="inline-msg"></div>
@@ -1103,15 +1132,28 @@ function applySettingsResponse(data){
   qs('setOllamaCustom').value=s.ollama_model||'qwen3.5:4b';
   qs('setDocRoot').value=s.doc_search_root||'';
 
+  var voices=(data&&data.offline_voices)||['alba','marius','javert','jean','fantine','cosette','eponine','azelma'];
+  var vSel=qs('setOfflineVoice');
+  vSel.innerHTML='';
+  voices.forEach(function(v){
+    var o=document.createElement('option');o.value=v;o.textContent=v;vSel.appendChild(o);
+  });
+  vSel.value=s.offline_tts_voice||'alba';
+  qs('setOfflineStt').value=s.offline_stt_model||'base.en';
+  qs('setSpeakTextReplies').checked=Boolean(s.speak_offline_text_replies);
+
   var gOk=Boolean(data&&data.has_gemini_key);
   var goOk=Boolean(data&&data.has_google_oauth);
   var oOk=Boolean(data&&data.has_onshape_keys);
+  var hfOk=Boolean(data&&data.has_hf_token);
   qs('geminiKeyStatus').textContent=gOk?'Encrypted in DPAPI vault':'Not configured';
   qs('geminiKeyStatus').className='status-chip '+(gOk?'ok':'');
   qs('googleOAuthStatus').textContent=goOk?'Encrypted in DPAPI vault':'Not configured';
   qs('googleOAuthStatus').className='status-chip '+(goOk?'ok':'');
   qs('onshapeKeyStatus').textContent=oOk?'Encrypted in DPAPI vault':'Not configured';
   qs('onshapeKeyStatus').className='status-chip '+(oOk?'ok':'');
+  qs('hfTokenStatus').textContent=hfOk?'Encrypted in DPAPI vault':'Not configured';
+  qs('hfTokenStatus').className='status-chip '+(hfOk?'ok':'');
 
   var plugs=s.enabled_plugins||{};
   ['doc_search','procedures','cad_api','mcp_client','gestures','wake_word'].forEach(function(k){
@@ -1127,6 +1169,7 @@ function applySettingsResponse(data){
   qs('setGoogleOAuth').value='';
   qs('setOnshapeAccess').value='';
   qs('setOnshapeSecret').value='';
+  qs('setHfToken').value='';
 
   populateModelSelect(qs('wizOllamaSelect'),models,s.ollama_model||'qwen3.5:4b');
   if(data&&data.needs_setup){
@@ -1160,6 +1203,11 @@ function clearKey(kind,msgId){
     qs('setGoogleOAuth').value='';
     qs('googleOAuthStatus').textContent='Marked for removal';
     qs('googleOAuthStatus').className='status-chip';
+  } else if(kind==='hf_token'){
+    pendingClearSecrets.push('hf_token');
+    qs('setHfToken').value='';
+    qs('hfTokenStatus').textContent='Marked for removal';
+    qs('hfTokenStatus').className='status-chip';
   } else {
     pendingClearSecrets.push('onshape.access_key','onshape.secret_key');
     qs('setOnshapeAccess').value='';
@@ -1209,6 +1257,7 @@ function testConn(target,inputId,msgId){
   var body={target:target};
   if(target==='gemini')body.gemini_api_key=qs(inputId).value.trim();
   if(target==='ollama')body.ollama_model=qs(inputId).value;
+  if(target==='offline_voice')body.offline_tts_voice=qs(inputId).value;
   if(target==='onshape'){
     body.onshape_access_key=qs('setOnshapeAccess').value.trim();
     body.onshape_secret_key=qs('setOnshapeSecret').value.trim();
@@ -1242,7 +1291,7 @@ function finishSetup(){
         qs('setupModal').classList.remove('open');
         applySettingsResponse(res);
       } else {
-        setInlineMsg('wizTestMsg','Save failed.','err');
+        setInlineMsg('wizTestMsg',res.error||'Save failed.','err');
       }
     })
     .catch(function(){setInlineMsg('wizTestMsg','Failed to save setup.','err');});
@@ -1257,6 +1306,9 @@ function saveSettingsForm(){
     user_context:qs('setUserContext').value.trim(),
     default_mode:setDefaultModeVal,
     ollama_model:chosenModel,
+    offline_tts_voice:qs('setOfflineVoice').value||'alba',
+    offline_stt_model:qs('setOfflineStt').value||'base.en',
+    speak_offline_text_replies:Boolean(qs('setSpeakTextReplies').checked),
     doc_search_root:qs('setDocRoot').value.trim(),
     enabled_plugins:collectPlugins(),
     clear_secrets:pendingClearSecrets.slice()
@@ -1265,10 +1317,12 @@ function saveSettingsForm(){
   var go=qs('setGoogleOAuth').value.trim();
   var ak=qs('setOnshapeAccess').value.trim();
   var sk=qs('setOnshapeSecret').value.trim();
+  var hf=qs('setHfToken').value.trim();
   if(gk)body.gemini_api_key=gk;
   if(go)body.google_oauth_json=go;
   if(ak)body.onshape_access_key=ak;
   if(sk)body.onshape_secret_key=sk;
+  if(hf)body.hf_token=hf;
 
   setInlineMsg('saveMsg','Saving...','');
   fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
@@ -1279,7 +1333,7 @@ function saveSettingsForm(){
         setInlineMsg('saveMsg',res.restart_required?'Saved (restart to apply module changes).':'Saved.',res.restart_required?'warn':'ok');
         if(!res.restart_required)setTimeout(closeSettings,450);
       } else {
-        setInlineMsg('saveMsg','Failed to save settings.','err');
+        setInlineMsg('saveMsg',res.error||'Failed to save settings.','err');
       }
     })
     .catch(function(){setInlineMsg('saveMsg','Failed to save settings.','err');});

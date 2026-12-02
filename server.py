@@ -309,6 +309,11 @@ def create_app(jarvis) -> FastAPI:
             t0_res = await jarvis._try_tier0_procedure(txt)
             if t0_res is not None:
                 return {"ok": True, "text": txt, **t0_res}
+        if getattr(jarvis, "offline_mode", False):
+            if hasattr(jarvis, "stop_speaking"):
+                jarvis.stop_speaking()
+            reply = await jarvis._run_local_fallback(txt, reason="Offline Mode")
+            return {"ok": True, "text": txt, "reply": reply or "", "source": "local_llm"}
         await jarvis.emit(Priority.USER_WAKE, "TEXT_COMMAND", {"prompt": txt})
         return {"ok": True, "text": txt}
 
@@ -320,6 +325,13 @@ def create_app(jarvis) -> FastAPI:
             return {"ok": True, "action": act, "muted": muted}
         if act == "toggle_offline_mode":
             jarvis.offline_mode = not jarvis.offline_mode
+            try:
+                from settings_store import save_settings
+                saved = save_settings({"default_mode": "local" if jarvis.offline_mode else "cloud"})
+                if hasattr(jarvis, "settings") and isinstance(jarvis.settings, dict):
+                    jarvis.settings["default_mode"] = saved["default_mode"]
+            except Exception:
+                pass
             jarvis.log_and_broadcast(
                 "HUD",
                 "Local Ollama Offline Mode ON (0 tokens)." if jarvis.offline_mode
@@ -333,6 +345,12 @@ def create_app(jarvis) -> FastAPI:
             res = gc.stop() if gc.active else gc.start()
             return {"ok": True, "action": act, "result": res}
         if act == "wake_or_sleep":
+            if getattr(jarvis, "offline_mode", False):
+                if getattr(jarvis, "state", "ASLEEP") == "SPEAKING" and hasattr(jarvis, "stop_speaking"):
+                    jarvis.stop_speaking()
+                    return {"ok": True, "action": act, "state": "ASLEEP"}
+                await jarvis.emit(Priority.USER_WAKE, "MANUAL_WAKE", {})
+                return {"ok": True, "action": act, "state": "LISTENING_LOCAL"}
             if jarvis.live_active or jarvis.state != "ASLEEP":
                 jarvis.request_sleep()
                 return {"ok": True, "action": act, "state": "ASLEEP"}
@@ -360,78 +378,120 @@ def create_app(jarvis) -> FastAPI:
         except Exception:
             installed_models = []
 
+        offline_voices = ["alba", "marius", "javert", "jean", "fantine", "cosette", "eponine", "azelma"]
+        try:
+            from voice_offline import list_available_voices
+            offline_voices = list_available_voices()
+        except Exception:
+            pass
+
         return {
             "settings": settings,
             "needs_setup": needs_first_run_setup(),
             "installed_models": installed_models,
+            "offline_voices": offline_voices,
             "has_gemini_key": has_secret("gemini_api_key"),
             "has_google_api_key": has_secret("google_api_key"),
             "has_google_oauth": has_secret("google_oauth_json"),
             "has_onshape_keys": has_secret("onshape.access_key") and has_secret("onshape.secret_key"),
+            "has_hf_token": has_secret("hf_token"),
         }
 
     @app.post("/api/settings")
     async def update_settings(payload: Dict[str, Any]):
+        import traceback
+        from fastapi.responses import JSONResponse
+        from paths import DATA_DIR
         from secrets_manager import delete_secret, has_secret, set_json_secret, set_secret
         from settings_store import load_settings, needs_first_run_setup, save_settings
 
-        prev = load_settings()
-        clear_list = payload.get("clear_secrets") or []
-        if isinstance(clear_list, list):
-            for sname in clear_list:
-                if isinstance(sname, str) and sname.strip():
-                    delete_secret(sname.strip())
+        try:
+            prev = load_settings()
+            clear_list = payload.get("clear_secrets") or []
+            if isinstance(clear_list, list):
+                for sname in clear_list:
+                    if isinstance(sname, str) and sname.strip():
+                        delete_secret(sname.strip())
 
-        secret_map = {
-            "gemini_api_key": "gemini_api_key",
-            "google_api_key": "google_api_key",
-            "onshape_access_key": "onshape.access_key",
-            "onshape_secret_key": "onshape.secret_key",
-        }
-        for field, key_name in secret_map.items():
-            val = payload.get(field)
-            if isinstance(val, str) and val.strip():
-                set_secret(key_name, val.strip())
+            secret_map = {
+                "gemini_api_key": "gemini_api_key",
+                "google_api_key": "google_api_key",
+                "onshape_access_key": "onshape.access_key",
+                "onshape_secret_key": "onshape.secret_key",
+                "hf_token": "hf_token",
+            }
+            for field, key_name in secret_map.items():
+                val = payload.get(field)
+                if isinstance(val, str) and val.strip():
+                    set_secret(key_name, val.strip())
 
-        oauth_raw = payload.get("google_oauth_json")
-        if isinstance(oauth_raw, str) and oauth_raw.strip():
+            oauth_raw = payload.get("google_oauth_json")
+            if isinstance(oauth_raw, str) and oauth_raw.strip():
+                stripped_oauth = oauth_raw.strip()
+                if stripped_oauth.startswith("{"):
+                    try:
+                        set_json_secret("google_oauth_json", stripped_oauth)
+                    except Exception as exc:
+                        return JSONResponse(
+                            {"ok": False, "error": f"Invalid Google OAuth JSON: {exc}"},
+                            status_code=400,
+                        )
+                else:
+                    # Plain string (e.g. Google API key or App Password) -> store cleanly
+                    set_secret("google_api_key", stripped_oauth)
+            elif isinstance(oauth_raw, dict) and oauth_raw:
+                set_json_secret("google_oauth_json", oauth_raw)
+
+            token_raw = payload.get("google_token_json")
+            if isinstance(token_raw, (str, dict)) and token_raw:
+                try:
+                    set_json_secret("google_token_json", token_raw)
+                except Exception:
+                    pass
+
+            patch: Dict[str, Any] = {"setup_completed": True}
+            for k in (
+                "user_name",
+                "user_context",
+                "default_mode",
+                "ollama_model",
+                "offline_stt_model",
+                "offline_tts_voice",
+                "speak_offline_text_replies",
+                "doc_search_root",
+                "auto_open_hud",
+                "enabled_plugins",
+            ):
+                if k in payload:
+                    patch[k] = payload[k]
+
+            saved = save_settings(patch)
+            restart_required = (
+                saved.get("enabled_plugins") != prev.get("enabled_plugins")
+                or saved.get("doc_search_root") != prev.get("doc_search_root")
+            )
+            if hasattr(jarvis, "reload_runtime_settings"):
+                jarvis.reload_runtime_settings()
+
+            return {
+                "ok": True,
+                "restart_required": restart_required,
+                "needs_setup": needs_first_run_setup(),
+                "settings": saved,
+                "has_gemini_key": has_secret("gemini_api_key"),
+                "has_google_api_key": has_secret("google_api_key"),
+                "has_google_oauth": has_secret("google_oauth_json"),
+                "has_onshape_keys": has_secret("onshape.access_key") and has_secret("onshape.secret_key"),
+                "has_hf_token": has_secret("hf_token"),
+            }
+        except Exception as exc:
             try:
-                set_json_secret("google_oauth_json", oauth_raw.strip())
-            except Exception as exc:
-                return {"ok": False, "error": f"Invalid Google OAuth JSON: {exc}"}
-        elif isinstance(oauth_raw, dict) and oauth_raw:
-            set_json_secret("google_oauth_json", oauth_raw)
-
-        token_raw = payload.get("google_token_json")
-        if isinstance(token_raw, (str, dict)) and token_raw:
-            try:
-                set_json_secret("google_token_json", token_raw)
+                DATA_DIR.mkdir(parents=True, exist_ok=True)
+                with open(DATA_DIR / "hud_error.log", "a", encoding="utf-8") as f:
+                    f.write(f"\n[POST /api/settings] {exc}\n{traceback.format_exc()}")
             except Exception:
                 pass
-
-        patch: Dict[str, Any] = {"setup_completed": True}
-        for k in ("user_name", "user_context", "default_mode", "ollama_model", "doc_search_root", "auto_open_hud", "enabled_plugins"):
-            if k in payload:
-                patch[k] = payload[k]
-
-        saved = save_settings(patch)
-        restart_required = (
-            saved.get("enabled_plugins") != prev.get("enabled_plugins")
-            or saved.get("doc_search_root") != prev.get("doc_search_root")
-        )
-        if hasattr(jarvis, "reload_runtime_settings"):
-            jarvis.reload_runtime_settings()
-
-        return {
-            "ok": True,
-            "restart_required": restart_required,
-            "needs_setup": needs_first_run_setup(),
-            "settings": saved,
-            "has_gemini_key": has_secret("gemini_api_key"),
-            "has_google_api_key": has_secret("google_api_key"),
-            "has_google_oauth": has_secret("google_oauth_json"),
-            "has_onshape_keys": has_secret("onshape.access_key") and has_secret("onshape.secret_key"),
-        }
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
     @app.post("/api/settings/factory_reset")
     async def factory_reset():
@@ -458,11 +518,18 @@ def create_app(jarvis) -> FastAPI:
                 from google import genai
                 def _check():
                     c = genai.Client(api_key=cand_key)
-                    list(c.models.list(config={"page_size": 1}))
+                    c.models.get(model="gemini-3.5-flash-lite")
                 await asyncio.to_thread(_check)
                 return {"ok": True, "message": "Gemini Cloud key verified."}
             except Exception as exc:
-                return {"ok": False, "message": f"Gemini test failed: {exc}"}
+                msg = str(exc).lower()
+                if any(k in msg for k in ("400", "401", "403", "api_key_invalid", "invalid api key")):
+                    return {"ok": False, "message": "Invalid Gemini API key."}
+                if any(k in msg for k in ("429", "resource_exhausted", "quota", "rate limit")):
+                    return {"ok": False, "message": "Rate limit reached — wait 60 seconds and try again."}
+                if any(k in msg for k in ("getaddrinfo", "connect", "timeout", "network", "dns", "unreachable")):
+                    return {"ok": False, "message": "Could not reach Google API (check internet connection)."}
+                return {"ok": False, "message": "Gemini key verification failed."}
 
         if target == "ollama":
             model_name = str(payload.get("ollama_model") or "").strip()
@@ -503,6 +570,24 @@ def create_app(jarvis) -> FastAPI:
                 return {"ok": True, "message": "Onshape API credentials verified."}
             except Exception as exc:
                 return {"ok": False, "message": f"Onshape test failed: {exc}"}
+
+        if target == "offline_voice":
+            import time
+            voice = str(payload.get("offline_tts_voice") or "").strip()
+            if not voice:
+                from settings_store import load_settings
+                voice = str(load_settings().get("offline_tts_voice") or "alba")
+            try:
+                t0 = time.perf_counter()
+                tts = jarvis._get_offline_tts() if hasattr(jarvis, "_get_offline_tts") else None
+                if tts is None:
+                    from voice_offline import OfflineTTS
+                    tts = OfflineTTS()
+                await asyncio.to_thread(tts.speak, "Hi there, I'm Jarvis. My offline voice is ready.", voice)
+                dt_ms = int((time.perf_counter() - t0) * 1000)
+                return {"ok": True, "message": f"Played '{voice}' in {dt_ms}ms."}
+            except Exception as exc:
+                return {"ok": False, "message": f"Offline voice test failed: {exc}"}
 
         return {"ok": False, "message": f"Unknown test target: {target}"}
 

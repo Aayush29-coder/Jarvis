@@ -118,8 +118,11 @@ def local_chat(
     """
     settings = _load_ollama_settings(config)
     target_host = host or settings["host"]
-    target_model = model or settings["model"]
+    target_model = model or settings["model"] or DEFAULT_LOCAL_MODEL
     target_keep_alive = keep_alive or settings["keep_alive"]
+
+    if not is_ollama_available(host=target_host, timeout=2.0, config=config):
+        raise RuntimeError("Ollama service is offline. Start Ollama to use Local Mode.")
 
     messages: List[Dict[str, str]] = []
     if system and system.strip():
@@ -175,8 +178,11 @@ def local_vision_chat(
     """Send raw image bytes to local Ollama multimodal model (qwen3.5:4b) with 0 cloud tokens."""
     settings = _load_ollama_settings(config)
     target_host = host or settings["host"]
-    target_model = model or settings["model"]
+    target_model = model or settings["model"] or DEFAULT_LOCAL_MODEL
     target_keep_alive = keep_alive or settings["keep_alive"]
+
+    if not is_ollama_available(host=target_host, timeout=2.0, config=config):
+        raise RuntimeError("Ollama service is offline. Start Ollama to use Local Mode.")
 
     client = ollama.Client(host=target_host, timeout=timeout)
     full_prompt = f"{prompt.strip()} Reply concisely in plain text without markdown asterisks."
@@ -283,12 +289,16 @@ def run_local_agent(
     host: Optional[str] = None,
     config: Optional[Dict[str, Any]] = None,
     on_tool_event: Optional[Callable[[str, str, int], None]] = None,
+    voice_mode: bool = False,
 ) -> Dict[str, Any]:
     """Run a multi-turn tool-calling agent loop on local Ollama (qwen3.5:4b)."""
     settings = _load_ollama_settings(config)
     target_host = host or settings["host"]
-    target_model = model or settings["model"]
+    target_model = model or settings["model"] or DEFAULT_LOCAL_MODEL
     target_keep_alive = settings["keep_alive"]
+
+    if not is_ollama_available(host=target_host, timeout=2.0, config=config):
+        raise RuntimeError("Ollama service is offline. Start Ollama to use Local Mode.")
 
     active_tools = dict(tool_map or {})
     validated_tools: List[Callable[..., Any]] = []
@@ -317,8 +327,15 @@ def run_local_agent(
     }
 
     messages: List[Any] = []
-    if system_prompt and system_prompt.strip():
-        messages.append({"role": "system", "content": system_prompt.strip()})
+    effective_sys = (system_prompt or "").strip()
+    if voice_mode:
+        voice_hint = (
+            "Respond like a warm, natural human speaking aloud: use 1 to 3 concise "
+            "conversational sentences, natural contractions, and zero markdown, symbols, or numbered lists."
+        )
+        effective_sys = f"{effective_sys} {voice_hint}".strip()
+    if effective_sys:
+        messages.append({"role": "system", "content": effective_sys})
     messages.append({"role": "user", "content": user_text})
 
     client = ollama.Client(host=target_host, timeout=60.0)

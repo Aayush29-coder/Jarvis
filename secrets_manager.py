@@ -29,7 +29,7 @@ _LOCK = threading.Lock()
 class _DATA_BLOB(ctypes.Structure):
     _fields_ = [
         ("cbData", wintypes.DWORD),
-        ("pbData", ctypes.POINTER(ctypes.c_byte)),
+        ("pbData", ctypes.POINTER(ctypes.c_char)),
     ]
 
 
@@ -41,10 +41,10 @@ def _get_vault_path() -> Path:
 
 def _make_blob(data: bytes) -> tuple[_DATA_BLOB, ctypes.Array]:
     if not data:
-        buf = (ctypes.c_byte * 1)()
-        return _DATA_BLOB(0, buf), buf
-    buf = (ctypes.c_byte * len(data)).from_buffer_copy(data)
-    return _DATA_BLOB(len(data), buf), buf
+        buf = ctypes.create_string_buffer(1)
+        return _DATA_BLOB(0, ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), buf
+    buf = ctypes.create_string_buffer(data, len(data))
+    return _DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), buf
 
 
 def _dpapi_protect(plaintext: bytes) -> bytes:

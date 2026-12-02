@@ -156,6 +156,101 @@ class AudioSpeakerPlayer:
         self.is_playing = False
 
 
+class OfflineTTSPlayer:
+    """Zero-token local Windows SAPI TTS worker for Offline Mode / typed replies."""
+
+    def __init__(self, on_speaking_change: Optional[Callable[[bool], None]] = None):
+        self._q: queue.Queue[Optional[str]] = queue.Queue(maxsize=10)
+        self._on_speaking_change = on_speaking_change
+        self.is_speaking = False
+        self._thread = threading.Thread(target=self._worker, daemon=True, name="offline-tts")
+        self._thread.start()
+
+    @staticmethod
+    def _clean_for_speech(text: str) -> str:
+        cleaned = re.sub(r"[*`#_]+", "", text or "")
+        cleaned = cleaned.replace("•", ". ").replace("—", ", ")
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if len(cleaned) > 500:
+            cut = cleaned[:500].rsplit(".", 1)[0]
+            cleaned = (cut + ".") if len(cut) > 80 else (cleaned[:497].rsplit(" ", 1)[0] + "...")
+        return cleaned
+
+    def _worker(self):
+        voice = None
+        pythoncom = None
+        try:
+            import pythoncom as _pc
+            import win32com.client as _w32
+            pythoncom = _pc
+            pythoncom.CoInitialize()
+            voice = _w32.Dispatch("SAPI.SpVoice")
+            voice.Rate = 1
+        except Exception:
+            voice = None
+
+        pyttsx_engine = None
+        if voice is None:
+            try:
+                import pyttsx3
+                pyttsx_engine = pyttsx3.init()
+                pyttsx_engine.setProperty("rate", 185)
+            except Exception:
+                pyttsx_engine = None
+
+        try:
+            while True:
+                text = self._q.get()
+                if text is None:
+                    break
+                if not text:
+                    continue
+                self.is_speaking = True
+                if self._on_speaking_change:
+                    try:
+                        self._on_speaking_change(True)
+                    except Exception:
+                        pass
+                try:
+                    if voice is not None:
+                        voice.Speak(text, 0)
+                    elif pyttsx_engine is not None:
+                        pyttsx_engine.say(text)
+                        pyttsx_engine.runAndWait()
+                except Exception:
+                    pass
+                finally:
+                    self.is_speaking = False
+                    if self._on_speaking_change and self._q.empty():
+                        try:
+                            self._on_speaking_change(False)
+                        except Exception:
+                            pass
+        finally:
+            if pythoncom is not None:
+                try:
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+
+    def is_busy(self) -> bool:
+        return self.is_speaking or not self._q.empty()
+
+    def speak(self, text: str) -> None:
+        cleaned = self._clean_for_speech(text)
+        if not cleaned:
+            return
+        while not self._q.empty():
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+        try:
+            self._q.put_nowait(cleaned)
+        except queue.Full:
+            pass
+
+
 class JarvisCore:
     def __init__(self, config_path: Path = BASE_DIR / "config.json"):
         from secrets_manager import get_secret
@@ -197,9 +292,56 @@ class JarvisCore:
 
         out_rate = int(self.config.get("audio", {}).get("output_sample_rate", 24000))
         self.speaker = AudioSpeakerPlayer(sample_rate=out_rate)
+        self.offline_tts = OfflineTTSPlayer(on_speaking_change=self._on_offline_tts_state)
+        self._pocket_tts: Any = None
+        self._offline_stt: Any = None
 
         self.tool_registry: Dict[str, Callable] = {}
         self.tool_declarations: List[types.Tool] = []
+
+    def _get_offline_tts(self):
+        if self._pocket_tts is None:
+            from voice_offline import OfflineTTS
+            self._pocket_tts = OfflineTTS()
+        return self._pocket_tts
+
+    def _get_offline_stt(self):
+        if self._offline_stt is None:
+            from voice_offline import OfflineSTT
+            stt_model = str(self.settings.get("offline_stt_model") or "base.en")
+            self._offline_stt = OfflineSTT(model_size=stt_model)
+        return self._offline_stt
+
+    def stop_speaking(self) -> None:
+        """Immediately abort active offline TTS playback (instant barge-in)."""
+        if self._pocket_tts is not None:
+            try:
+                self._pocket_tts.stop_speaking()
+            except Exception:
+                pass
+        if hasattr(self, "speaker") and self.speaker is not None:
+            try:
+                self.speaker.flush()
+            except Exception:
+                pass
+
+    def _on_offline_tts_state(self, speaking: bool) -> None:
+        if speaking:
+            self.set_state("SPEAKING")
+        elif not self.live_active:
+            self.set_state("SETUP_REQUIRED" if self.setup_required else "ASLEEP")
+
+    def speak_offline(self, text: str) -> None:
+        """Speak a reply via Kyutai Pocket TTS (CPU streaming, 0 tokens, 0 VRAM)."""
+        if not (text or "").strip():
+            return
+        try:
+            tts = self._get_offline_tts()
+            voice = str(self.settings.get("offline_tts_voice") or "alba")
+            tts.speak_async(text, voice=voice, on_speaking_change=self._on_offline_tts_state)
+        except Exception:
+            if hasattr(self, "offline_tts") and self.offline_tts is not None:
+                self.offline_tts.speak(text)
 
     def _broadcast_async(self, payload: Dict[str, Any]):
         if not self.ws_clients and not self.telemetry_ws_clients:
@@ -226,6 +368,7 @@ class JarvisCore:
     def set_muted(self, muted: bool) -> bool:
         self.muted = bool(muted)
         if self.muted:
+            self.stop_speaking()
             while not self.mic_queue.empty():
                 try:
                     self.mic_queue.get_nowait()
@@ -383,13 +526,18 @@ class JarvisCore:
         )
         return any(k in msg for k in keywords)
 
-    async def _run_local_fallback(self, prompt: str, reason: str = "") -> Optional[str]:
-        from local_llm import is_ollama_available, run_local_agent
+    async def _run_local_fallback(
+        self,
+        prompt: str,
+        reason: str = "",
+        speak: Optional[bool] = None,
+        voice_mode: bool = False,
+    ) -> Optional[str]:
+        import traceback
+        from local_llm import run_local_agent
+        from paths import DATA_DIR
 
-        available = await asyncio.to_thread(is_ollama_available, config=self.config)
-        if not available:
-            return None
-
+        self.stop_speaking()
         why = f" ({reason})" if reason else ""
         self.log_and_broadcast("LocalFallback", f"Routing to local Ollama agent{why}...")
         self.set_state("EXECUTING")
@@ -428,6 +576,7 @@ class JarvisCore:
                 max_steps=5,
                 config=self.config,
                 on_tool_event=_on_tool_event,
+                voice_mode=voice_mode,
             )
             tools_used = agent_res.get("tools_used") or []
             if tools_used and all(t.get("status") == "ok" for t in tools_used):
@@ -439,12 +588,69 @@ class JarvisCore:
                         pass
                 threading.Thread(target=_bg_record, daemon=True, name="proc-record").start()
             reply = (agent_res.get("reply") or "").strip()
+            should_speak = bool(self.settings.get("speak_offline_text_replies", False)) if speak is None else bool(speak)
             if reply:
                 self.log_and_broadcast("LocalBrain", reply)
+                if should_speak:
+                    self.speak_offline(reply)
             return reply
         except Exception as exc:
-            self.log_and_broadcast("LocalFallback", f"Local Ollama agent failed: {exc}")
+            try:
+                DATA_DIR.mkdir(parents=True, exist_ok=True)
+                with open(DATA_DIR / "hud_error.log", "a", encoding="utf-8") as f:
+                    f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Offline agent error: {exc}\n{traceback.format_exc()}")
+            except Exception:
+                pass
+            low = str(exc).lower()
+            if any(k in low for k in ("offline", "not reachable", "connection", "refused")):
+                friendly = "Ollama is not running — launch Ollama and try again."
+            elif any(k in low for k in ("memory", "ram", "oom", "allocate")):
+                friendly = "Not enough free RAM to load model — close heavy apps and retry."
+            elif "timed out" in low or "timeout" in low:
+                friendly = "Local Ollama timed out — try a shorter prompt or retry."
+            elif "not found" in low or "404" in low:
+                friendly = "Local model not found in Ollama — check your model in Settings."
+            else:
+                friendly = f"Local Ollama error: {exc}"
+            self.log_and_broadcast("LocalFallback", friendly)
+            if speak:
+                self.speak_offline(friendly)
+            return friendly
+        finally:
+            tts_busy = bool(self._pocket_tts and self._pocket_tts.is_speaking) or self.offline_tts.is_busy()
+            if not tts_busy:
+                self.set_state("SETUP_REQUIRED" if self.setup_required else "ASLEEP")
+
+    async def _run_offline_voice_turn(self) -> Optional[str]:
+        """Full 100% offline voice turn: faster-whisper STT -> Tier-0/Ollama -> Pocket TTS."""
+        self.stop_speaking()
+        self.set_state("LISTENING")
+        self.log_and_broadcast("VoiceLocal", "Listening (Local)...")
+        stt_model = str(self.settings.get("offline_stt_model") or "base.en")
+        try:
+            stt = self._get_offline_stt()
+            transcript = await asyncio.to_thread(stt.listen_and_transcribe, model_size=stt_model)
+        except Exception as exc:
+            self.log_and_broadcast("VoiceLocal", f"Offline STT failed: {exc}")
+            self.set_state("SETUP_REQUIRED" if self.setup_required else "ASLEEP")
             return None
+
+        transcript = (transcript or "").strip()
+        if not transcript:
+            self.set_state("SETUP_REQUIRED" if self.setup_required else "ASLEEP")
+            return None
+
+        self.log_and_broadcast("UserText", transcript)
+        t0_res = await self._try_tier0_procedure(transcript, speak=True)
+        if t0_res is not None:
+            return str(t0_res.get("reply") or "")
+
+        return await self._run_local_fallback(
+            transcript,
+            reason="Offline Voice",
+            speak=True,
+            voice_mode=True,
+        )
 
     async def _send_session_text(self, session, text: str):
         self.last_activity = time.monotonic()
@@ -784,7 +990,7 @@ class JarvisCore:
             except Exception as _exc:
                 self.log_and_broadcast("Memory", f"consolidate_session_memory launch failed: {_exc}")
 
-    async def _try_tier0_procedure(self, prompt: str) -> Optional[Dict[str, Any]]:
+    async def _try_tier0_procedure(self, prompt: str, speak: Optional[bool] = None) -> Optional[Dict[str, Any]]:
         try:
             from procedures import try_execute_procedure
         except Exception:
@@ -805,8 +1011,11 @@ class JarvisCore:
                 "duration_ms": dt_ms,
             })
             reply = (res.get("reply") or "").strip()
+            should_speak = bool(self.settings.get("speak_offline_text_replies", False)) if speak is None else bool(speak)
             if reply:
                 self.log_and_broadcast("LocalBrain", reply)
+                if not self.live_active and should_speak:
+                    self.speak_offline(reply)
         return res
 
     async def event_loop(self):
@@ -851,9 +1060,11 @@ class JarvisCore:
                 continue
 
             if ev_type in ("WAKE_WORD", "MANUAL_WAKE", "TEXT_COMMAND"):
-                if self.offline_mode and ev_type == "TEXT_COMMAND":
-                    await self._run_local_fallback(payload.get("prompt", ""), reason="Offline Mode")
-                    self.set_state("ASLEEP")
+                if self.offline_mode:
+                    if ev_type == "TEXT_COMMAND":
+                        await self._run_local_fallback(payload.get("prompt", ""), reason="Offline Mode")
+                    else:
+                        await self._run_offline_voice_turn()
                     continue
                 if not self.live_active:
                     init_prompt = payload.get("prompt")
