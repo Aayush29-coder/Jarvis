@@ -1,0 +1,103 @@
+"""Shared pytest isolation fixtures for Jarvis smoke tests."""
+
+from pathlib import Path
+import sys
+
+import pytest
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+
+@pytest.fixture(autouse=True)
+def isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Redirect ALL data paths and cached module singletons to an isolated tmp_path."""
+    data_dir = tmp_path / "jarvis_data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    log_dir = data_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("JARVIS_DATA_DIR", str(data_dir))
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    import paths
+
+    monkeypatch.setattr(paths, "DATA_DIR", data_dir)
+    monkeypatch.setattr(paths, "DB_PATH", data_dir / "jarvis_memory.db")
+    monkeypatch.setattr(paths, "CHROMA_DIR", data_dir / "chroma_db")
+    monkeypatch.setattr(paths, "MEMORY_JSON", data_dir / "memory.json")
+    monkeypatch.setattr(paths, "MACROS_JSON", data_dir / "macros.json")
+    monkeypatch.setattr(paths, "CHROME_PROFILE_DIR", data_dir / "chrome_profile")
+    monkeypatch.setattr(paths, "LOG_DIR", log_dir)
+
+    assert paths.DATA_DIR.resolve().is_relative_to(tmp_path.resolve()), (
+        f"paths.DATA_DIR ({paths.DATA_DIR}) is not isolated inside {tmp_path}"
+    )
+
+    # Patch settings_store & secrets_manager cached constants
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "DATA_DIR", data_dir, raising=False)
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", data_dir / "settings.json")
+
+    import secrets_manager
+
+    monkeypatch.setattr(secrets_manager, "DATA_DIR", data_dir, raising=False)
+
+    # Reset memory.py DB/Chroma state if already imported
+    if "memory" in sys.modules:
+        import memory
+
+        old_conn = getattr(memory._tls, "conn", None)
+        if old_conn is not None:
+            try:
+                old_conn.close()
+            except Exception:
+                pass
+        memory._tls.conn = None
+        monkeypatch.setattr(memory, "DATA_DIR", data_dir)
+        monkeypatch.setattr(memory, "_DB_PATH", data_dir / "jarvis_memory.db")
+        monkeypatch.setattr(memory, "_CHROMA_DIR", data_dir / "chroma_db")
+        monkeypatch.setattr(memory, "_MEMORY_JSON", data_dir / "memory.json")
+        monkeypatch.setattr(memory, "_DB_READY", False)
+        monkeypatch.setattr(memory, "_chroma_client", None)
+        monkeypatch.setattr(memory, "_chroma_ef", None)
+        monkeypatch.setattr(memory, "_chroma_collection", None)
+
+    # Reset procedures.py DB/Chroma state if already imported
+    if "procedures" in sys.modules:
+        import procedures
+
+        old_pconn = getattr(procedures._TLS, "conn", None)
+        if old_pconn is not None:
+            try:
+                old_pconn.close()
+            except Exception:
+                pass
+        procedures._TLS.conn = None
+        monkeypatch.setattr(procedures, "DATA_DIR", data_dir)
+        monkeypatch.setattr(procedures, "DB_PATH", data_dir / "jarvis_memory.db")
+        monkeypatch.setattr(procedures, "_PROC_COLLECTION", None)
+        monkeypatch.setattr(procedures, "_INITIALIZED", False)
+
+    if "mcp_client" in sys.modules:
+        import mcp_client
+
+        monkeypatch.setattr(mcp_client, "DATA_DIR", data_dir)
+        monkeypatch.setattr(mcp_client, "MCP_SERVERS_PATH", data_dir / "mcp_servers.json")
+
+    yield data_dir
+
+    # Clean up thread-local SQLite handles before tmp_path teardown on Windows
+    for mod_name, tls_attr in (("memory", "_tls"), ("procedures", "_TLS")):
+        if mod_name in sys.modules:
+            mod = sys.modules[mod_name]
+            tls_obj = getattr(mod, tls_attr, None)
+            conn = getattr(tls_obj, "conn", None) if tls_obj else None
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                tls_obj.conn = None
