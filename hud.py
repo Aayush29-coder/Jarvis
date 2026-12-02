@@ -96,9 +96,15 @@ def main() -> None:
     core_proc = None
     try:
         if not _probe_hud():
+            if getattr(sys, "frozen", False):
+                backend_cmd = [sys.executable]
+                backend_cwd = str(Path(sys.executable).resolve().parent)
+            else:
+                backend_cmd = [_get_python_exe(), "-u", str(APP_DIR / "main.py")]
+                backend_cwd = str(APP_DIR)
             core_proc = subprocess.Popen(
-                [_get_python_exe(), "-u", str(APP_DIR / "main.py")],
-                cwd=str(APP_DIR),
+                backend_cmd,
+                cwd=backend_cwd,
                 creationflags=CREATE_NO_WINDOW,
             )
             # Poll http://127.0.0.1:8000/hud up to 10s (0.25s interval)
@@ -140,10 +146,10 @@ def main() -> None:
         webview.start()
     except Exception:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        err_log = DATA_DIR / "hud_error.log"
-        with open(err_log, "a", encoding="utf-8") as f:
-            f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] HUD crash:\n")
-            f.write(traceback.format_exc())
+        tb = traceback.format_exc()
+        for fname in ("hud_error.log", "crash.log"):
+            with open(DATA_DIR / fname, "a", encoding="utf-8") as f:
+                f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] HUD crash:\n{tb}")
     finally:
         if core_proc and core_proc.poll() is None:
             core_proc.terminate()

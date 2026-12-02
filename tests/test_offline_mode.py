@@ -71,3 +71,44 @@ def test_list_open_taskbar_apps_returns_string() -> None:
     res = actions.list_open_taskbar_apps()
     assert isinstance(res, str)
     assert len(res) > 0
+
+
+def test_battery_power_profile_scaling(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+    import psutil
+    import telemetry
+
+    # Unplugged laptop -> battery eco profile
+    monkeypatch.setattr(
+        psutil,
+        "sensors_battery",
+        lambda: types.SimpleNamespace(percent=62.0, power_plugged=False),
+    )
+    assert telemetry.is_on_battery() is True
+    bat_prof = telemetry.get_local_power_profile()
+    assert bat_prof["mode"] == "battery"
+    assert bat_prof["vision_max_px"] == 768
+    assert bat_prof["vision_num_predict"] == 120
+    assert bat_prof["num_ctx"] == 3072
+    assert bat_prof["keep_alive"] == "2m"
+
+    # Plugged laptop -> full AC profile
+    monkeypatch.setattr(
+        psutil,
+        "sensors_battery",
+        lambda: types.SimpleNamespace(percent=80.0, power_plugged=True),
+    )
+    assert telemetry.is_on_battery() is False
+    ac_prof = telemetry.get_local_power_profile()
+    assert ac_prof["mode"] == "ac"
+    assert ac_prof["vision_max_px"] == 1024
+    assert ac_prof["vision_num_predict"] == 220
+
+    # Desktop PC (sensors_battery() -> None) -> full AC profile
+    monkeypatch.setattr(psutil, "sensors_battery", lambda: None)
+    assert telemetry.is_on_battery() is False
+    desk_prof = telemetry.get_local_power_profile()
+    assert desk_prof["mode"] == "ac"
+    assert desk_prof["vision_max_px"] == 1024
+    assert desk_prof["vision_num_predict"] == 220
+

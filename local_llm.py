@@ -172,6 +172,8 @@ def local_vision_chat(
     model: Optional[str] = None,
     host: Optional[str] = None,
     keep_alive: Optional[str] = None,
+    num_ctx: Optional[int] = None,
+    num_predict: Optional[int] = None,
     timeout: float = 60.0,
     config: Optional[Dict[str, Any]] = None,
 ) -> str:
@@ -179,7 +181,17 @@ def local_vision_chat(
     settings = _load_ollama_settings(config)
     target_host = host or settings["host"]
     target_model = model or settings["model"] or DEFAULT_LOCAL_MODEL
-    target_keep_alive = keep_alive or settings["keep_alive"]
+
+    profile = {"num_ctx": 4096, "vision_num_predict": 220, "keep_alive": settings["keep_alive"]}
+    try:
+        from telemetry import get_local_power_profile
+        profile = get_local_power_profile()
+    except Exception:
+        pass
+
+    target_keep_alive = keep_alive or str(profile.get("keep_alive") or settings["keep_alive"])
+    eff_ctx = int(num_ctx if num_ctx is not None else profile.get("num_ctx", 4096))
+    eff_predict = int(num_predict if num_predict is not None else profile.get("vision_num_predict", 220))
 
     if not is_ollama_available(host=target_host, timeout=2.0, config=config):
         raise RuntimeError("Ollama service is offline. Start Ollama to use Local Mode.")
@@ -190,7 +202,7 @@ def local_vision_chat(
         "model": target_model,
         "messages": [{"role": "user", "content": full_prompt, "images": [image_bytes]}],
         "think": False,
-        "options": {"num_ctx": 4096, "num_predict": 220, "temperature": 0.1},
+        "options": {"num_ctx": eff_ctx, "num_predict": eff_predict, "temperature": 0.1},
         "keep_alive": target_keep_alive,
     }
     try:
@@ -320,11 +332,6 @@ def run_local_agent(
         validated_tools.append(tfn)
 
     tools_list = validated_tools if validated_tools else None
-    options = {
-        "num_ctx": 4096,
-        "temperature": 0.2,
-        "presence_penalty": 0.0,
-    }
 
     messages: List[Any] = []
     effective_sys = (system_prompt or "").strip()
@@ -343,12 +350,25 @@ def run_local_agent(
     last_reply = ""
 
     for _ in range(max(1, int(max_steps))):
+        profile = {"num_ctx": 4096, "agent_num_predict": 320, "keep_alive": target_keep_alive}
+        try:
+            from telemetry import get_local_power_profile
+            profile = get_local_power_profile()
+        except Exception:
+            pass
+        options = {
+            "num_ctx": int(profile.get("num_ctx", 4096)),
+            "num_predict": int(profile.get("agent_num_predict", 320)),
+            "temperature": 0.2,
+            "presence_penalty": 0.0,
+        }
+        turn_keep_alive = str(profile.get("keep_alive") or target_keep_alive)
         kwargs: Dict[str, Any] = {
             "model": target_model,
             "messages": messages,
             "think": False,
             "options": options,
-            "keep_alive": target_keep_alive,
+            "keep_alive": turn_keep_alive,
         }
         if tools_list:
             kwargs["tools"] = tools_list

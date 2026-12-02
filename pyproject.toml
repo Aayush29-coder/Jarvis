@@ -54,3 +54,7 @@ voice = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-v --tb=short"
+
+[tool.setuptools]
+packages = []
+py-modules = []

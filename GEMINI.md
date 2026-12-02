@@ -25,6 +25,7 @@
 - `telemetry.py`: Zero-token hardware (`psutil` CPU/RAM/battery, `pynvml` GPU/VRAM/temp) and live Jarvis diagnostics collector (`get_telemetry_snapshot()`).
 - `camera.py`, `comms.py`, `watchdog.py`: DirectShow laptop webcam vision, Windows `wpndatabase.db` Phone Link monitor + Gmail IMAP/SMTP, and 2-second reminder/battery daemon.
 - `tray.py`, `hud.py`, `ui/hud.html`, `status_dot.py`: System tray controller, frameless `pywebview` Live Telemetry HUD (`ui/hud.html` via `/ws/telemetry` & `/api/hud/action`), and always-on-top status dot (`ASLEEP`, `LISTENING`, `SPEAKING`, `EXECUTING`, `MUTED`).
+- `jarvis.spec` & `build_exe.ps1`: PyInstaller 6.x `--onedir` build configuration (`Jarvis.exe`, `JARVIS_DEBUG_CONSOLE=1` toggle, pre-build `pytest` gate).
 
 ## Mandatory Engineering Rules
 1. **Zero-token sleep:** Keep idle wake-word detection, watchdog polling, and hand-gesture tracking 100% local so `ASLEEP` state draws zero API tokens.

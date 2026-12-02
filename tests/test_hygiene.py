@@ -13,7 +13,7 @@ _FORBIDDEN_PATTERNS = [
     ("hardcoded_gpu_spec", re.compile(r"(?i)\bRTX\s*3050\b")),
 ]
 
-_SKIP_DIRS = {"tests", ".venv", "venv", ".git", "__pycache__", "chroma_db", "chrome_profile", "models", ".agents", "scratch"}
+_SKIP_DIRS = {"tests", ".venv", "venv", ".git", "__pycache__", "chroma_db", "chrome_profile", "models", ".agents", "scratch", "build", "dist"}
 _SKIP_FILES = {"config.json", "memory.json", "macros.json", "settings.json", "mcp_servers.json"}
 
 

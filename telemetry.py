@@ -119,6 +119,38 @@ def _get_mcp_counts() -> Dict[str, int]:
     return {"configured": configured, "connected": connected}
 
 
+def is_on_battery() -> bool:
+    """Return True only when running unplugged on a laptop battery."""
+    try:
+        batt = psutil.sensors_battery()
+        return bool(batt is not None and batt.power_plugged is False)
+    except Exception:
+        return False
+
+
+def get_local_power_profile() -> Dict[str, Any]:
+    """Return live AC vs. battery scaling parameters for local vision and LLM."""
+    if is_on_battery():
+        return {
+            "mode": "battery",
+            "vision_max_px": 768,
+            "vision_jpeg_quality": 75,
+            "vision_num_predict": 120,
+            "agent_num_predict": 180,
+            "num_ctx": 3072,
+            "keep_alive": "2m",
+        }
+    return {
+        "mode": "ac",
+        "vision_max_px": 1024,
+        "vision_jpeg_quality": 82,
+        "vision_num_predict": 220,
+        "agent_num_predict": 320,
+        "num_ctx": 4096,
+        "keep_alive": "5m",
+    }
+
+
 def get_telemetry_snapshot(jarvis: Any = None) -> Dict[str, Any]:
     """Return a JSON-serializable hardware + Jarvis diagnostics snapshot (0 API tokens)."""
     cpu_pct = round(float(psutil.cpu_percent(interval=None)), 1)
@@ -174,8 +206,11 @@ def get_telemetry_snapshot(jarvis: Any = None) -> Dict[str, Any]:
     except Exception:
         pass
 
+    profile_mode = get_local_power_profile()["mode"]
+
     return {
         "timestamp": time.time(),
+        "power_profile": profile_mode,
         "hardware": {
             "cpu_pct": cpu_pct,
             "ram_used_gb": ram_used_gb,
@@ -188,6 +223,7 @@ def get_telemetry_snapshot(jarvis: Any = None) -> Dict[str, Any]:
             "state": state,
             "muted": muted,
             "offline_mode": offline_mode,
+            "power_profile": profile_mode,
             "active_brain": active_brain,
             "active_model": active_model,
             "ollama_loaded": ollama_ready,

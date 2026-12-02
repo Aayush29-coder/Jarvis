@@ -961,7 +961,8 @@ function applyTelemetry(d){
   if(hw.battery){
     var bp=Number(hw.battery.percent||0);
     qs('battVal').textContent=bp.toFixed(0)+'%';
-    qs('battSub').textContent=hw.battery.plugged?'Charging':'On Battery';
+    var isBatEco=(d.power_profile==='battery'||j.power_profile==='battery')&&(j.offline_mode||j.active_brain==='local');
+    qs('battSub').textContent=hw.battery.plugged?'Charging':(isBatEco?'On Battery · Eco · 768px':'On Battery');
     var bBar=qs('battBar');
     bBar.style.width=clamp(bp,0,100)+'%';
     bBar.style.background=bp<20&&!hw.battery.plugged?'#F87171':'#8A8F98';

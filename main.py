@@ -338,8 +338,14 @@ class JarvisCore:
         try:
             tts = self._get_offline_tts()
             voice = str(self.settings.get("offline_tts_voice") or "alba")
-            tts.speak_async(text, voice=voice, on_speaking_change=self._on_offline_tts_state)
-        except Exception:
+            tts.speak_async(
+                text,
+                voice=voice,
+                on_speaking_change=self._on_offline_tts_state,
+                on_error=lambda err: self.log_and_broadcast("Voice", err),
+            )
+        except Exception as exc:
+            self.log_and_broadcast("Voice", f"Offline TTS error: {exc}")
             if hasattr(self, "offline_tts") and self.offline_tts is not None:
                 self.offline_tts.speak(text)
 
@@ -588,7 +594,7 @@ class JarvisCore:
                         pass
                 threading.Thread(target=_bg_record, daemon=True, name="proc-record").start()
             reply = (agent_res.get("reply") or "").strip()
-            should_speak = bool(self.settings.get("speak_offline_text_replies", False)) if speak is None else bool(speak)
+            should_speak = bool(self.settings.get("speak_offline_text_replies", True)) if speak is None else bool(speak)
             if reply:
                 self.log_and_broadcast("LocalBrain", reply)
                 if should_speak:
@@ -1011,7 +1017,7 @@ class JarvisCore:
                 "duration_ms": dt_ms,
             })
             reply = (res.get("reply") or "").strip()
-            should_speak = bool(self.settings.get("speak_offline_text_replies", False)) if speak is None else bool(speak)
+            should_speak = bool(self.settings.get("speak_offline_text_replies", True)) if speak is None else bool(speak)
             if reply:
                 self.log_and_broadcast("LocalBrain", reply)
                 if not self.live_active and should_speak:
@@ -1071,6 +1077,14 @@ class JarvisCore:
                     await self._run_live_session(initial_prompt=init_prompt)
 
 
+def get_hud_launch_cmd() -> List[str]:
+    """Return the subprocess command to launch the HUD window in dev or frozen mode."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--hud"]
+    from paths import APP_DIR
+    return [sys.executable, str(APP_DIR / "hud.py")]
+
+
 async def main():
     jarvis = JarvisCore()
     jarvis.loop = asyncio.get_running_loop()
@@ -1101,9 +1115,10 @@ async def main():
         if existing_hud is None or existing_hud.poll() is not None:
             import subprocess
             from paths import APP_DIR
+            hud_cwd = str(Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else APP_DIR)
             jarvis.hud_proc = subprocess.Popen(
-                [sys.executable, str(APP_DIR / "hud.py")],
-                cwd=str(APP_DIR),
+                get_hud_launch_cmd(),
+                cwd=hud_cwd,
                 creationflags=0x08000000,
             )
 
@@ -1124,4 +1139,35 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    import multiprocessing
+    import traceback
+
+    multiprocessing.freeze_support()
+
+    if "--hud" in sys.argv:
+        try:
+            import hud
+            hud.main()
+        except Exception:
+            try:
+                from paths import DATA_DIR
+                DATA_DIR.mkdir(parents=True, exist_ok=True)
+                with open(DATA_DIR / "crash.log", "a", encoding="utf-8") as f:
+                    f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] HUD fatal crash:\n")
+                    f.write(traceback.format_exc())
+            except Exception:
+                pass
+        sys.exit(0)
+
+    try:
+        asyncio.run(main())
+    except Exception:
+        try:
+            from paths import DATA_DIR
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            with open(DATA_DIR / "crash.log", "a", encoding="utf-8") as f:
+                f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Main fatal crash:\n")
+                f.write(traceback.format_exc())
+        except Exception:
+            pass
+        raise

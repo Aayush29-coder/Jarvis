@@ -262,27 +262,31 @@ class OfflineTTS:
         text: str,
         voice: str = "alba",
         on_speaking_change: Optional[Callable[[bool], None]] = None,
+        on_error: Optional[Callable[[str], None]] = None,
     ) -> None:
         """Stream `text` sentence-by-sentence through Pocket TTS into sounddevice OutputStream."""
         sentences = prepare_for_speech(text)
         if not sentences:
             return
 
+        import time
+        import traceback
         import sounddevice as sd
 
         with self._synth_lock:
             self._stop_event.clear()
-            model = self._ensure_model()
-            voice_state = self._load_voice_state(voice)
-            sample_rate = int(getattr(model, "sample_rate", 24000))
-
-            self.is_speaking = True
-            if on_speaking_change:
-                try:
-                    on_speaking_change(True)
-                except Exception:
-                    pass
             try:
+                model = self._ensure_model()
+                voice_state = self._load_voice_state(voice)
+                sample_rate = int(getattr(model, "sample_rate", 24000))
+
+                self.is_speaking = True
+                if on_speaking_change:
+                    try:
+                        on_speaking_change(True)
+                    except Exception:
+                        pass
+
                 with sd.OutputStream(samplerate=sample_rate, channels=1, dtype="float32") as stream:
                     for sentence in sentences:
                         if self._stop_event.is_set():
@@ -297,6 +301,19 @@ class OfflineTTS:
                             arr = np.asarray(arr, dtype=np.float32).reshape(-1)
                             if arr.size:
                                 stream.write(arr)
+            except Exception as exc:
+                try:
+                    err_path = _data_dir() / "hud_error.log"
+                    err_path.parent.mkdir(parents=True, exist_ok=True)
+                    with open(err_path, "a", encoding="utf-8") as f:
+                        f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] OfflineTTS error: {exc}\n{traceback.format_exc()}")
+                except Exception:
+                    pass
+                if on_error:
+                    try:
+                        on_error(f"Offline TTS error: {exc}")
+                    except Exception:
+                        pass
             finally:
                 self.is_speaking = False
                 if on_speaking_change:
@@ -305,17 +322,22 @@ class OfflineTTS:
                     except Exception:
                         pass
 
+    def speak_sync(self, text: str, voice: str = "alba") -> None:
+        """Synchronously speak `text` via Pocket TTS."""
+        self.speak(text, voice=voice)
+
     def speak_async(
         self,
         text: str,
         voice: str = "alba",
         on_speaking_change: Optional[Callable[[bool], None]] = None,
+        on_error: Optional[Callable[[str], None]] = None,
     ) -> None:
         """Interrupt any current speech and stream `text` in a daemon thread."""
         self.stop_speaking()
         t = threading.Thread(
             target=self.speak,
-            args=(text, voice, on_speaking_change),
+            args=(text, voice, on_speaking_change, on_error),
             daemon=True,
             name="pocket-tts-stream",
         )

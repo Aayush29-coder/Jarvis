@@ -56,7 +56,7 @@ def default_settings() -> Dict[str, Any]:
         "ollama_model": "qwen3.5:4b",
         "offline_stt_model": "base.en",
         "offline_tts_voice": "alba",
-        "speak_offline_text_replies": False,
+        "speak_offline_text_replies": True,
         "doc_search_root": str(Path.home() / "Documents"),
         "auto_open_hud": True,
         "enabled_plugins": plugins,

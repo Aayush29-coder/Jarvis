@@ -762,10 +762,13 @@ def analyze_screen(
     )
     cfg = getattr(jarvis, "config", None) if jarvis is not None else None
 
+    from telemetry import get_local_power_profile
+    profile = get_local_power_profile()
+
     try:
-        # 1024px / q82 for local VRAM speed; 1600px / q90 for cloud
-        max_edge = 1024 if use_offline else 1600
-        qual = 82 if use_offline else 90
+        # Power-scaled local capture vs. crisp 1600px Cloud capture
+        max_edge = int(profile["vision_max_px"]) if use_offline else 1600
+        qual = int(profile["vision_jpeg_quality"]) if use_offline else 90
         img_bytes = _capture_crisp_screen_jpeg(max_width=max_edge, quality=qual)
     except Exception as exc:
         return f"Unable to capture screen right now ({exc}). Ensure the Windows desktop session is unlocked."
@@ -784,10 +787,20 @@ def analyze_screen(
             if txt:
                 return txt
         except Exception:
-            img_bytes = _capture_crisp_screen_jpeg(max_width=1024, quality=82)
+            img_bytes = _capture_crisp_screen_jpeg(
+                max_width=int(profile["vision_max_px"]),
+                quality=int(profile["vision_jpeg_quality"]),
+            )
 
     from local_llm import local_vision_chat
-    return local_vision_chat(prompt=question, image_bytes=img_bytes, config=cfg)
+    return local_vision_chat(
+        prompt=question,
+        image_bytes=img_bytes,
+        keep_alive=str(profile["keep_alive"]),
+        num_ctx=int(profile["num_ctx"]),
+        num_predict=int(profile["vision_num_predict"]),
+        config=cfg,
+    )
 
 
 def list_open_taskbar_apps() -> str:
@@ -837,66 +850,68 @@ def list_open_taskbar_apps() -> str:
         "Shell_TrayWnd",
         "Shell_SecondaryTrayWnd",
         "Windows.UI.Core.CoreWindow",
-        "NotifyIconOverflowWindow",
-        "TopLevelWindowForOverflowXamlIsland",
     }
 
     fg_hwnd = user32.GetForegroundWindow()
     entries: List[str] = []
 
     def _enum_cb(hwnd: Any, _lparam: Any) -> bool:
-        if not user32.IsWindowVisible(hwnd):
-            return True
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                return True
 
-        title_len = user32.GetWindowTextLengthW(hwnd)
-        if title_len <= 0:
-            return True
-        title_buf = ctypes.create_unicode_buffer(title_len + 1)
-        user32.GetWindowTextW(hwnd, title_buf, title_len + 1)
-        title = title_buf.value.strip()
-        if not title:
-            return True
+            title_len = user32.GetWindowTextLengthW(hwnd)
+            if title_len <= 0:
+                return True
+            title_buf = ctypes.create_unicode_buffer(title_len + 1)
+            user32.GetWindowTextW(hwnd, title_buf, title_len + 1)
+            title = title_buf.value.strip()
+            if not title:
+                return True
 
-        cls_buf = ctypes.create_unicode_buffer(256)
-        user32.GetClassNameW(hwnd, cls_buf, 256)
-        cls_name = cls_buf.value.strip()
-        if cls_name in EXCLUDED_CLASSES:
-            return True
+            cls_buf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, cls_buf, 256)
+            cls_name = cls_buf.value.strip()
+            if cls_name in EXCLUDED_CLASSES:
+                return True
 
-        cloaked = ctypes.c_int(0)
-        hr = dwmapi.DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            ctypes.byref(cloaked),
-            ctypes.sizeof(cloaked),
-        )
-        if hr == 0 and cloaked.value != 0:
-            return True
+            cloaked = ctypes.c_int(0)
+            hr = dwmapi.DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                ctypes.byref(cloaked),
+                ctypes.sizeof(cloaked),
+            )
+            if hr == 0 and cloaked.value != 0:
+                return True
 
-        ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        if ex_style & WS_EX_TOOLWINDOW:
-            return True
-        owner = user32.GetWindow(hwnd, GW_OWNER)
-        if owner and not (ex_style & WS_EX_APPWINDOW):
-            return True
+            ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            is_app_win = bool(ex_style & WS_EX_APPWINDOW)
+            if (ex_style & WS_EX_TOOLWINDOW) and not is_app_win:
+                return True
+            owner = user32.GetWindow(hwnd, GW_OWNER)
+            if owner and not is_app_win:
+                return True
 
-        pid = wintypes.DWORD(0)
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        proc_name = "unknown"
-        if pid.value:
-            try:
-                proc_name = psutil.Process(pid.value).name()
-            except Exception:
-                pass
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            proc_name = "Unknown"
+            if pid.value:
+                try:
+                    proc_name = psutil.Process(pid.value).name()
+                except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
+                    proc_name = "Unknown"
 
-        flags: List[str] = []
-        if hwnd == fg_hwnd:
-            flags.append("active")
-        if user32.IsIconic(hwnd):
-            flags.append("minimized")
-        tag = f" [{' / '.join(flags)}]" if flags else ""
-        entries.append(f"{len(entries) + 1}. {proc_name} — {title}{tag}")
-        return True
+            flags: List[str] = []
+            if hwnd == fg_hwnd:
+                flags.append("active")
+            if user32.IsIconic(hwnd):
+                flags.append("minimized")
+            tag = f" [{' / '.join(flags)}]" if flags else ""
+            entries.append(f"{len(entries) + 1}. {proc_name} — {title}{tag}")
+            return True
+        except Exception:
+            return True
 
     cb = WNDENUMPROC(_enum_cb)
     user32.EnumWindows(cb, 0)
