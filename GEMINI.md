@@ -1,0 +1,33 @@
+# JARVIS — Local Autonomous Windows Assistant
+
+## Owner & Style
+- **User Context:** Loaded dynamically at runtime from `DATA_DIR / "settings.json"` (`user_name`, `user_context`) via `settings_store.py`.
+- **Target Platform:** Windows 10/11 (Python 3.10+, optional NVIDIA GPU for local Ollama acceleration).
+- **Communication style:** Straightforward, concise, direct, and practical. Never sugarcoat or pad answers.
+- **Scope:** Strictly local Windows desktop assistant.
+
+## Module Map
+- `main.py`: FastAPI/Uvicorn orchestration (`127.0.0.1:8000`), `JarvisCore` event loop, multi-turn `gemini-3.8-live` voice session, wake greeting, dual-layer voice sleep (`go_to_sleep` + transcript regex), and real-time turn persistence.
+- `server.py`: FastAPI routes (`/hud`, `/api/hud/action`, `/api/hud/command`, `/api/settings`, `/api/settings/test`, `/ws/telemetry`).
+- `actions.py`:
+  - **Tier 0 Chrome CDP (`127.0.0.1:9222`):** `launch_jarvis_browser`, `browser_inspect_page`, and `browser_dom_action` for <30ms DOM/ShadowDOM clicks, typing, and tab control with zero screenshots.
+  - **Tier 1/2/3 Desktop UI:** Native Win32 `SendInput` mouse/Unicode keyboard driver, `quick_desktop_action`, RAM-cached Start Menu launcher, `click_ui_sequence` with 20x12 tile-grid settle detection, `list_open_taskbar_apps()`, `analyze_screen()`, and compact `execute_visual_task`.
+- `gestures.py`: Local 60 FPS MediaPipe Tasks (`HandLandmarker`) controller with One-Euro pointer smoothing, automatic CAD mode detection (Onshape, Blender, Fusion, 3D Viewer), and hardware mouse/wheel injection (0 API tokens).
+- `memory.py`: Persistent profile, daily schedule plan, reminders, `append_session_turn`, shared ChromaDB client (`get_chroma_client()`), and background `consolidate_session_memory` fact extraction.
+- `procedures.py` & `default_procedures.json`: Portable Tier-0 Procedural Memory engine (SQLite `procedures` + ChromaDB `jarvis_procedures`) for <30ms 0-token replay of safe parameterized workflows with self-healing stale fallback.
+- `audio_gate.py`: Offline `openwakeword` (`hey_jarvis`) ONNX wake detector (0 tokens while `ASLEEP`) + mic mute gate.
+- `local_llm.py`: Offline local Ollama brain (`127.0.0.1:11434`, default `qwen3.5:4b`, `keep_alive="5m"`) with `is_ollama_available()` (0.5s timeout), `local_chat()`, `local_vision_chat()`, `run_local_agent()`, `classify_intent()`, and `ask_local_brain` tool (0 API tokens).
+- `secrets_manager.py`: Windows DPAPI-encrypted binary vault (`DATA_DIR / "vault.bin"`, stdlib `ctypes` `CryptProtectData`/`CryptUnprotectData` with `CRYPTPROTECT_UI_FORBIDDEN`, `pPromptStruct=None`, atomic write, user-only ACL) exposing `get_secret()`, `set_secret()`, `delete_secret()`, `has_secret()`, `wipe_all_secrets()`, `set_json_secret()`, and `get_json_secret()`.
+- `settings_store.py`: Atomic non-secret user preferences (`DATA_DIR / "settings.json"`) with `load_settings()`, `save_settings()`, `needs_first_run_setup()`, and plugin/mode configuration.
+- `cad_api.py`: Direct Onshape REST API client (`cad.onshape.com/api`, Basic Auth via `secrets_manager`) with `parse_onshape_url()`, `list_onshape_documents()`, `list_onshape_parts()`, and `export_onshape_stl()` (saves binary mm `.stl` into `DATA_DIR / "exports"`).
+- `mcp_client.py`: Dynamic MCP client plugin (`DATA_DIR / "mcp_servers.json"`, stdio with `CREATE_NO_WINDOW` and Streamable HTTP) exposing `list_mcp_tools()` and `call_mcp_tool()`.
+- `telemetry.py`: Zero-token hardware (`psutil` CPU/RAM/battery, `pynvml` GPU/VRAM/temp) and live Jarvis diagnostics collector (`get_telemetry_snapshot()`).
+- `camera.py`, `comms.py`, `watchdog.py`: DirectShow laptop webcam vision, Windows `wpndatabase.db` Phone Link monitor + Gmail IMAP/SMTP, and 2-second reminder/battery daemon.
+- `tray.py`, `hud.py`, `ui/hud.html`, `status_dot.py`: System tray controller, frameless `pywebview` Live Telemetry HUD (`ui/hud.html` via `/ws/telemetry` & `/api/hud/action`), and always-on-top status dot (`ASLEEP`, `LISTENING`, `SPEAKING`, `EXECUTING`, `MUTED`).
+
+## Mandatory Engineering Rules
+1. **Zero-token sleep:** Keep idle wake-word detection, watchdog polling, and hand-gesture tracking 100% local so `ASLEEP` state draws zero API tokens.
+2. **Windowless Windows execution:** Always pass `creationflags=0x08000000` (`CREATE_NO_WINDOW`) on background `subprocess.Popen` / `subprocess.run` calls, keep `use_colors=False` in `uvicorn.Config`, and guard `sys.stdout`/`sys.stderr` when running under `pythonw.exe`.
+3. **Fastest-tier priority:** Never route browser interactions through full-screen vision when Tier 0 CDP (`browser_dom_action` / `smart_click_ui`) can act directly on the DOM, and never run deep UIA COM tree walks on browser executables.
+4. **Always verify edits:** Run `python -m py_compile` on every modified `.py` file before finishing a task.
+5. **No hardcoded drive paths or personal info in source code:** Never write literal drive paths or personal identifiers (names, email addresses, passwords) in any `.py` file. All paths must be resolved via `paths.py` (`APP_DIR`, `DATA_DIR`, and the named constants it exports). Secrets belong in Windows Credential Manager (`secrets_manager.py`) and user preferences belong in `DATA_DIR / "settings.json"` (`settings_store.py`).

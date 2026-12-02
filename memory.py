@@ -1,0 +1,936 @@
+"""
+memory.py — Jarvis persistent memory engine
+SQLite (crash-proof structured store) + ChromaDB (semantic vector store)
+Backward-compatible with memory.json for migration; JSON file is kept as
+a secondary backup for reminders/daily_plan via the existing watchdog path.
+"""
+
+from datetime import datetime, timedelta
+import json
+import logging
+import re
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import psutil
+from comms import fetch_wpn_notifications
+
+# ---------------------------------------------------------------------------
+# Paths  (resolved via paths.py — no hardcoded drive paths here)
+# ---------------------------------------------------------------------------
+from paths import (  # noqa: E402
+    APP_DIR,
+    CHROMA_DIR as _CHROMA_DIR,
+    DATA_DIR,
+    DB_PATH as _DB_PATH,
+    MEMORY_JSON as _MEMORY_JSON,
+)
+
+# ---------------------------------------------------------------------------
+# SQLite connection (thread-local so each thread gets its own connection)
+# ---------------------------------------------------------------------------
+_tls = threading.local()
+_DB_INIT_LOCK = threading.Lock()
+_DB_READY = False
+
+
+def _get_conn() -> sqlite3.Connection:
+    """Return a per-thread SQLite connection with WAL mode for crash safety."""
+    if not getattr(_tls, "conn", None):
+        conn = sqlite3.connect(str(_DB_PATH), check_same_thread=False, timeout=10)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.row_factory = sqlite3.Row
+        _tls.conn = conn
+    return _tls.conn
+
+
+def _init_sqlite():
+    """Create all tables and migrate memory.json on first boot."""
+    global _DB_READY
+    with _DB_INIT_LOCK:
+        if _DB_READY:
+            return
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        conn = _get_conn()
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS turns (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id  TEXT    NOT NULL,
+                timestamp   TEXT    NOT NULL,
+                user_text   TEXT    NOT NULL DEFAULT '',
+                jarvis_text TEXT    NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id);
+            CREATE INDEX IF NOT EXISTS idx_turns_ts     ON turns(timestamp);
+
+            CREATE TABLE IF NOT EXISTS facts (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                key         TEXT    NOT NULL,
+                value       TEXT    NOT NULL DEFAULT '',
+                source      TEXT    NOT NULL DEFAULT 'manual',
+                updated_at  TEXT    NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_facts_key ON facts(key);
+
+            CREATE TABLE IF NOT EXISTS reminders (
+                id                  TEXT PRIMARY KEY,
+                title               TEXT NOT NULL,
+                recurrence          TEXT NOT NULL DEFAULT 'once',
+                due_at              TEXT NOT NULL DEFAULT '',
+                time_hhmm           TEXT NOT NULL DEFAULT '',
+                triggered           INTEGER NOT NULL DEFAULT 0,
+                last_triggered_date TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS daily_plan (
+                id                  TEXT PRIMARY KEY,
+                time_slot           TEXT NOT NULL,
+                end_time            TEXT NOT NULL DEFAULT '',
+                task                TEXT NOT NULL,
+                remind              INTEGER NOT NULL DEFAULT 1,
+                last_triggered_date TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS user_profile (
+                section     TEXT NOT NULL,
+                key         TEXT NOT NULL,
+                value       TEXT NOT NULL,
+                PRIMARY KEY (section, key)
+            );
+            """
+        )
+        conn.commit()
+        _migrate_json()
+        _DB_READY = True
+
+
+def _migrate_json():
+    """One-time migration from DATA_DIR/memory.json (or APP_DIR fallback) → SQLite. Idempotent."""
+    migrated_flag = DATA_DIR / ".memory_migrated"
+    if migrated_flag.exists():
+        return
+    # Prefer DATA_DIR copy, fall back to APP_DIR sibling (old layout)
+    candidates = [_MEMORY_JSON, APP_DIR / "memory.json"]
+    mem_path = next((p for p in candidates if p.exists()), None)
+    if mem_path is None:
+        migrated_flag.touch()
+        return
+    try:
+        with open(mem_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as exc:
+        logging.warning("memory.py: could not read %s for migration: %s", mem_path, exc)
+        migrated_flag.touch()
+        return
+
+    conn = _get_conn()
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    # --- user_profile ---
+    profile = data.get("user_profile", {})
+    for section, kv in profile.items():
+        if isinstance(kv, dict):
+            for k, v in kv.items():
+                conn.execute(
+                    "INSERT OR REPLACE INTO user_profile(section, key, value) VALUES(?,?,?)",
+                    (str(section), str(k), str(v)),
+                )
+        else:
+            conn.execute(
+                "INSERT OR REPLACE INTO user_profile(section, key, value) VALUES(?,?,?)",
+                ("general", str(section), str(kv)),
+            )
+
+    # --- notes → facts ---
+    for key, val in data.get("notes", {}).items():
+        value = val.get("value", str(val)) if isinstance(val, dict) else str(val)
+        updated = val.get("updated_at", stamp) if isinstance(val, dict) else stamp
+        conn.execute(
+            "INSERT OR IGNORE INTO facts(key, value, source, updated_at) VALUES(?,?,?,?)",
+            (str(key), str(value), "note", str(updated)),
+        )
+
+    # --- auto_memories → facts ---
+    for m in data.get("auto_memories", []):
+        fact = m.get("fact", str(m)) if isinstance(m, dict) else str(m)
+        learned = m.get("learned_at", stamp) if isinstance(m, dict) else stamp
+        key = f"auto:{fact[:60]}"
+        conn.execute(
+            "INSERT OR IGNORE INTO facts(key, value, source, updated_at) VALUES(?,?,?,?)",
+            (key, fact, "auto", learned),
+        )
+
+    # --- reminders ---
+    for r in data.get("reminders", []):
+        conn.execute(
+            """INSERT OR IGNORE INTO reminders
+               (id, title, recurrence, due_at, time_hhmm, triggered, last_triggered_date)
+               VALUES(?,?,?,?,?,?,?)""",
+            (
+                str(r.get("id", f"rem_{int(time.time()*1000)%1000000}")),
+                str(r.get("title", "")),
+                str(r.get("recurrence", "once")),
+                str(r.get("due_at", "")),
+                str(r.get("time_hhmm", "")),
+                int(bool(r.get("triggered", False))),
+                str(r.get("last_triggered_date", "")),
+            ),
+        )
+
+    # --- daily_plan ---
+    for b in data.get("daily_plan", []):
+        conn.execute(
+            """INSERT OR IGNORE INTO daily_plan
+               (id, time_slot, end_time, task, remind, last_triggered_date)
+               VALUES(?,?,?,?,?,?)""",
+            (
+                str(b.get("id", f"plan_{int(time.time())%100000}")),
+                str(b.get("time", "")),
+                str(b.get("end_time", "")),
+                str(b.get("task", "")),
+                int(bool(b.get("remind", True))),
+                str(b.get("last_triggered_date", "")),
+            ),
+        )
+
+    # --- recent_sessions → turns ---
+    for sess in data.get("recent_sessions", []):
+        sid = str(sess.get("session_id", "legacy"))
+        for turn in sess.get("turns", []):
+            ts = f"{datetime.now().strftime('%Y-%m-%d')} {turn.get('time', '00:00')}"
+            conn.execute(
+                "INSERT INTO turns(session_id, timestamp, user_text, jarvis_text) VALUES(?,?,?,?)",
+                (sid, ts, str(turn.get("user", "")), str(turn.get("jarvis", ""))),
+            )
+
+    conn.commit()
+    migrated_flag.touch()
+    logging.info("memory.py: Migrated %s → SQLite successfully.", mem_path)
+
+
+# ---------------------------------------------------------------------------
+# ChromaDB singleton
+# ---------------------------------------------------------------------------
+_chroma_client = None
+_chroma_ef = None
+_chroma_collection = None
+_chroma_lock = threading.Lock()
+
+
+def get_chroma_client():
+    """Return shared (PersistentClient, DefaultEmbeddingFunction, threading.Lock)."""
+    global _chroma_client, _chroma_ef
+    if _chroma_client is not None and _chroma_ef is not None:
+        return _chroma_client, _chroma_ef, _chroma_lock
+    with _chroma_lock:
+        if _chroma_client is None or _chroma_ef is None:
+            import chromadb
+            from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
+
+            _CHROMA_DIR.mkdir(parents=True, exist_ok=True)
+            _chroma_client = chromadb.PersistentClient(path=str(_CHROMA_DIR))
+            _chroma_ef = DefaultEmbeddingFunction()
+    return _chroma_client, _chroma_ef, _chroma_lock
+
+
+def _get_chroma():
+    """Lazy-init ChromaDB PersistentClient with the local all-MiniLM-L6-v2 ONNX embedder (0 API tokens)."""
+    global _chroma_collection
+    if _chroma_collection is not None:
+        return _chroma_collection
+    try:
+        client, ef, lock = get_chroma_client()
+        with lock:
+            if _chroma_collection is None:
+                _chroma_collection = client.get_or_create_collection(
+                    name="jarvis_memories",
+                    embedding_function=ef,
+                    metadata={"hnsw:space": "cosine"},
+                )
+    except Exception as exc:
+        logging.error("ChromaDB init failed: %s", exc)
+        _chroma_collection = None
+    return _chroma_collection
+
+
+# ---------------------------------------------------------------------------
+# Boot init (called once at import time)
+# ---------------------------------------------------------------------------
+_init_sqlite()
+# Lazy: ChromaDB initializes on first use to avoid slowing startup
+
+
+# ===========================================================================
+# PUBLIC API
+# ===========================================================================
+
+def append_session_turn(
+    mem_path: Path,  # kept for call-site compatibility; unused (SQLite path is fixed)
+    session_id: str,
+    user_text: str,
+    jarvis_text: str,
+):
+    """Immediately commit a conversation turn to SQLite AND upsert into ChromaDB."""
+    u = (user_text or "").strip()
+    j = (jarvis_text or "").strip()
+    if not u and not j:
+        return
+
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = _get_conn()
+    cur = conn.execute(
+        "INSERT INTO turns(session_id, timestamp, user_text, jarvis_text) VALUES(?,?,?,?)",
+        (session_id, ts, u[:800], j[:800]),
+    )
+    conn.commit()
+    turn_id = cur.lastrowid
+
+    # Upsert into ChromaDB (non-blocking on failure)
+    try:
+        col = _get_chroma()
+        if col is not None:
+            doc = f"User: {u} | Jarvis: {j}"
+            col.upsert(
+                ids=[f"turn_{turn_id}"],
+                documents=[doc],
+                metadatas=[{"session_id": session_id, "timestamp": ts, "type": "turn"}],
+            )
+    except Exception as exc:
+        logging.warning("ChromaDB upsert failed: %s", exc)
+
+
+def load_user_context_prompt(mem_path: Path) -> str:
+    """Build the system-prompt memory block from SQLite (profile, reminders, plan, facts, last 6 turns)."""
+    conn = _get_conn()
+    sections: List[str] = []
+
+    # --- user_profile ---
+    rows = conn.execute("SELECT section, key, value FROM user_profile ORDER BY section, key").fetchall()
+    if rows:
+        profile: Dict[str, Any] = {}
+        for row in rows:
+            profile.setdefault(row["section"], {})[row["key"]] = row["value"]
+        sections.append("USER PROFILE & PREFERENCES:\n" + json.dumps(profile, ensure_ascii=False))
+
+    # --- active reminders ---
+    active_rems = conn.execute(
+        "SELECT * FROM reminders WHERE recurrence='daily' OR triggered=0"
+    ).fetchall()
+    if active_rems:
+        rems_list = [dict(r) for r in active_rems]
+        sections.append("ACTIVE REMINDERS:\n" + json.dumps(rems_list, ensure_ascii=False))
+
+    # --- daily_plan ---
+    plan_rows = conn.execute(
+        "SELECT id, time_slot, end_time, task, remind, last_triggered_date FROM daily_plan ORDER BY time_slot"
+    ).fetchall()
+    if plan_rows:
+        plan_list = [
+            {
+                "time": r["time_slot"],
+                "end_time": r["end_time"],
+                "task": r["task"],
+                "remind": bool(r["remind"]),
+            }
+            for r in plan_rows
+        ]
+        sections.append("USER DAILY SCHEDULE PLAN:\n" + json.dumps(plan_list, ensure_ascii=False))
+
+    # --- top 20 saved facts ---
+    fact_rows = conn.execute(
+        "SELECT key, value, source, updated_at FROM facts ORDER BY updated_at DESC LIMIT 20"
+    ).fetchall()
+    if fact_rows:
+        facts_dict = {r["key"]: r["value"] for r in fact_rows}
+        sections.append("SAVED FACTS & NOTES:\n" + json.dumps(facts_dict, ensure_ascii=False))
+
+    # --- last 6 conversation turns ---
+    turn_rows = conn.execute(
+        "SELECT timestamp, user_text, jarvis_text FROM turns ORDER BY id DESC LIMIT 6"
+    ).fetchall()
+    if turn_rows:
+        turn_lines = []
+        for r in reversed(turn_rows):
+            if r["user_text"]:
+                turn_lines.append(f"[{r['timestamp']}] User: {r['user_text']}")
+            if r["jarvis_text"]:
+                turn_lines.append(f"[{r['timestamp']}] Jarvis: {r['jarvis_text']}")
+        sections.append("RECENT CONVERSATION (last 6 turns):\n" + "\n".join(turn_lines))
+
+    return "\n\n".join(sections)
+
+
+def check_due_reminders(mem_path: Path) -> List[str]:
+    """Called by watchdog every 2s. Returns alert strings for due reminders/plan blocks."""
+    now = datetime.now()
+    today_str = now.strftime("%Y-%m-%d")
+    now_hhmm = now.strftime("%H:%M")
+    conn = _get_conn()
+    alerts: List[str] = []
+
+    # Once reminders
+    rows = conn.execute(
+        "SELECT id, title, due_at, recurrence FROM reminders WHERE triggered=0 AND recurrence!='daily'"
+    ).fetchall()
+    for row in rows:
+        try:
+            due_dt = datetime.strptime(row["due_at"], "%Y-%m-%d %H:%M")
+            if now >= due_dt:
+                conn.execute("UPDATE reminders SET triggered=1 WHERE id=?", (row["id"],))
+                alerts.append(f"Reminder ({due_dt.strftime('%I:%M %p')}): {row['title']}")
+        except Exception:
+            pass
+
+    # Daily reminders
+    daily_rows = conn.execute(
+        "SELECT id, title, time_hhmm, last_triggered_date FROM reminders WHERE recurrence='daily'"
+    ).fetchall()
+    for row in daily_rows:
+        if row["time_hhmm"] == now_hhmm and row["last_triggered_date"] != today_str:
+            conn.execute(
+                "UPDATE reminders SET last_triggered_date=? WHERE id=?",
+                (today_str, row["id"]),
+            )
+            alerts.append(f"Daily reminder ({row['time_hhmm']}): {row['title']}")
+
+    # Daily plan blocks
+    plan_rows = conn.execute(
+        "SELECT id, task, time_slot, end_time, last_triggered_date FROM daily_plan WHERE remind=1"
+    ).fetchall()
+    for row in plan_rows:
+        if row["time_slot"] == now_hhmm and row["last_triggered_date"] != today_str:
+            conn.execute(
+                "UPDATE daily_plan SET last_triggered_date=? WHERE id=?",
+                (today_str, row["id"]),
+            )
+            end_str = f" until {row['end_time']}" if row["end_time"] else ""
+            alerts.append(f"Daily Plan ({row['time_slot']}{end_str}): {row['task']}")
+
+    if alerts:
+        conn.commit()
+
+    # Keep memory.json reminders in sync for backward compat (watchdog reads mem_path)
+    _sync_reminders_to_json(mem_path)
+    return alerts
+
+
+def _sync_reminders_to_json(mem_path: Path):
+    """Write active reminders + daily_plan back to memory.json so watchdog stays happy."""
+    try:
+        conn = _get_conn()
+        rems = [dict(r) for r in conn.execute("SELECT * FROM reminders").fetchall()]
+        plan = [
+            {
+                "id": r["id"],
+                "time": r["time_slot"],
+                "end_time": r["end_time"],
+                "task": r["task"],
+                "remind": bool(r["remind"]),
+                "last_triggered_date": r["last_triggered_date"],
+            }
+            for r in conn.execute("SELECT * FROM daily_plan ORDER BY time_slot").fetchall()
+        ]
+        # Load existing JSON (preserve other keys like user_profile for old code)
+        try:
+            with open(mem_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+        data["reminders"] = rems
+        data["daily_plan"] = plan
+        mem_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(mem_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+    except Exception as exc:
+        logging.warning("_sync_reminders_to_json failed: %s", exc)
+
+
+def consolidate_session_memory(jarvis, mem_path: Path, session_id: str):
+    """Background worker on session sleep: extract facts via LLM and store in SQLite + ChromaDB."""
+    use_offline = bool(getattr(jarvis, "offline_mode", False)) or not (
+        getattr(jarvis, "api_key_ready", False) and getattr(jarvis, "client", None) is not None
+    )
+
+    conn = _get_conn()
+    rows = conn.execute(
+        "SELECT user_text, jarvis_text FROM turns WHERE session_id=? ORDER BY id",
+        (session_id,),
+    ).fetchall()
+    if not rows:
+        return
+
+    dialogue_lines = []
+    for r in rows:
+        if r["user_text"]:
+            dialogue_lines.append(f"User: {r['user_text']}")
+        if r["jarvis_text"]:
+            dialogue_lines.append(f"Jarvis: {r['jarvis_text']}")
+    dialogue_blob = "\n".join(dialogue_lines).strip()
+    if len(dialogue_blob) < 12:
+        return
+
+    existing = [
+        r["value"]
+        for r in conn.execute(
+            "SELECT value FROM facts WHERE source='auto' ORDER BY updated_at DESC LIMIT 25"
+        ).fetchall()
+    ]
+
+    try:
+        prompt = (
+            "Analyze this conversation between the user and his desktop assistant Jarvis.\n"
+            "1. Write a 1-sentence 'summary' of what happened or was discussed.\n"
+            "2. Extract any NEW persistent facts, preferences, study updates, plans, or decisions the user mentioned "
+            "(even if he did NOT say 'remember'). Skip trivial greetings or one-off commands like 'open new tab'.\n"
+            f"Already known facts (do not duplicate): {json.dumps(existing, ensure_ascii=False)}\n\n"
+            f"CONVERSATION:\n{dialogue_blob}\n\n"
+            'Return ONLY JSON: {"summary": "string", "new_facts": ["fact 1", "fact 2"]}'
+        )
+
+        raw_text = ""
+        if not use_offline:
+            try:
+                from google.genai import types
+                resp = jarvis.client.models.generate_content(
+                    model="gemini-3.5-flash-lite",
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        max_output_tokens=220,
+                    ),
+                )
+                raw_text = resp.text or ""
+            except Exception:
+                use_offline = True
+
+        if use_offline:
+            from local_llm import is_ollama_available, local_chat
+            if not is_ollama_available(config=getattr(jarvis, "config", None)):
+                return
+            res = local_chat(
+                prompt=prompt,
+                system="Extract JSON facts concisely. Return ONLY valid JSON.",
+                config=getattr(jarvis, "config", None),
+            )
+            raw_text = res.get("content", "") if isinstance(res, dict) else str(res)
+
+        parsed = json.loads(raw_text or "{}")
+        if not isinstance(parsed, dict):
+            return
+
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+        new_facts: List[str] = parsed.get("new_facts") or []
+        added = 0
+        col = _get_chroma()
+
+        for raw_f in new_facts:
+            clean_f = str(raw_f).strip()
+            if not clean_f:
+                continue
+            key = f"auto:{clean_f[:60]}"
+            conn.execute(
+                "INSERT OR REPLACE INTO facts(key, value, source, updated_at) VALUES(?,?,?,?)",
+                (key, clean_f, "auto", stamp),
+            )
+            # Also index fact in ChromaDB
+            if col is not None:
+                try:
+                    col.upsert(
+                        ids=[f"fact_{key}"],
+                        documents=[clean_f],
+                        metadatas=[{"source": "auto", "timestamp": stamp, "type": "fact"}],
+                    )
+                except Exception as exc:
+                    logging.warning("ChromaDB fact upsert failed: %s", exc)
+            added += 1
+
+        conn.commit()
+        summary = str(parsed.get("summary", "")).strip()[:240]
+        if summary:
+            # Store summary as a turn fact
+            conn.execute(
+                "INSERT OR REPLACE INTO facts(key, value, source, updated_at) VALUES(?,?,?,?)",
+                (f"summary:{session_id}", summary, "summary", stamp),
+            )
+            conn.commit()
+
+        if added:
+            jarvis.log_and_broadcast("Memory", f"Auto-saved {added} new fact(s) from session.")
+
+    except Exception as exc:
+        jarvis.log_and_broadcast("Memory", f"consolidate_session_memory error: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Reminder date parser (unchanged)
+# ---------------------------------------------------------------------------
+
+def _parse_reminder_datetime(trigger_time: str, recurrence: str = "once") -> datetime:
+    """Parses 'in 15 minutes', '9:30 PM', '21:30', 'tomorrow 08:00', or 'YYYY-MM-DD HH:MM'."""
+    now = datetime.now()
+    raw = trigger_time.strip().lower()
+
+    rel_match = re.search(r"(?:in|after)\s+(\d+(?:\.\d+)?)\s*(sec|second|min|minute|hr|hour)s?", raw)
+    if rel_match:
+        val = float(rel_match.group(1))
+        unit = rel_match.group(2)
+        if unit.startswith("sec"):
+            return now + timedelta(seconds=val)
+        if unit.startswith("min"):
+            return now + timedelta(minutes=val)
+        return now + timedelta(hours=val)
+
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %I:%M %p", "%Y-%m-%d %I:%M%p"):
+        try:
+            return datetime.strptime(trigger_time.strip(), fmt)
+        except ValueError:
+            pass
+
+    day_offset = 1 if "tomorrow" in raw else 0
+    time_part = raw.replace("tomorrow", "").replace("today", "").replace("at", "").strip()
+
+    parsed_t = None
+    for fmt in ("%H:%M", "%I:%M %p", "%I:%M%p", "%I %p", "%I%p"):
+        try:
+            parsed_t = datetime.strptime(time_part.upper(), fmt).time()
+            break
+        except ValueError:
+            continue
+
+    if parsed_t is None:
+        raise ValueError(
+            f"Could not understand time '{trigger_time}'. Use formats like '21:30', '9:30 PM', 'in 20 minutes', or '2026-11-22 21:30'."
+        )
+
+    candidate = datetime.combine(now.date() + timedelta(days=day_offset), parsed_t)
+    if day_offset == 0 and recurrence == "once" and candidate <= now:
+        candidate += timedelta(days=1)
+    return candidate
+
+
+# ===========================================================================
+# MODULE-LEVEL RECALL / FORGET  (also exposed as tools via register_tools)
+# ===========================================================================
+
+def recall_notes(query: str = "") -> Dict[str, Any]:
+    """Recalls past notes, facts, and conversation turns via semantic (ChromaDB) + keyword (SQLite) search.
+    Call this whenever the user asks about anything discussed in earlier sessions.
+    """
+    conn = _get_conn()
+
+    # No query → return full profile + recent facts
+    if not query.strip():
+        profile_rows = conn.execute("SELECT section, key, value FROM user_profile").fetchall()
+        profile: Dict[str, Any] = {}
+        for r in profile_rows:
+            profile.setdefault(r["section"], {})[r["key"]] = r["value"]
+        fact_rows = conn.execute(
+            "SELECT key, value, source, updated_at FROM facts ORDER BY updated_at DESC LIMIT 30"
+        ).fetchall()
+        facts = {r["key"]: r["value"] for r in fact_rows}
+        return {"user_profile": profile, "count": len(facts), "facts": facts}
+
+    q = query.strip()
+    results: Dict[str, Any] = {"query": q, "semantic": [], "keyword": []}
+
+    # 1. ChromaDB semantic search (top 5, filtered by distance metric)
+    col = _get_chroma()
+    if col is not None:
+        try:
+            meta = getattr(col, "metadata", None) or {}
+            space = str(meta.get("hnsw:space", "")).lower()
+            max_dist = 0.45 if space == "cosine" else 1.05
+
+            res = col.query(query_texts=[q], n_results=5)
+            docs = res.get("documents", [[]])[0]
+            metas = res.get("metadatas", [[]])[0]
+            dists = res.get("distances", [[]])[0]
+            filtered = []
+            for d, m, dist in zip(docs, metas, dists):
+                if float(dist) > max_dist:
+                    continue
+                txt = (d or "").strip()
+                if not txt or txt.startswith("User:  | Jarvis: "):
+                    # Keep only if Jarvis reply is substantive (> 20 chars)
+                    jarvis_part = txt.split("| Jarvis:", 1)[-1].strip() if "| Jarvis:" in txt else txt
+                    if len(jarvis_part) < 20:
+                        continue
+                filtered.append({"text": d, "meta": m, "distance": round(dist, 4)})
+            results["semantic"] = filtered
+        except Exception as exc:
+            results["semantic_error"] = str(exc)
+
+    # 2. SQLite keyword search across turns + facts
+    like = f"%{q}%"
+    turn_rows = conn.execute(
+        "SELECT session_id, timestamp, user_text, jarvis_text FROM turns "
+        "WHERE user_text LIKE ? OR jarvis_text LIKE ? ORDER BY id DESC LIMIT 10",
+        (like, like),
+    ).fetchall()
+    fact_rows = conn.execute(
+        "SELECT key, value, source, updated_at FROM facts "
+        "WHERE key LIKE ? OR value LIKE ? ORDER BY updated_at DESC LIMIT 10",
+        (like, like),
+    ).fetchall()
+    results["keyword"] = {
+        "turns": [dict(r) for r in turn_rows],
+        "facts": [dict(r) for r in fact_rows],
+    }
+
+    return results
+
+
+def forget_memory(query: str) -> Dict[str, Any]:
+    """Removes notes/facts matching a keyword from persistent memory."""
+    q = query.strip().lower()
+    if not q:
+        return {"error": "Provide a keyword to forget."}
+    conn = _get_conn()
+    before_facts = conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
+    conn.execute("DELETE FROM facts WHERE LOWER(key) LIKE ? OR LOWER(value) LIKE ?", (f"%{q}%", f"%{q}%"))
+    conn.commit()
+    after_facts = conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
+    # Also remove from ChromaDB by filtering (best effort)
+    col = _get_chroma()
+    if col is not None:
+        try:
+            res = col.query(query_texts=[query], n_results=20)
+            ids_to_delete = [
+                id_
+                for id_, doc in zip(res.get("ids", [[]])[0], res.get("documents", [[]])[0])
+                if q in doc.lower()
+            ]
+            if ids_to_delete:
+                col.delete(ids=ids_to_delete)
+        except Exception as exc:
+            logging.warning("ChromaDB forget: %s", exc)
+    return {"status": "forgotten", "removed_facts": before_facts - after_facts}
+
+
+
+
+def register_tools(jarvis) -> List:
+    from paths import MEMORY_JSON as _default_mem
+    mem_path = Path(jarvis.config.get("paths", {}).get("memory_file") or str(_default_mem))
+    wpn_path = jarvis.config.get("watchdog", {}).get(
+        "wpn_db_path",
+        r"%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db",
+    )
+
+    def get_current_datetime() -> Dict[str, Any]:
+        """Returns the exact current local date, day of week, and 24-hour / 12-hour time."""
+        now = datetime.now()
+        return {
+            "date": now.strftime("%Y-%m-%d"),
+            "day": now.strftime("%A"),
+            "time_24h": now.strftime("%H:%M:%S"),
+            "time_12h": now.strftime("%I:%M %p"),
+        }
+
+    def set_reminder(title: str, trigger_time: str, recurrence: str = "once") -> Dict[str, Any]:
+        """Schedules a time-triggered voice reminder (e.g., '21:30', '9:30 PM', 'in 15 minutes', 'tomorrow 08:00')."""
+        rec = "daily" if recurrence.strip().lower() == "daily" else "once"
+        try:
+            due_dt = _parse_reminder_datetime(trigger_time, recurrence=rec)
+        except ValueError as exc:
+            return {"error": str(exc)}
+
+        rem_id = f"rem_{int(time.time() * 1000) % 1000000}"
+        conn = _get_conn()
+        conn.execute(
+            """INSERT OR REPLACE INTO reminders
+               (id, title, recurrence, due_at, time_hhmm, triggered, last_triggered_date)
+               VALUES(?,?,?,?,?,0,'')""",
+            (rem_id, title.strip(), rec, due_dt.strftime("%Y-%m-%d %H:%M"), due_dt.strftime("%H:%M")),
+        )
+        conn.commit()
+        _sync_reminders_to_json(mem_path)
+        return {
+            "status": "reminder_set",
+            "id": rem_id,
+            "title": title.strip(),
+            "scheduled_for": due_dt.strftime("%Y-%m-%d %H:%M") if rec == "once" else f"Daily at {due_dt.strftime('%H:%M')}",
+            "recurrence": rec,
+        }
+
+    def manage_daily_plan(
+        action: str = "get",
+        time_slot: str = "",
+        end_time: str = "",
+        task: str = "",
+        remind_at_start: bool = True,
+    ) -> Dict[str, Any]:
+        """Views ('get'), adds/updates ('set'), or removes ('delete') blocks in the daily schedule plan."""
+        act = action.strip().lower()
+        conn = _get_conn()
+
+        if act == "get":
+            rows = conn.execute(
+                "SELECT id, time_slot, end_time, task, remind, last_triggered_date FROM daily_plan ORDER BY time_slot"
+            ).fetchall()
+            plan = [dict(r) for r in rows]
+            return {"count": len(plan), "daily_plan": plan}
+
+        norm_start = ""
+        if time_slot.strip():
+            dt = _parse_reminder_datetime(time_slot.strip(), recurrence="daily")
+            norm_start = dt.strftime("%H:%M")
+
+        norm_end = ""
+        if end_time.strip():
+            dt_end = _parse_reminder_datetime(end_time.strip(), recurrence="daily")
+            norm_end = dt_end.strftime("%H:%M")
+
+        if act == "delete":
+            q = (norm_start or time_slot or task).strip().lower()
+            before = conn.execute("SELECT COUNT(*) FROM daily_plan").fetchone()[0]
+            conn.execute(
+                "DELETE FROM daily_plan WHERE LOWER(time_slot)=? OR LOWER(task) LIKE ?",
+                (q, f"%{q}%"),
+            )
+            conn.commit()
+            after = conn.execute("SELECT COUNT(*) FROM daily_plan").fetchone()[0]
+            _sync_reminders_to_json(mem_path)
+            return {"status": "deleted", "removed": before - after}
+
+        if act == "set":
+            if not norm_start or not task.strip():
+                return {"error": "Provide both time_slot and task to update the daily plan."}
+            existing = conn.execute(
+                "SELECT id FROM daily_plan WHERE time_slot=?", (norm_start,)
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    "UPDATE daily_plan SET task=?, end_time=?, remind=?, last_triggered_date='' WHERE time_slot=?",
+                    (task.strip(), norm_end, int(remind_at_start), norm_start),
+                )
+            else:
+                plan_id = f"plan_{int(time.time()) % 100000}"
+                conn.execute(
+                    "INSERT INTO daily_plan(id, time_slot, end_time, task, remind, last_triggered_date) VALUES(?,?,?,?,?,'')",
+                    (plan_id, norm_start, norm_end, task.strip(), int(remind_at_start)),
+                )
+            conn.commit()
+            _sync_reminders_to_json(mem_path)
+            rows = conn.execute(
+                "SELECT id, time_slot, end_time, task, remind FROM daily_plan ORDER BY time_slot"
+            ).fetchall()
+            return {"status": "plan_updated", "daily_plan": [dict(r) for r in rows]}
+
+        return {"error": f"Unknown action '{action}'. Use 'get', 'set', or 'delete'."}
+
+    def list_or_delete_reminders(action: str = "list", keyword_or_id: str = "") -> Dict[str, Any]:
+        """Lists active reminders ('list') or deletes one by ID or keyword ('delete')."""
+        act = action.strip().lower()
+        conn = _get_conn()
+
+        if act == "list":
+            rows = conn.execute(
+                "SELECT * FROM reminders WHERE recurrence='daily' OR triggered=0"
+            ).fetchall()
+            return {"count": len(rows), "reminders": [dict(r) for r in rows]}
+
+        if act == "delete":
+            q = keyword_or_id.strip().lower()
+            if not q:
+                return {"error": "Provide keyword_or_id to delete a reminder."}
+            before = conn.execute("SELECT COUNT(*) FROM reminders").fetchone()[0]
+            conn.execute(
+                "DELETE FROM reminders WHERE LOWER(id)=? OR LOWER(title) LIKE ?",
+                (q, f"%{q}%"),
+            )
+            conn.commit()
+            after = conn.execute("SELECT COUNT(*) FROM reminders").fetchone()[0]
+            _sync_reminders_to_json(mem_path)
+            return {"status": "deleted", "removed": before - after}
+
+        return {"error": "action must be 'list' or 'delete'."}
+
+    def remember_note(key: str, value: str) -> Dict[str, Any]:
+        """Saves a persistent note, Error Book entry, or preference in memory."""
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+        conn = _get_conn()
+        conn.execute(
+            "INSERT OR REPLACE INTO facts(key, value, source, updated_at) VALUES(?,?,?,?)",
+            (key.strip(), value.strip(), "note", stamp),
+        )
+        conn.commit()
+        # Index in ChromaDB
+        col = _get_chroma()
+        if col is not None:
+            try:
+                col.upsert(
+                    ids=[f"fact_{key.strip()}"],
+                    documents=[f"{key}: {value}"],
+                    metadatas=[{"source": "note", "timestamp": stamp, "type": "fact"}],
+                )
+            except Exception as exc:
+                logging.warning("ChromaDB note upsert: %s", exc)
+        return {"status": "saved", "key": key, "value": value}
+
+    def update_user_profile(section: str, key: str, value: str) -> Dict[str, Any]:
+        """Updates a permanent fact in the user's core profile."""
+        conn = _get_conn()
+        conn.execute(
+            "INSERT OR REPLACE INTO user_profile(section, key, value) VALUES(?,?,?)",
+            (section.strip(), key.strip(), value.strip()),
+        )
+        conn.commit()
+        return {"status": "profile_updated", "section": section, "key": key, "value": value}
+
+    def get_jarvis_briefing() -> Dict[str, Any]:
+        """Generates a real-time system status, battery, upcoming reminders, and recent notifications briefing."""
+        batt = psutil.sensors_battery()
+        cpu_pct = psutil.cpu_percent(interval=0.2)
+        ram_pct = psutil.virtual_memory().percent
+        recent_alerts = fetch_wpn_notifications(wpn_path, since_id=0, limit=3)
+
+        conn = _get_conn()
+        active_rems = conn.execute(
+            "SELECT title, due_at, time_hhmm, recurrence FROM reminders WHERE recurrence='daily' OR triggered=0"
+        ).fetchall()
+        rem_strs = [
+            f"{r['title']} ({'Daily ' + r['time_hhmm'] if r['recurrence'] == 'daily' else r['due_at']})"
+            for r in active_rems
+        ]
+        facts_count = conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
+        turns_count = conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0]
+
+        profile_name = conn.execute(
+            "SELECT value FROM user_profile WHERE section='identity' AND key='name'"
+        ).fetchone()
+        user_name = profile_name["value"] if profile_name else "User"
+
+        return {
+            "user_name": user_name,
+            "current_time": datetime.now().strftime("%Y-%m-%d %I:%M %p"),
+            "battery": f"{int(batt.percent)}% ({'charging' if batt.power_plugged else 'on battery'})"
+            if batt
+            else "AC power",
+            "cpu_percent": cpu_pct,
+            "ram_percent": ram_pct,
+            "upcoming_reminders": rem_strs,
+            "recent_phone_notifications": [
+                f"{n['source']} - {n['sender']}: {n['message']}" for n in recent_alerts
+            ],
+            "saved_facts_count": facts_count,
+            "total_turns_logged": turns_count,
+        }
+
+    return [
+        get_current_datetime,
+        set_reminder,
+        manage_daily_plan,
+        list_or_delete_reminders,
+        remember_note,
+        update_user_profile,
+        recall_notes,
+        forget_memory,
+        get_jarvis_briefing,
+    ]

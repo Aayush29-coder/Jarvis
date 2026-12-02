@@ -1,0 +1,916 @@
+import asyncio
+from collections import deque
+from datetime import datetime
+from enum import IntEnum
+import importlib
+import inspect
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import sys
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Set, get_args, get_origin
+
+BASE_DIR = Path(__file__).resolve().parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+if sys.stdout is None or sys.stderr is None:
+    _boot_log = open(BASE_DIR / "jarvis_boot.log", "a", encoding="utf-8", buffering=1)
+    if sys.stdout is None:
+        sys.stdout = _boot_log
+    if sys.stderr is None:
+        sys.stderr = _boot_log
+
+from google import genai
+from google.genai import types
+import pyaudio
+import uvicorn
+
+VOICE_SLEEP_RE = re.compile(
+    r"\b(go\s+to\s+sleep|go\s+sleep|sleep\s+now|sleep\s+mode|jarvis\s+sleep|turn\s+off\s+listening)\b",
+    re.IGNORECASE,
+)
+
+
+class Priority(IntEnum):
+    CRITICAL_INTERRUPT = 1
+    USER_WAKE = 2
+    PROACTIVE_ALERT = 3
+    BACKGROUND = 4
+
+
+def _py_type_to_schema_type(annotation: Any) -> str:
+    if annotation is inspect._empty or annotation is None:
+        return "STRING"
+    origin = get_origin(annotation)
+    if origin is not None:
+        args = [a for a in get_args(annotation) if a is not type(None)]
+        if args:
+            annotation = args[0]
+    if annotation is bool:
+        return "BOOLEAN"
+    if annotation is int:
+        return "INTEGER"
+    if annotation is float:
+        return "NUMBER"
+    return "STRING"
+
+
+def _build_function_declaration(fn: Callable) -> types.FunctionDeclaration:
+    sig = inspect.signature(fn)
+    doc = (inspect.getdoc(fn) or f"Executes {fn.__name__}.").strip()
+    first_desc = doc[:500]
+
+    properties: Dict[str, types.Schema] = {}
+    required: List[str] = []
+
+    for pname, param in sig.parameters.items():
+        stype = _py_type_to_schema_type(param.annotation)
+        properties[pname] = types.Schema(type=stype)
+        if param.default is inspect._empty:
+            required.append(pname)
+
+    schema = types.Schema(
+        type="OBJECT",
+        properties=properties,
+        required=required if required else None,
+    )
+    return types.FunctionDeclaration(
+        name=fn.__name__,
+        description=first_desc,
+        parameters=schema,
+    )
+
+
+class AudioSpeakerPlayer:
+    """Plays 24kHz mono PCM16 audio streamed back from Gemini Live."""
+
+    def __init__(self, sample_rate: int = 24000):
+        self.sample_rate = sample_rate
+        self._q: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=250)
+        self._stop = threading.Event()
+        self.is_playing = False
+        self._thread = threading.Thread(target=self._worker, daemon=True)
+        self._thread.start()
+
+    def _worker(self):
+        pa = pyaudio.PyAudio()
+        stream = None
+        try:
+            stream = pa.open(
+                format=pyaudio.paInt16,
+                channels=1,
+                rate=self.sample_rate,
+                output=True,
+                frames_per_buffer=1024,
+            )
+            while not self._stop.is_set():
+                try:
+                    chunk = self._q.get(timeout=0.15)
+                except queue.Empty:
+                    self.is_playing = False
+                    continue
+                if chunk is None:
+                    break
+                self.is_playing = True
+                try:
+                    stream.write(chunk)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        finally:
+            self.is_playing = False
+            if stream is not None:
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                except Exception:
+                    pass
+            try:
+                pa.terminate()
+            except Exception:
+                pass
+
+    def is_busy(self) -> bool:
+        return self.is_playing or not self._q.empty()
+
+    def enqueue(self, pcm_bytes: bytes):
+        if not pcm_bytes:
+            return
+        try:
+            self._q.put_nowait(pcm_bytes)
+        except queue.Full:
+            pass
+
+    def flush(self):
+        while not self._q.empty():
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+        self.is_playing = False
+
+
+class JarvisCore:
+    def __init__(self, config_path: Path = BASE_DIR / "config.json"):
+        from secrets_manager import get_secret
+        from settings_store import load_settings, needs_first_run_setup
+
+        self._config_path = config_path
+        if config_path.exists():
+            with open(config_path, "r", encoding="utf-8") as f:
+                self.config: Dict[str, Any] = json.load(f)
+        else:
+            self.config = {}
+
+        self.settings: Dict[str, Any] = load_settings()
+        self.setup_required: bool = needs_first_run_setup()
+
+        api_key = get_secret("gemini_api_key").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+        self.api_key_ready = bool(api_key and "PASTE_YOUR" not in api_key)
+        self.client = genai.Client(api_key=api_key) if self.api_key_ready else None
+
+        self.state: str = "SETUP_REQUIRED" if self.setup_required else "ASLEEP"
+        self.muted: bool = False
+        self.offline_mode: bool = self.settings.get("default_mode") == "local"
+        self.live_active: bool = False
+        self.camera_live_enabled: bool = False
+        self.latest_camera_jpeg: Optional[bytes] = None
+        self.latest_camera_ts: float = 0.0
+        self.active_live_session: Any = None
+        self.last_activity: float = time.monotonic()
+        self.gesture_controller: Any = None
+
+        self.loop: Optional[asyncio.AbstractEventLoop] = None
+        self.event_queue: asyncio.PriorityQueue = asyncio.PriorityQueue()
+        self._event_seq: int = 0
+        self.mic_queue: queue.Queue[bytes] = queue.Queue(maxsize=40)
+        self.sleep_event: Optional[asyncio.Event] = None
+        self.ws_clients: Set[Any] = set()
+        self.telemetry_ws_clients: Set[Any] = set()
+        self.recent_logs: deque = deque(maxlen=150)
+
+        out_rate = int(self.config.get("audio", {}).get("output_sample_rate", 24000))
+        self.speaker = AudioSpeakerPlayer(sample_rate=out_rate)
+
+        self.tool_registry: Dict[str, Callable] = {}
+        self.tool_declarations: List[types.Tool] = []
+
+    def _broadcast_async(self, payload: Dict[str, Any]):
+        if not self.ws_clients and not self.telemetry_ws_clients:
+            return
+
+        async def _send_all():
+            for client_set in (self.ws_clients, self.telemetry_ws_clients):
+                dead = []
+                for ws in list(client_set):
+                    try:
+                        await ws.send_json(payload)
+                    except Exception:
+                        dead.append(ws)
+                for ws in dead:
+                    client_set.discard(ws)
+
+        if self.loop and self.loop.is_running():
+            self.loop.call_soon_threadsafe(lambda: asyncio.create_task(_send_all()))
+
+    def set_state(self, new_state: str):
+        self.state = new_state.upper()
+        self._broadcast_async({"type": "state", "state": self.state, "muted": self.muted})
+
+    def set_muted(self, muted: bool) -> bool:
+        self.muted = bool(muted)
+        if self.muted:
+            while not self.mic_queue.empty():
+                try:
+                    self.mic_queue.get_nowait()
+                except queue.Empty:
+                    break
+        self._broadcast_async({"type": "state", "state": self.state, "muted": self.muted})
+        self.log_and_broadcast("AudioGate", "Microphone MUTED." if self.muted else "Microphone UNMUTED.")
+        return self.muted
+
+    def toggle_muted(self) -> bool:
+        return self.set_muted(not self.muted)
+
+    def log_and_broadcast(self, source: str, message: str):
+        stamp = time.strftime("%H:%M:%S")
+        line = f"[{stamp}] [{source}] ({self.state}) {message}"
+        print(line, flush=True)
+        self.recent_logs.append(line)
+        self._broadcast_async({"type": "log", "line": line})
+
+    async def emit(self, priority: Priority, event_type: str, payload: Dict[str, Any]):
+        self._event_seq += 1
+        await self.event_queue.put((int(priority), self._event_seq, event_type, payload))
+
+    def request_sleep(self):
+        if self.sleep_event is not None and self.loop and self.loop.is_running():
+            self.loop.call_soon_threadsafe(self.sleep_event.set)
+
+    def reload_runtime_settings(self) -> Dict[str, Any]:
+        """Reload settings_store + DPAPI vault secrets and hot-apply runtime flags/client."""
+        from secrets_manager import get_secret
+        from settings_store import load_settings, needs_first_run_setup
+
+        self.settings = load_settings()
+        self.setup_required = needs_first_run_setup()
+        self.offline_mode = self.settings.get("default_mode") == "local"
+        api_key = get_secret("gemini_api_key").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+        self.api_key_ready = bool(api_key and "PASTE_YOUR" not in api_key)
+        self.client = genai.Client(api_key=api_key) if self.api_key_ready else None
+        if self.setup_required:
+            self.set_state("SETUP_REQUIRED")
+        elif self.state == "SETUP_REQUIRED":
+            self.set_state("ASLEEP")
+        return self.settings
+
+    def load_modules(self):
+        declarations: List[types.FunctionDeclaration] = []
+
+        def go_to_sleep() -> Dict[str, Any]:
+            """Puts Jarvis back to ASLEEP mode (0 API tokens) immediately when the user says 'go to sleep'."""
+            self.request_sleep()
+            return {"status": "going_to_sleep"}
+
+        self.tool_registry["go_to_sleep"] = go_to_sleep
+        declarations.append(_build_function_declaration(go_to_sleep))
+
+        enabled = self.settings.get("enabled_plugins", {})
+        optional_keys = {"gestures", "cad_api", "mcp_client", "procedures", "doc_search"}
+
+        for mod_name in ("actions", "comms", "memory", "camera", "gestures", "local_llm", "cad_api", "mcp_client", "procedures", "doc_search"):
+            if mod_name in optional_keys and not enabled.get(mod_name, True):
+                self.log_and_broadcast("Boot", f"Plugin '{mod_name}' disabled in settings (skipped).")
+                continue
+            try:
+                mod = importlib.import_module(mod_name)
+                tools = mod.register_tools(self)
+                for fn in tools:
+                    self.tool_registry[fn.__name__] = fn
+                    declarations.append(_build_function_declaration(fn))
+                self.log_and_broadcast("Boot", f"Loaded module '{mod_name}' ({len(tools)} tools).")
+            except ModuleNotFoundError as exc:
+                if mod_name == "doc_search":
+                    continue
+                self.log_and_broadcast("Boot", f"Module '{mod_name}' failed to load: {exc}")
+            except Exception as exc:
+                self.log_and_broadcast("Boot", f"Module '{mod_name}' failed to load: {exc}")
+
+        if declarations:
+            self.tool_declarations = [types.Tool(function_declarations=declarations)]
+
+    def get_offline_tool_map(self) -> Dict[str, Callable]:
+        """Return offline-safe Python tool callables (OS actions, memory, local docs, MCP)."""
+        allowed_names = {
+            # actions.py (local OS / browser / clipboard)
+            "open_app_or_url",
+            "quick_desktop_action",
+            "find_and_open_file",
+            "open_windows_setting",
+            "set_system_volume",
+            "set_screen_brightness",
+            "organize_folder",
+            "take_screen_snip",
+            "read_clipboard",
+            "write_clipboard",
+            "dictate_text",
+            "execute_app_shortcut",
+            "inspect_active_app",
+            "analyze_screen",
+            "list_open_taskbar_apps",
+            "launch_jarvis_browser",
+            "browser_inspect_page",
+            "browser_dom_action",
+            # memory.py (local SQLite / reminders / notes)
+            "get_current_datetime",
+            "set_reminder",
+            "manage_daily_plan",
+            "list_or_delete_reminders",
+            "remember_note",
+            "recall_notes",
+            "forget_memory",
+            "update_user_profile",
+            "get_jarvis_briefing",
+            # mcp_client.py (local MCP tools)
+            "list_mcp_tools",
+            "call_mcp_tool",
+        }
+        offline_map: Dict[str, Callable] = {
+            name: fn
+            for name, fn in self.tool_registry.items()
+            if name in allowed_names and callable(fn)
+        }
+        # Optional doc_search.py tools if module is present
+        try:
+            doc_mod = importlib.import_module("doc_search")
+            if hasattr(doc_mod, "register_tools"):
+                for fn in doc_mod.register_tools(self):
+                    if callable(fn):
+                        offline_map[fn.__name__] = fn
+        except Exception:
+            pass
+        return offline_map
+
+    @staticmethod
+    def _is_cloud_fallback_error(exc: Exception) -> bool:
+        if isinstance(exc, (OSError, TimeoutError, ConnectionError)):
+            return True
+        msg = str(exc).lower()
+        keywords = (
+            "429",
+            "502",
+            "503",
+            "504",
+            "resource_exhausted",
+            "rate limit",
+            "quota",
+            "timeout",
+            "timed out",
+            "connection",
+            "network",
+            "offline",
+            "unreachable",
+            "name resolution",
+            "getaddrinfo",
+            "unavailable",
+            "websocket",
+        )
+        return any(k in msg for k in keywords)
+
+    async def _run_local_fallback(self, prompt: str, reason: str = "") -> Optional[str]:
+        from local_llm import is_ollama_available, run_local_agent
+
+        available = await asyncio.to_thread(is_ollama_available, config=self.config)
+        if not available:
+            return None
+
+        why = f" ({reason})" if reason else ""
+        self.log_and_broadcast("LocalFallback", f"Routing to local Ollama agent{why}...")
+        self.set_state("EXECUTING")
+
+        def _on_tool_event(tool_name: str, status: str, duration_ms: int) -> None:
+            stamp = time.strftime("%H:%M:%S")
+            if status == "running":
+                print(f"[{stamp}] [ToolCall] ({self.state}) Executing {tool_name}() [offline]", flush=True)
+            else:
+                print(f"[{stamp}] [ToolCall] ({self.state}) {tool_name} completed in {duration_ms}ms", flush=True)
+            self._broadcast_async({
+                "type": "tool_event",
+                "tool": tool_name,
+                "status": status,
+                "duration_ms": duration_ms,
+            })
+
+        try:
+            tool_map = self.get_offline_tool_map()
+            uname = str(self.settings.get("user_name") or "").strip()
+            ucontext = str(self.settings.get("user_context") or "").strip()
+            user_line = f" USER: {uname}." if uname else ""
+            ctx_line = f" CONTEXT: {ucontext}" if ucontext else ""
+            system_prompt = (
+                "You are Jarvis, an ultra-fast autonomous local Windows assistant running offline."
+                f"{user_line}{ctx_line} "
+                "Use the available tools when needed to fulfill the user's request, then answer concisely. "
+                "ALWAYS call analyze_screen(question=...) (never browser DOM readers) when asked what is visually on screen or inside an image. "
+                "ALWAYS call list_open_taskbar_apps() (never guess from screenshots) when asked what apps or windows are open."
+            )
+            agent_res = await asyncio.to_thread(
+                run_local_agent,
+                prompt,
+                system_prompt=system_prompt,
+                tool_map=tool_map,
+                max_steps=5,
+                config=self.config,
+                on_tool_event=_on_tool_event,
+            )
+            tools_used = agent_res.get("tools_used") or []
+            if tools_used and all(t.get("status") == "ok" for t in tools_used):
+                def _bg_record():
+                    try:
+                        from procedures import record_successful_trace
+                        record_successful_trace(prompt, tools_used)
+                    except Exception:
+                        pass
+                threading.Thread(target=_bg_record, daemon=True, name="proc-record").start()
+            reply = (agent_res.get("reply") or "").strip()
+            if reply:
+                self.log_and_broadcast("LocalBrain", reply)
+            return reply
+        except Exception as exc:
+            self.log_and_broadcast("LocalFallback", f"Local Ollama agent failed: {exc}")
+            return None
+
+    async def _send_session_text(self, session, text: str):
+        self.last_activity = time.monotonic()
+        try:
+            if hasattr(session, "send_client_content"):
+                await session.send_client_content(
+                    turns=types.Content(role="user", parts=[types.Part.from_text(text=text)]),
+                    turn_complete=True,
+                )
+            else:
+                await session.send(input=text, end_of_turn=True)
+        except Exception as exc:
+            self.log_and_broadcast("LiveLoop", f"Text send warning: {exc}")
+            if self._is_cloud_fallback_error(exc):
+                await self._run_local_fallback(text, reason=str(exc))
+
+    async def _run_live_session(self, initial_prompt: Optional[str] = None):
+        if self.setup_required:
+            self.set_state("SETUP_REQUIRED")
+            return
+
+        if not self.api_key_ready or self.client is None:
+            if initial_prompt:
+                reply = await self._run_local_fallback(initial_prompt, reason="Gemini API key not configured")
+                if reply is not None:
+                    self.set_state("ASLEEP")
+                    return
+            self.set_state("ASLEEP")
+            return
+
+        from memory import append_session_turn, consolidate_session_memory, load_user_context_prompt
+
+        models_cfg = self.config.get("models", {})
+        live_model = models_cfg.get("live", "gemini-3.8-live")
+        audio_cfg = self.config.get("audio", {})
+        idle_timeout = float(audio_cfg.get("silence_timeout_sec", 25))
+        from paths import MEMORY_JSON as _default_mem
+        mem_path = Path(self.config.get("paths", {}).get("memory_file") or str(_default_mem))
+        user_memory_block = load_user_context_prompt(mem_path)
+        now_stamp = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p (24h: %H:%M)")
+        session_id = datetime.now().strftime("session_%Y%m%d_%H%M%S")
+
+        self.set_state("CONNECTING")
+        self.log_and_broadcast("LiveLoop", f"Waking up -> Connecting to {live_model}...")
+
+        uname = str(self.settings.get("user_name") or "").strip()
+        ucontext = str(self.settings.get("user_context") or "").strip()
+        user_meta = ""
+        if uname:
+            user_meta += f" USER NAME: {uname}."
+        if ucontext:
+            user_meta += f" USER CONTEXT: {ucontext}."
+
+        base_instruction = (
+            "You are Jarvis, an ultra-fast autonomous Windows assistant. "
+            f"LOCAL TIME: {now_stamp}.{user_meta} "
+            "ALWAYS speak strictly in concise, straightforward English (1 short sentence after running any tool). Never refuse a task. "
+            "FASTEST TOOL ROUTING (ALWAYS PICK THE FASTEST TIER):\n"
+            "1. BROWSER PAGES & WEBSITES: Use browser_dom_action (click/type/navigate/new_tab/switch_tab/close_tab/read_text) and browser_inspect_page FIRST (<30ms, 0 screenshots). Never call analyze_screen or execute_visual_task to read or click normal webpage elements when CDP is available.\n"
+            "2. TABS & WINDOWS ('new tab', 'close tab', 'next/previous tab', 'refresh', 'minimize', 'maximize', 'switch window'): Call quick_desktop_action immediately (<15ms).\n"
+            "3. OPEN APPS OR WEBSITES ('open Chrome', 'open YouTube', 'open Paint'): Call open_app_or_url or launch_jarvis_browser immediately.\n"
+            "4. NAMED BUTTONS & DROPDOWNS: Call click_ui_sequence or smart_click_ui immediately.\n"
+            "5. TYPE / DICTATE IN SEARCH BOX: Call dictate_text(text=..., target_field='search', press_enter=True).\n"
+            "6. COMPLEX CANVAS / UNLABELED VISUAL TASKS ONLY: Call execute_visual_task(goal=...) ONCE.\n"
+            "7. CAMERA / REMINDERS / WEB SEARCH / CALLS / HAND GESTURES: Call look_at_camera, toggle_live_camera, set_reminder, manage_daily_plan, search_internet, handle_incoming_call, toggle_hand_gestures, or set_gesture_mode directly.\n"
+            "8. SLEEP COMMAND: Whenever the user says 'go to sleep', 'go sleep', 'sleep now', 'sleep mode', or 'goodbye', immediately call go_to_sleep. Never call go_to_sleep unless asked.\n"
+            "9. MEMORY RECALL: Whenever the user asks about anything discussed, mentioned, or decided in a previous or earlier session (e.g. 'what did we discuss', 'do you remember when', 'what was that thing about', 'earlier you said'), IMMEDIATELY call recall_notes(query=<relevant keywords>) BEFORE answering. Do NOT rely on context window alone for cross-session memory.\n"
+            "10. VISUAL SCREEN & TASKBAR APPS: Whenever asked what is visually on screen, to describe an image, or read text inside an image, ALWAYS call analyze_screen(question=...) (never DOM scraping). Whenever asked what apps or windows are open, ALWAYS call list_open_taskbar_apps() instead of guessing."
+        )
+        if user_memory_block:
+            base_instruction = f"{base_instruction}\n\n{user_memory_block}"
+
+        live_cfg_kwargs: Dict[str, Any] = {
+            "response_modalities": [types.Modality.AUDIO],
+            "speech_config": types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Puck")
+                )
+            ),
+            # Always transcribe both directions so every spoken turn is saved to SQLite
+            "input_audio_transcription": types.AudioTranscriptionConfig(),
+            "output_audio_transcription": types.AudioTranscriptionConfig(),
+            "system_instruction": types.Content(parts=[types.Part.from_text(text=base_instruction)]),
+            "tools": self.tool_declarations if self.tool_declarations else None,
+        }
+        try:
+            live_config = types.LiveConnectConfig(**live_cfg_kwargs)
+        except TypeError:
+            # Older SDK versions don't support input_audio_transcription kwarg
+            fallback = {k: v for k, v in live_cfg_kwargs.items() if k != "input_audio_transcription"}
+            live_config = types.LiveConnectConfig(**fallback)
+
+        self.sleep_event = asyncio.Event()
+        self.last_activity = time.monotonic()
+        tool_running = False
+        turn_executed_steps: List[Dict[str, Any]] = []
+
+        while not self.mic_queue.empty():
+            try:
+                self.mic_queue.get_nowait()
+            except queue.Empty:
+                break
+
+        try:
+            async with self.client.aio.live.connect(model=live_model, config=live_config) as session:
+                self.active_live_session = session
+                self.live_active = True
+                self.set_state("LISTENING")
+                self.log_and_broadcast("LiveLoop", "Live voice session ONLINE.")
+
+                if initial_prompt:
+                    await self._send_session_text(session, initial_prompt)
+                else:
+                    await self._send_session_text(
+                        session,
+                        "[SYSTEM: You just woke up live. Immediately greet the user in 2 to 4 words only (for example 'Yes, listening.' or 'Online, go ahead.') so they know you are listening.]",
+                    )
+
+                async def _mic_sender():
+                    while not self.sleep_event.is_set():
+                        try:
+                            pcm = await asyncio.to_thread(self.mic_queue.get, True, 0.1)
+                        except queue.Empty:
+                            continue
+                        if not pcm or self.muted:
+                            continue
+                        try:
+                            samples = memoryview(pcm).cast("h")
+                            if samples:
+                                avg_amp = sum(abs(s) for s in samples[::8]) / max(1, len(samples[::8]))
+                                if avg_amp > 450:
+                                    self.last_activity = time.monotonic()
+                            if hasattr(session, "send_realtime_input"):
+                                await session.send_realtime_input(
+                                    audio=types.Blob(data=pcm, mime_type="audio/pcm;rate=16000")
+                                )
+                            else:
+                                await session.send(
+                                    input={"data": pcm, "mime_type": "audio/pcm;rate=16000"},
+                                    end_of_turn=False,
+                                )
+                        except Exception:
+                            break
+
+                async def _receiver():
+                    nonlocal tool_running
+                    transcript_buf: List[str] = []
+                    user_tx_buf = ""
+                    # Accumulate full user transcript per turn for saving
+                    user_tx_full: List[str] = []
+
+                    while not self.sleep_event.is_set():
+                        received_any = False
+                        async for resp in session.receive():
+                            received_any = True
+                            if self.sleep_event.is_set():
+                                break
+
+                            sc = getattr(resp, "server_content", None)
+                            if sc:
+                                if getattr(sc, "interrupted", False):
+                                    self.speaker.flush()
+                                    self.set_state("LISTENING")
+
+                                # Direct voice-sleep failsafe on user transcript
+                                in_tx = getattr(sc, "input_transcription", None)
+                                if in_tx and getattr(in_tx, "text", None):
+                                    user_tx_buf = (user_tx_buf + " " + in_tx.text)[-140:]
+                                    user_tx_full.append(in_tx.text)
+                                    self.last_activity = time.monotonic()
+                                    if VOICE_SLEEP_RE.search(user_tx_buf):
+                                        self.log_and_broadcast("VoiceCmd", "Sleep command detected -> returning to ASLEEP.")
+                                        self.request_sleep()
+                                        break
+
+                                out_tx = getattr(sc, "output_transcription", None)
+                                if out_tx and getattr(out_tx, "text", None):
+                                    transcript_buf.append(out_tx.text)
+                                    self.last_activity = time.monotonic()
+
+                                mt = getattr(sc, "model_turn", None)
+                                if mt and getattr(mt, "parts", None):
+                                    for part in mt.parts:
+                                        inline = getattr(part, "inline_data", None)
+                                        if inline and getattr(inline, "data", None):
+                                            if self.state != "SPEAKING":
+                                                self.set_state("SPEAKING")
+                                            self.speaker.enqueue(inline.data)
+                                            self.last_activity = time.monotonic()
+
+                                if getattr(sc, "turn_complete", False):
+                                    jarvis_text = "".join(transcript_buf).strip()
+                                    user_text = " ".join(user_tx_full).strip()
+                                    if jarvis_text:
+                                        self.log_and_broadcast("Jarvis", jarvis_text)
+                                    # Persist turn to SQLite + ChromaDB immediately
+                                    if user_text or jarvis_text:
+                                        try:
+                                            await asyncio.to_thread(
+                                                append_session_turn,
+                                                mem_path,
+                                                session_id,
+                                                user_text,
+                                                jarvis_text,
+                                            )
+                                        except Exception as _exc:
+                                            self.log_and_broadcast("Memory", f"Turn save failed: {_exc}")
+                                    transcript_buf.clear()
+                                    user_tx_buf = ""
+                                    user_tx_full.clear()
+                                    if user_text and turn_executed_steps:
+                                        _steps_snap = list(turn_executed_steps)
+                                        _utxt = user_text
+                                        def _bg_rec_live():
+                                            try:
+                                                from procedures import record_successful_trace
+                                                record_successful_trace(_utxt, _steps_snap)
+                                            except Exception:
+                                                pass
+                                        threading.Thread(target=_bg_rec_live, daemon=True, name="proc-record-live").start()
+                                    turn_executed_steps.clear()
+                                    if not tool_running:
+                                        self.set_state("LISTENING")
+                                    self.last_activity = time.monotonic()
+
+                            tc = getattr(resp, "tool_call", None)
+                            if tc and getattr(tc, "function_calls", None):
+                                tool_running = True
+                                self.set_state("EXECUTING")
+                                self.last_activity = time.monotonic()
+                                try:
+                                    fn_responses: List[types.FunctionResponse] = []
+
+                                    for fcall in tc.function_calls:
+                                        fname = fcall.name
+                                        fargs = dict(fcall.args or {})
+                                        fid = getattr(fcall, "id", None)
+                                        fn = self.tool_registry.get(fname)
+
+                                        t0 = time.perf_counter()
+                                        print(f"[{time.strftime('%H:%M:%S')}] [ToolCall] ({self.state}) Executing {fname}({fargs})", flush=True)
+                                        self._broadcast_async({
+                                            "type": "tool_event",
+                                            "tool": fname,
+                                            "status": "running",
+                                            "duration_ms": 0,
+                                        })
+                                        if fn is None:
+                                            result = {"error": f"Unknown tool: {fname}"}
+                                        else:
+                                            try:
+                                                result = await asyncio.to_thread(fn, **fargs)
+                                            except Exception as exc:
+                                                result = {"error": str(exc)}
+                                        dt_ms = int((time.perf_counter() - t0) * 1000)
+                                        print(f"[{time.strftime('%H:%M:%S')}] [ToolCall] ({self.state}) {fname} completed in {dt_ms}ms", flush=True)
+                                        status_str = "error" if (isinstance(result, dict) and "error" in result) else "ok"
+                                        turn_executed_steps.append({
+                                            "tool": fname,
+                                            "args": fargs,
+                                            "status": status_str,
+                                            "duration_ms": dt_ms,
+                                            "output": result,
+                                        })
+                                        self._broadcast_async({
+                                            "type": "tool_event",
+                                            "tool": fname,
+                                            "status": status_str,
+                                            "duration_ms": dt_ms,
+                                        })
+
+                                        fn_responses.append(
+                                            types.FunctionResponse(
+                                                id=fid,
+                                                name=fname,
+                                                response=result if isinstance(result, dict) else {"result": result},
+                                            )
+                                        )
+
+                                    if not self.sleep_event.is_set():
+                                        try:
+                                            await session.send_tool_response(function_responses=fn_responses)
+                                        except Exception as exc:
+                                            self.log_and_broadcast("ToolCall", f"Failed sending tool response: {exc}")
+                                finally:
+                                    tool_running = False
+                                    self.last_activity = time.monotonic()
+
+                        if not received_any:
+                            break
+
+                async def _idle_watcher():
+                    while not self.sleep_event.is_set():
+                        await asyncio.sleep(0.5)
+                        if tool_running or self.state == "SPEAKING" or self.speaker.is_busy():
+                            self.last_activity = time.monotonic()
+                            continue
+                        if (time.monotonic() - self.last_activity) >= idle_timeout:
+                            self.log_and_broadcast("LiveLoop", f"Idle for {int(idle_timeout)}s -> returning to ASLEEP.")
+                            self.sleep_event.set()
+                            break
+
+                tasks = [
+                    asyncio.create_task(_mic_sender()),
+                    asyncio.create_task(_receiver()),
+                    asyncio.create_task(_idle_watcher()),
+                ]
+                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for p in pending:
+                    p.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        except Exception as exc:
+            self.log_and_broadcast("LiveLoop", f"Session ended: {exc}")
+            if self._is_cloud_fallback_error(exc):
+                fallback_prompt = (
+                    initial_prompt
+                    or "Gemini Cloud is unreachable or rate-limited right now. Briefly inform the user that you are running in offline local mode."
+                )
+                await self._run_local_fallback(fallback_prompt, reason=str(exc))
+        finally:
+            self.live_active = False
+            self.active_live_session = None
+            self.camera_live_enabled = False
+            self.speaker.flush()
+            self.set_state("ASLEEP")
+            self.log_and_broadcast("LiveLoop", "Jarvis is ASLEEP (0 token draw). Waiting for wake trigger...")
+            # Background: extract facts from this session and store in SQLite + ChromaDB
+            try:
+                from memory import consolidate_session_memory
+                threading.Thread(
+                    target=consolidate_session_memory,
+                    args=(self, mem_path, session_id),
+                    daemon=True,
+                    name="memory-consolidate",
+                ).start()
+            except Exception as _exc:
+                self.log_and_broadcast("Memory", f"consolidate_session_memory launch failed: {_exc}")
+
+    async def _try_tier0_procedure(self, prompt: str) -> Optional[Dict[str, Any]]:
+        try:
+            from procedures import try_execute_procedure
+        except Exception:
+            return None
+
+        res = await asyncio.to_thread(
+            try_execute_procedure,
+            prompt,
+            self.tool_registry,
+            broadcast_fn=None,
+        )
+        if res is not None:
+            dt_ms = int(res.get("duration_ms", 0))
+            self._broadcast_async({
+                "type": "tool_event",
+                "tool": "procedure_cache",
+                "status": "ok",
+                "duration_ms": dt_ms,
+            })
+            reply = (res.get("reply") or "").strip()
+            if reply:
+                self.log_and_broadcast("LocalBrain", reply)
+        return res
+
+    async def event_loop(self):
+        if self.setup_required:
+            self.set_state("SETUP_REQUIRED")
+            self.log_and_broadcast("LiveLoop", "First-run setup required. Waiting for HUD onboarding...")
+        else:
+            self.log_and_broadcast("LiveLoop", "Jarvis is ASLEEP (0 token draw). Waiting for wake trigger...")
+        while True:
+            _, _, ev_type, payload = await self.event_queue.get()
+
+            if self.setup_required:
+                self.set_state("SETUP_REQUIRED")
+                continue
+
+            if ev_type == "TEXT_COMMAND":
+                prompt_txt = payload.get("prompt", "")
+                t0_res = await self._try_tier0_procedure(prompt_txt)
+                if t0_res is not None:
+                    continue
+
+            if ev_type == "TEXT_COMMAND" and self.live_active and self.active_live_session is not None:
+                await self._send_session_text(self.active_live_session, payload.get("prompt", ""))
+                continue
+
+            if ev_type == "PROACTIVE_NOTIFICATION":
+                summary = payload.get("summary", "")
+                if self.live_active and self.active_live_session is not None and summary:
+                    await self._send_session_text(
+                        self.active_live_session,
+                        f"[SYSTEM ALERT] {summary}. Announce this briefly to the user.",
+                    )
+                continue
+
+            if ev_type == "INCOMING_CALL":
+                caller = payload.get("caller", "Unknown Caller")
+                prompt = f"Incoming phone call from {caller}. Ask briefly if I want to answer, decline, or send a reply."
+                if self.live_active and self.active_live_session is not None:
+                    await self._send_session_text(self.active_live_session, prompt)
+                else:
+                    await self._run_live_session(initial_prompt=prompt)
+                continue
+
+            if ev_type in ("WAKE_WORD", "MANUAL_WAKE", "TEXT_COMMAND"):
+                if self.offline_mode and ev_type == "TEXT_COMMAND":
+                    await self._run_local_fallback(payload.get("prompt", ""), reason="Offline Mode")
+                    self.set_state("ASLEEP")
+                    continue
+                if not self.live_active:
+                    init_prompt = payload.get("prompt")
+                    await self._run_live_session(initial_prompt=init_prompt)
+
+
+async def main():
+    jarvis = JarvisCore()
+    jarvis.loop = asyncio.get_running_loop()
+    jarvis.load_modules()
+
+    from audio_gate import start_audio_gate
+    from camera import camera_stream_loop
+    from server import create_app
+    from watchdog import start_watchdog
+
+    app = create_app(jarvis)
+
+    srv_cfg = jarvis.config.get("server", {})
+    host = srv_cfg.get("host", "127.0.0.1")
+    port = int(srv_cfg.get("port", 8000))
+
+    uv_config = uvicorn.Config(app, host=host, port=port, log_level="warning", use_colors=False)
+    server = uvicorn.Server(uv_config)
+
+    jarvis.log_and_broadcast("Boot", f"Jarvis Local HUD Server listening on http://{host}:{port}")
+
+    auto_open_hud = jarvis.settings.get(
+        "auto_open_hud",
+        srv_cfg.get("auto_open_hud", jarvis.config.get("auto_open_hud", True)),
+    )
+    if auto_open_hud:
+        existing_hud = getattr(jarvis, "hud_proc", None)
+        if existing_hud is None or existing_hud.poll() is not None:
+            import subprocess
+            from paths import APP_DIR
+            jarvis.hud_proc = subprocess.Popen(
+                [sys.executable, str(APP_DIR / "hud.py")],
+                cwd=str(APP_DIR),
+                creationflags=0x08000000,
+            )
+
+    background_tasks = [
+        asyncio.create_task(jarvis.event_loop()),
+        asyncio.create_task(start_watchdog(jarvis)),
+        asyncio.create_task(camera_stream_loop(jarvis)),
+    ]
+    if jarvis.settings.get("enabled_plugins", {}).get("wake_word", True):
+        background_tasks.append(asyncio.create_task(start_audio_gate(jarvis)))
+
+    try:
+        await server.serve()
+    finally:
+        for t in background_tasks:
+            t.cancel()
+        await asyncio.gather(*background_tasks, return_exceptions=True)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

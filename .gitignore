@@ -1,0 +1,32 @@
+# Local configuration, user settings, and credentials
+config.json
+credentials.json
+token.json
+vault.bin
+vault.bin.tmp
+settings.json
+mcp_servers.json
+.env
+.env.*
+
+# Runtime databases, vector stores, and user memory
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite*
+memory.json
+macros.json
+chroma_db/
+chrome_profile/
+exports/
+data/
+
+# Virtual environments, build artifacts, Python cache, and logs
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.log
+build/
+dist/

@@ -1,0 +1,248 @@
+"""
+secrets_manager.py — Windows DPAPI-encrypted secret vault for Jarvis.
+
+Stores all API keys, passwords, and OAuth JSON credentials inside an
+OS-encrypted binary vault (DATA_DIR / "vault.bin") using stdlib ctypes
+CryptProtectData / CryptUnprotectData with CRYPTPROTECT_UI_FORBIDDEN (0x01)
+and pPromptStruct=None.
+"""
+
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+from typing import Any, Dict, Optional
+
+from paths import DATA_DIR
+
+CRYPTPROTECT_UI_FORBIDDEN = 0x01
+_ENTROPY_BYTES = b"JarvisAssistant-DPAPI-Vault-v1"
+_LOCK = threading.Lock()
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [
+        ("cbData", wintypes.DWORD),
+        ("pbData", ctypes.POINTER(ctypes.c_byte)),
+    ]
+
+
+def _get_vault_path() -> Path:
+    override = os.environ.get("JARVIS_DATA_DIR", "").strip()
+    base = Path(override) if override else DATA_DIR
+    return base / "vault.bin"
+
+
+def _make_blob(data: bytes) -> tuple[_DATA_BLOB, ctypes.Array]:
+    if not data:
+        buf = (ctypes.c_byte * 1)()
+        return _DATA_BLOB(0, buf), buf
+    buf = (ctypes.c_byte * len(data)).from_buffer_copy(data)
+    return _DATA_BLOB(len(data), buf), buf
+
+
+def _dpapi_protect(plaintext: bytes) -> bytes:
+    if sys.platform != "win32":
+        raise RuntimeError("Windows DPAPI vault requires Windows.")
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+
+    crypt32.CryptProtectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        wintypes.LPCWSTR,
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    crypt32.CryptProtectData.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    in_blob, _in_buf = _make_blob(plaintext)
+    ent_blob, _ent_buf = _make_blob(_ENTROPY_BYTES)
+    out_blob = _DATA_BLOB()
+
+    ok = crypt32.CryptProtectData(
+        ctypes.byref(in_blob),
+        "JarvisVault",
+        ctypes.byref(ent_blob),
+        None,
+        None,  # pPromptStruct MUST be None
+        CRYPTPROTECT_UI_FORBIDDEN,
+        ctypes.byref(out_blob),
+    )
+    if not ok:
+        raise OSError(f"CryptProtectData failed (winerror={ctypes.GetLastError()})")
+
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        if out_blob.pbData:
+            kernel32.LocalFree(out_blob.pbData)
+
+
+def _dpapi_unprotect(ciphertext: bytes) -> bytes:
+    if sys.platform != "win32":
+        raise RuntimeError("Windows DPAPI vault requires Windows.")
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+
+    crypt32.CryptUnprotectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.POINTER(wintypes.LPWSTR),
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    crypt32.CryptUnprotectData.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    in_blob, _in_buf = _make_blob(ciphertext)
+    ent_blob, _ent_buf = _make_blob(_ENTROPY_BYTES)
+    out_blob = _DATA_BLOB()
+
+    ok = crypt32.CryptUnprotectData(
+        ctypes.byref(in_blob),
+        None,
+        ctypes.byref(ent_blob),
+        None,
+        None,  # pPromptStruct MUST be None
+        CRYPTPROTECT_UI_FORBIDDEN,
+        ctypes.byref(out_blob),
+    )
+    if not ok:
+        raise OSError(f"CryptUnprotectData failed (winerror={ctypes.GetLastError()})")
+
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        if out_blob.pbData:
+            kernel32.LocalFree(out_blob.pbData)
+
+
+def _lock_vault_acl(vault_path: Path) -> None:
+    """Restrict NTFS permissions on vault.bin to current user only."""
+    if sys.platform != "win32":
+        return
+    username = os.environ.get("USERNAME", "").strip()
+    if not username:
+        return
+    try:
+        subprocess.run(
+            ["icacls", str(vault_path), "/inheritance:r", "/grant:r", f"{username}:(R,W)"],
+            capture_output=True,
+            timeout=3,
+            creationflags=0x08000000,
+        )
+    except Exception:
+        pass
+
+
+def _read_vault() -> Dict[str, Any]:
+    vault_path = _get_vault_path()
+    if not vault_path.exists():
+        return {}
+    raw = vault_path.read_bytes()
+    if not raw:
+        return {}
+    plaintext = _dpapi_unprotect(raw)
+    data = json.loads(plaintext.decode("utf-8"))
+    return data if isinstance(data, dict) else {}
+
+
+def _write_vault(data: Dict[str, Any]) -> None:
+    vault_path = _get_vault_path()
+    vault_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    encrypted = _dpapi_protect(payload)
+    tmp_path = vault_path.with_suffix(".bin.tmp")
+    tmp_path.write_bytes(encrypted)
+    os.replace(tmp_path, vault_path)
+    _lock_vault_acl(vault_path)
+
+
+def get_secret(key_name: str, default: str = "") -> str:
+    """Fetch a string secret from the DPAPI vault, returning `default` if absent or invalid."""
+    with _LOCK:
+        try:
+            vault = _read_vault()
+            val = vault.get(key_name)
+            return str(val) if val is not None else default
+        except Exception:
+            return default
+
+
+def set_secret(key_name: str, value: str) -> None:
+    """Encrypt and store a secret inside the DPAPI vault."""
+    with _LOCK:
+        try:
+            vault = _read_vault()
+        except Exception:
+            vault = {}
+        vault[key_name] = value
+        _write_vault(vault)
+
+
+def delete_secret(key_name: str) -> None:
+    """Remove a secret from the DPAPI vault."""
+    with _LOCK:
+        try:
+            vault = _read_vault()
+        except Exception:
+            return
+        if key_name in vault:
+            vault.pop(key_name, None)
+            if vault:
+                _write_vault(vault)
+            else:
+                vp = _get_vault_path()
+                if vp.exists():
+                    vp.unlink()
+
+
+def has_secret(key_name: str) -> bool:
+    """Return True if `key_name` exists and is non-empty in the DPAPI vault."""
+    return bool(get_secret(key_name).strip())
+
+
+def set_json_secret(key_name: str, obj: Any) -> None:
+    """Store a JSON-serializable credential object (e.g. Google OAuth JSON) in the DPAPI vault."""
+    if isinstance(obj, str):
+        parsed = json.loads(obj)
+        set_secret(key_name, json.dumps(parsed, ensure_ascii=False))
+    else:
+        set_secret(key_name, json.dumps(obj, ensure_ascii=False))
+
+
+def get_json_secret(key_name: str, default: Any = None) -> Any:
+    """Read and parse a JSON credential object from the DPAPI vault."""
+    raw = get_secret(key_name, "")
+    if not raw.strip():
+        return default
+    try:
+        return json.loads(raw)
+    except Exception:
+        return default
+
+
+def wipe_all_secrets() -> None:
+    """Delete the DPAPI vault file and any temp files cleanly."""
+    with _LOCK:
+        vp = _get_vault_path()
+        for p in (vp, vp.with_suffix(".bin.tmp")):
+            if p.exists():
+                try:
+                    p.unlink()
+                except Exception:
+                    pass

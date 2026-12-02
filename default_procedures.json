@@ -1,0 +1,32 @@
+[
+  {
+    "id": "starter_open_notepad",
+    "intent_template": "open notepad",
+    "regex_pattern": "^open\\s+notepad$",
+    "params": [],
+    "steps": [
+      {
+        "tool": "open_app_or_url",
+        "args": {
+          "target": "notepad"
+        }
+      }
+    ],
+    "risk_level": "safe"
+  },
+  {
+    "id": "starter_open_calculator",
+    "intent_template": "open calculator",
+    "regex_pattern": "^open\\s+calculator$",
+    "params": [],
+    "steps": [
+      {
+        "tool": "open_app_or_url",
+        "args": {
+          "target": "calculator"
+        }
+      }
+    ],
+    "risk_level": "safe"
+  }
+]

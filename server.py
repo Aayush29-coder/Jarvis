@@ -1,0 +1,526 @@
+import asyncio
+from typing import Any, Dict, Optional
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse
+from pydantic import BaseModel
+
+from main import Priority
+from paths import APP_DIR
+
+
+HUD_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>JARVIS // DESKTOP</title>
+<style>
+  :root {
+    --bg: #070b12;
+    --panel: #0f172a;
+    --border: #1e293b;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; height: 100vh; background: var(--bg); color: var(--text);
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  header {
+    padding: 14px 16px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    background: #0b1120;
+  }
+  .brand { font-weight: 700; letter-spacing: 1.5px; font-size: 0.95rem; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 4px 10px; border-radius: 999px; font-size: 0.78rem;
+    font-weight: 600; background: #1e293b; border: 1px solid #334155;
+  }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #64748b; }
+  .orb-wrap {
+    padding: 20px 16px 12px; display: flex; flex-direction: column; align-items: center; gap: 12px;
+  }
+  .orb {
+    width: 78px; height: 78px; border-radius: 50%;
+    background: radial-gradient(circle at 35% 35%, #94a3b8, #334155);
+    box-shadow: 0 0 24px rgba(100,116,139,0.45);
+    transition: all 0.25s ease;
+  }
+  .controls { display: flex; gap: 8px; width: 100%; padding: 0 16px 10px; }
+  button {
+    flex: 1; padding: 9px 10px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel); color: var(--text); font-weight: 600; cursor: pointer;
+    font-size: 0.82rem; transition: background 0.15s;
+  }
+  button:hover { background: #1e293b; }
+  button.wake { border-color: #22c55e66; color: #4ade80; }
+  button.sleep { border-color: #64748b66; color: #cbd5e1; }
+  button.mute-on { border-color: #ef4444aa; background: #450a0a; color: #fca5a5; }
+  .cmd-bar { display: flex; gap: 8px; padding: 0 16px 12px; }
+  .cmd-bar input {
+    flex: 1; padding: 9px 11px; border-radius: 8px; border: 1px solid var(--border);
+    background: #0b1120; color: var(--text); font-size: 0.85rem; outline: none;
+  }
+  .cmd-bar input:focus { border-color: var(--accent); }
+  .cmd-bar button { flex: 0 0 74px; border-color: #38bdf866; color: #38bdf8; }
+  .log-box {
+    flex: 1; margin: 0 16px 14px; padding: 10px 12px;
+    background: #04070d; border: 1px solid var(--border); border-radius: 10px;
+    font-family: 'Cascadia Code', Consolas, monospace; font-size: 0.77rem;
+    line-height: 1.45; overflow-y: auto; white-space: pre-wrap; word-break: break-word;
+  }
+  .log-line { margin-bottom: 4px; color: #cbd5e1; }
+</style>
+</head>
+<body>
+  <header>
+    <div class="brand">JARVIS // DESKTOP</div>
+    <div class="badge"><span id="dot" class="dot"></span><span id="state">ASLEEP</span></div>
+  </header>
+
+  <div class="orb-wrap">
+    <div id="orb" class="orb"></div>
+  </div>
+
+  <div class="controls">
+    <button class="wake" onclick="post('/wake')">Wake</button>
+    <button class="sleep" onclick="post('/sleep')">Sleep</button>
+    <button id="muteBtn" onclick="post('/toggle_mute')">Mute Mic</button>
+    <button onclick="clearLogs()">Clear</button>
+  </div>
+
+  <div class="cmd-bar">
+    <input id="cmdInput" type="text" placeholder="Type a command for Jarvis..." onkeydown="if(event.key==='Enter') sendCmd()" />
+    <button onclick="sendCmd()">Send</button>
+  </div>
+
+  <div id="logs" class="log-box"></div>
+
+  <script>
+    const STATE_STYLES = {
+      ASLEEP:     { color: '#64748b', grad: 'radial-gradient(circle at 35% 35%, #94a3b8, #334155)' },
+      CONNECTING: { color: '#a855f7', grad: 'radial-gradient(circle at 35% 35%, #d8b4fe, #6b21a8)' },
+      LISTENING:  { color: '#22c55e', grad: 'radial-gradient(circle at 35% 35%, #86efac, #15803d)' },
+      SPEAKING:   { color: '#38bdf8', grad: 'radial-gradient(circle at 35% 35%, #7dd3fc, #0369a1)' },
+      EXECUTING:  { color: '#f59e0b', grad: 'radial-gradient(circle at 35% 35%, #fde68a, #b45309)' },
+      MUTED:      { color: '#ef4444', grad: 'radial-gradient(circle at 35% 35%, #fca5a5, #991b1b)' }
+    };
+
+    function applyState(st, muted) {
+      const s = (st || 'ASLEEP').toUpperCase();
+      const isMuted = Boolean(muted);
+      const label = isMuted ? (s + ' // MUTED') : s;
+      document.getElementById('state').textContent = label;
+
+      const cfg = isMuted ? STATE_STYLES.MUTED : (STATE_STYLES[s] || STATE_STYLES.ASLEEP);
+      document.getElementById('dot').style.background = cfg.color;
+      const orb = document.getElementById('orb');
+      orb.style.background = cfg.grad;
+      orb.style.boxShadow = '0 0 28px ' + cfg.color + '88';
+
+      const mBtn = document.getElementById('muteBtn');
+      if (isMuted) {
+        mBtn.textContent = 'Unmute';
+        mBtn.classList.add('mute-on');
+      } else {
+        mBtn.textContent = 'Mute Mic';
+        mBtn.classList.remove('mute-on');
+      }
+    }
+
+    function appendLog(line) {
+      const box = document.getElementById('logs');
+      const div = document.createElement('div');
+      div.className = 'log-line';
+      div.textContent = line;
+      box.appendChild(div);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function clearLogs() {
+      document.getElementById('logs').innerHTML = '';
+    }
+
+    async function post(url) {
+      try { await fetch(url, { method: 'POST' }); } catch (e) {}
+    }
+
+    async function sendCmd() {
+      const inp = document.getElementById('cmdInput');
+      const txt = inp.value.trim();
+      if (!txt) return;
+      inp.value = '';
+      try {
+        await fetch('/command', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: txt })
+        });
+      } catch (e) {}
+    }
+
+    function connectWS() {
+      const ws = new WebSocket('ws://' + location.host + '/ws');
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'state') applyState(msg.state, msg.muted);
+          else if (msg.type === 'log') appendLog(msg.line);
+          else if (msg.type === 'init') {
+            applyState(msg.state, msg.muted);
+            (msg.logs || []).forEach(appendLog);
+          }
+        } catch (e) {}
+      };
+      ws.onclose = () => setTimeout(connectWS, 1500);
+    }
+    connectWS();
+  </script>
+</body>
+</html>
+"""
+
+
+class CommandPayload(BaseModel):
+    text: str
+
+
+class MutePayload(BaseModel):
+    muted: Optional[bool] = None
+
+
+def create_app(jarvis) -> FastAPI:
+    from telemetry import get_telemetry_snapshot
+
+    app = FastAPI(title="Jarvis Local HUD Server")
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://127.0.0.1:8000", "http://localhost:8000", "null"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+        allow_credentials=True,
+    )
+
+    _HUD_HTML_PATH = APP_DIR / "ui" / "hud.html"
+
+    @app.get("/hud")
+    async def serve_hud():
+        return FileResponse(str(_HUD_HTML_PATH), media_type="text/html")
+
+    @app.get("/", response_class=HTMLResponse)
+    async def index():
+        return HUD_HTML
+
+    @app.get("/status")
+    async def status() -> Dict[str, Any]:
+        return {
+            "state": jarvis.state,
+            "muted": jarvis.muted,
+            "live_active": jarvis.live_active,
+            "camera_live": jarvis.camera_live_enabled,
+            "tool_count": len(jarvis.tool_registry),
+            "tools_loaded": sorted(jarvis.tool_registry.keys()),
+            "gestures_active": bool(getattr(jarvis, "gesture_controller", None) and jarvis.gesture_controller.active),
+        }
+
+    @app.post("/wake")
+    async def wake():
+        await jarvis.emit(Priority.USER_WAKE, "MANUAL_WAKE", {})
+        return {"status": "waking"}
+
+    @app.post("/sleep")
+    async def sleep():
+        jarvis.request_sleep()
+        return {"status": "sleeping"}
+
+    @app.post("/toggle_mute")
+    async def toggle_mute():
+        new_val = jarvis.toggle_muted()
+        return {"status": "muted" if new_val else "unmuted", "muted": new_val}
+    
+    @app.post("/toggle_gestures")
+    async def toggle_gestures():
+      gc = getattr(jarvis, "gesture_controller", None)
+      if gc is None:
+        return {"error": "Gesture module not loaded"}
+      if gc.active:
+        return gc.stop()
+      return gc.start()
+
+    @app.post("/mute")
+    async def set_mute(payload: Optional[MutePayload] = None):
+        if payload is None or payload.muted is None:
+            new_val = jarvis.toggle_muted()
+        else:
+            new_val = jarvis.set_muted(payload.muted)
+        return {"status": "muted" if new_val else "unmuted", "muted": new_val}
+
+    @app.post("/command")
+    async def command(payload: CommandPayload):
+        txt = payload.text.strip()
+        if not txt:
+            return {"status": "ignored"}
+        jarvis.log_and_broadcast("UserText", txt)
+        await jarvis.emit(Priority.USER_WAKE, "TEXT_COMMAND", {"prompt": txt})
+        return {"status": "queued", "text": txt}
+
+    @app.websocket("/ws")
+    async def websocket_endpoint(ws: WebSocket):
+        await ws.accept()
+        jarvis.ws_clients.add(ws)
+        try:
+            await ws.send_json(
+                {
+                    "type": "init",
+                    "state": jarvis.state,
+                    "muted": jarvis.muted,
+                    "logs": list(jarvis.recent_logs),
+                }
+            )
+            while True:
+                await ws.receive_text()
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            jarvis.ws_clients.discard(ws)
+
+    class HudActionPayload(BaseModel):
+        action: str
+
+    class HudCommandPayload(BaseModel):
+        text: str
+
+    @app.post("/api/hud/command")
+    async def hud_command(payload: HudCommandPayload):
+        txt = (payload.text or "").strip()
+        if not txt:
+            return {"ok": False, "error": "Empty command"}
+        jarvis.log_and_broadcast("UserText", txt)
+        if hasattr(jarvis, "_try_tier0_procedure"):
+            t0_res = await jarvis._try_tier0_procedure(txt)
+            if t0_res is not None:
+                return {"ok": True, "text": txt, **t0_res}
+        await jarvis.emit(Priority.USER_WAKE, "TEXT_COMMAND", {"prompt": txt})
+        return {"ok": True, "text": txt}
+
+    @app.post("/api/hud/action")
+    async def hud_action(payload: HudActionPayload):
+        act = (payload.action or "").strip().lower()
+        if act == "toggle_mute":
+            muted = jarvis.toggle_muted()
+            return {"ok": True, "action": act, "muted": muted}
+        if act == "toggle_offline_mode":
+            jarvis.offline_mode = not jarvis.offline_mode
+            jarvis.log_and_broadcast(
+                "HUD",
+                "Local Ollama Offline Mode ON (0 tokens)." if jarvis.offline_mode
+                else "Local Offline Mode OFF (Cloud + Fallback).",
+            )
+            return {"ok": True, "action": act, "offline_mode": jarvis.offline_mode}
+        if act == "toggle_gestures":
+            gc = getattr(jarvis, "gesture_controller", None)
+            if gc is None:
+                return {"ok": False, "error": "Gesture module not loaded"}
+            res = gc.stop() if gc.active else gc.start()
+            return {"ok": True, "action": act, "result": res}
+        if act == "wake_or_sleep":
+            if jarvis.live_active or jarvis.state != "ASLEEP":
+                jarvis.request_sleep()
+                return {"ok": True, "action": act, "state": "ASLEEP"}
+            await jarvis.emit(Priority.USER_WAKE, "MANUAL_WAKE", {})
+            return {"ok": True, "action": act, "state": "WAKING"}
+        return {"ok": False, "error": f"Unknown HUD action: {act}"}
+
+    @app.get("/api/settings")
+    async def get_settings():
+        from secrets_manager import has_secret
+        from settings_store import load_settings, needs_first_run_setup
+
+        settings = load_settings()
+        installed_models = []
+        try:
+            import ollama
+            from local_llm import _load_ollama_settings
+            host = _load_ollama_settings(getattr(jarvis, "config", None))["host"]
+            resp = await asyncio.to_thread(lambda: ollama.Client(host=host, timeout=0.6).list())
+            installed_models = [
+                str(getattr(m, "model", "")).strip()
+                for m in (getattr(resp, "models", None) or [])
+                if getattr(m, "model", None)
+            ]
+        except Exception:
+            installed_models = []
+
+        return {
+            "settings": settings,
+            "needs_setup": needs_first_run_setup(),
+            "installed_models": installed_models,
+            "has_gemini_key": has_secret("gemini_api_key"),
+            "has_google_api_key": has_secret("google_api_key"),
+            "has_google_oauth": has_secret("google_oauth_json"),
+            "has_onshape_keys": has_secret("onshape.access_key") and has_secret("onshape.secret_key"),
+        }
+
+    @app.post("/api/settings")
+    async def update_settings(payload: Dict[str, Any]):
+        from secrets_manager import delete_secret, has_secret, set_json_secret, set_secret
+        from settings_store import load_settings, needs_first_run_setup, save_settings
+
+        prev = load_settings()
+        clear_list = payload.get("clear_secrets") or []
+        if isinstance(clear_list, list):
+            for sname in clear_list:
+                if isinstance(sname, str) and sname.strip():
+                    delete_secret(sname.strip())
+
+        secret_map = {
+            "gemini_api_key": "gemini_api_key",
+            "google_api_key": "google_api_key",
+            "onshape_access_key": "onshape.access_key",
+            "onshape_secret_key": "onshape.secret_key",
+        }
+        for field, key_name in secret_map.items():
+            val = payload.get(field)
+            if isinstance(val, str) and val.strip():
+                set_secret(key_name, val.strip())
+
+        oauth_raw = payload.get("google_oauth_json")
+        if isinstance(oauth_raw, str) and oauth_raw.strip():
+            try:
+                set_json_secret("google_oauth_json", oauth_raw.strip())
+            except Exception as exc:
+                return {"ok": False, "error": f"Invalid Google OAuth JSON: {exc}"}
+        elif isinstance(oauth_raw, dict) and oauth_raw:
+            set_json_secret("google_oauth_json", oauth_raw)
+
+        token_raw = payload.get("google_token_json")
+        if isinstance(token_raw, (str, dict)) and token_raw:
+            try:
+                set_json_secret("google_token_json", token_raw)
+            except Exception:
+                pass
+
+        patch: Dict[str, Any] = {"setup_completed": True}
+        for k in ("user_name", "user_context", "default_mode", "ollama_model", "doc_search_root", "auto_open_hud", "enabled_plugins"):
+            if k in payload:
+                patch[k] = payload[k]
+
+        saved = save_settings(patch)
+        restart_required = (
+            saved.get("enabled_plugins") != prev.get("enabled_plugins")
+            or saved.get("doc_search_root") != prev.get("doc_search_root")
+        )
+        if hasattr(jarvis, "reload_runtime_settings"):
+            jarvis.reload_runtime_settings()
+
+        return {
+            "ok": True,
+            "restart_required": restart_required,
+            "needs_setup": needs_first_run_setup(),
+            "settings": saved,
+            "has_gemini_key": has_secret("gemini_api_key"),
+            "has_google_api_key": has_secret("google_api_key"),
+            "has_google_oauth": has_secret("google_oauth_json"),
+            "has_onshape_keys": has_secret("onshape.access_key") and has_secret("onshape.secret_key"),
+        }
+
+    @app.post("/api/settings/factory_reset")
+    async def factory_reset():
+        from secrets_manager import wipe_all_secrets
+        from settings_store import needs_first_run_setup, reset_settings
+
+        wipe_all_secrets()
+        fresh = reset_settings()
+        if hasattr(jarvis, "reload_runtime_settings"):
+            jarvis.reload_runtime_settings()
+        jarvis.log_and_broadcast("Settings", "Factory reset completed. All secrets wiped.")
+        return {"ok": True, "needs_setup": needs_first_run_setup(), "settings": fresh}
+
+    @app.post("/api/settings/test")
+    async def test_settings_connection(payload: Dict[str, Any]):
+        target = str(payload.get("target") or "").strip().lower()
+        from secrets_manager import get_secret
+
+        if target == "gemini":
+            cand_key = str(payload.get("gemini_api_key") or "").strip() or get_secret("gemini_api_key").strip()
+            if not cand_key:
+                return {"ok": False, "message": "No Gemini API key provided or saved."}
+            try:
+                from google import genai
+                def _check():
+                    c = genai.Client(api_key=cand_key)
+                    list(c.models.list(config={"page_size": 1}))
+                await asyncio.to_thread(_check)
+                return {"ok": True, "message": "Gemini Cloud key verified."}
+            except Exception as exc:
+                return {"ok": False, "message": f"Gemini test failed: {exc}"}
+
+        if target == "ollama":
+            model_name = str(payload.get("ollama_model") or "").strip()
+            try:
+                import ollama
+                from local_llm import _load_ollama_settings, is_ollama_available
+                cfg_s = _load_ollama_settings(getattr(jarvis, "config", None))
+                host = cfg_s["host"]
+                target_model = model_name or cfg_s["model"]
+                avail = await asyncio.to_thread(is_ollama_available, host=host, timeout=0.6)
+                if not avail:
+                    return {"ok": False, "message": f"Ollama not reachable at {host}."}
+                resp = await asyncio.to_thread(lambda: ollama.Client(host=host, timeout=1.5).list())
+                models = [str(getattr(m, "model", "")).strip() for m in (getattr(resp, "models", None) or [])]
+                if target_model in models:
+                    return {"ok": True, "message": f"Ollama online — '{target_model}' ready."}
+                return {"ok": False, "message": f"Ollama online, but '{target_model}' is not pulled ({len(models)} installed)."}
+            except Exception as exc:
+                return {"ok": False, "message": f"Ollama test failed: {exc}"}
+
+        if target == "onshape":
+            ak = str(payload.get("onshape_access_key") or "").strip() or get_secret("onshape.access_key").strip()
+            sk = str(payload.get("onshape_secret_key") or "").strip() or get_secret("onshape.secret_key").strip()
+            if not ak or not sk:
+                return {"ok": False, "message": "Onshape access key and secret key are required."}
+            try:
+                import requests
+                from requests.auth import HTTPBasicAuth
+                def _check_onshape():
+                    r = requests.get(
+                        "https://cad.onshape.com/api/v10/documents",
+                        params={"limit": 1},
+                        auth=HTTPBasicAuth(ak, sk),
+                        timeout=8.0,
+                    )
+                    r.raise_for_status()
+                await asyncio.to_thread(_check_onshape)
+                return {"ok": True, "message": "Onshape API credentials verified."}
+            except Exception as exc:
+                return {"ok": False, "message": f"Onshape test failed: {exc}"}
+
+        return {"ok": False, "message": f"Unknown test target: {target}"}
+
+    @app.websocket("/ws/telemetry")
+    async def ws_telemetry(ws: WebSocket):
+        await ws.accept()
+        jarvis.telemetry_ws_clients.add(ws)
+        try:
+            await ws.send_json({"type": "logs_init", "logs": list(jarvis.recent_logs)})
+            while True:
+                snap = await asyncio.to_thread(get_telemetry_snapshot, jarvis)
+                await ws.send_json({"type": "telemetry", "data": snap})
+                await asyncio.sleep(1.0)
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            jarvis.telemetry_ws_clients.discard(ws)
+
+    return app

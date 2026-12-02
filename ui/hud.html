@@ -1,0 +1,1366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+<title>Jarvis</title>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+
+:root{
+  --base:#0B0B0D;
+  --elevated:#131316;
+  --hover:#1C1C21;
+  --border:rgba(255,255,255,0.08);
+  --border-strong:rgba(255,255,255,0.12);
+  --text-primary:#EDEDEF;
+  --text-secondary:#8A8F98;
+  --text-tertiary:#4B5059;
+  --accent-amber:#F59E0B;
+  --accent-green:#34D399;
+  --accent-blue:#60A5FA;
+  --accent-violet:#A78BFA;
+  --accent-red:#F87171;
+  --font-ui:"Segoe UI Variable","Segoe UI",system-ui,-apple-system,sans-serif;
+  --font-mono:"Cascadia Code","JetBrains Mono",Consolas,monospace;
+}
+
+html,body{
+  height:100%;
+  background:var(--base);
+  color:var(--text-primary);
+  font-family:var(--font-ui);
+  font-size:12px;
+  line-height:1.4;
+  overflow:hidden;
+  -webkit-font-smoothing:antialiased;
+}
+
+/* ── Titlebar ─────────────────────────────────────────────── */
+.titlebar{
+  height:38px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  padding:0 8px 0 12px;
+  border-bottom:1px solid var(--border);
+  background:var(--base);
+  flex-shrink:0;
+  -webkit-app-region:drag;
+}
+.titlebar-left{
+  display:flex;
+  align-items:center;
+  gap:8px;
+  min-width:0;
+  -webkit-app-region:drag;
+}
+.pywebview-drag-region{
+  display:flex;
+  align-items:center;
+  gap:8px;
+  flex:1;
+  min-width:0;
+  cursor:move;
+}
+.status-dot{
+  width:7px;
+  height:7px;
+  border-radius:50%;
+  background:var(--text-tertiary);
+  flex-shrink:0;
+  transition:background 0.3s ease;
+}
+.title-text{
+  font-size:12.5px;
+  font-weight:600;
+  color:var(--text-primary);
+  letter-spacing:0.1px;
+}
+.state-label{
+  font-size:11px;
+  color:var(--text-secondary);
+  font-weight:400;
+  min-width:46px;
+  transition:color 0.3s;
+}
+.brain-badge{
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  padding:3px 8px;
+  border-radius:6px;
+  background:var(--elevated);
+  border:1px solid rgba(255,255,255,0.1);
+  color:var(--text-primary);
+  font-family:var(--font-ui);
+  font-size:10.5px;
+  font-weight:500;
+  cursor:pointer;
+  -webkit-app-region:no-drag;
+  transition:background 0.12s,border-color 0.12s;
+}
+.brain-badge:hover{background:var(--hover);border-color:rgba(255,255,255,0.16);}
+.brain-dot{width:6px;height:6px;border-radius:50%;flex-shrink:0;}
+.brain-badge.local .brain-dot{background:#A78BFA;}
+.brain-badge.cloud .brain-dot{background:#34D399;}
+.titlebar-right{
+  display:flex;
+  align-items:center;
+  gap:1px;
+  flex-shrink:0;
+  -webkit-app-region:no-drag;
+}
+.win-btn{
+  width:28px;
+  height:28px;
+  border:none;
+  background:transparent;
+  color:var(--text-secondary);
+  border-radius:5px;
+  cursor:pointer;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  transition:background 0.12s,color 0.12s;
+  -webkit-app-region:no-drag;
+}
+.win-btn:hover{background:var(--hover);color:var(--text-primary);}
+.win-btn.active{color:var(--accent-amber);}
+.win-btn.close:hover{background:#3B1212;color:var(--accent-red);}
+
+/* ── Offline / reconnect banner ───────────────────────────── */
+.banner{
+  display:none;
+  align-items:center;
+  gap:7px;
+  padding:7px 12px;
+  border-bottom:1px solid rgba(245,158,11,0.2);
+  background:rgba(245,158,11,0.06);
+  font-size:11px;
+  color:var(--accent-amber);
+  flex-shrink:0;
+}
+.banner.visible{display:flex;}
+.banner-dot{
+  width:5px;height:5px;border-radius:50%;
+  background:var(--accent-amber);
+  animation:blink 1.4s ease infinite alternate;
+}
+@keyframes blink{from{opacity:.3}to{opacity:1}}
+
+/* ── Main scroll area ──────────────────────────────────────── */
+.main{
+  flex:1;
+  overflow-y:auto;
+  display:flex;
+  flex-direction:column;
+  gap:0;
+  scrollbar-width:thin;
+  scrollbar-color:var(--hover) transparent;
+}
+.main::-webkit-scrollbar{width:4px;}
+.main::-webkit-scrollbar-thumb{background:var(--hover);border-radius:2px;}
+
+/* ── System Strip ──────────────────────────────────────────── */
+.sys-strip{
+  display:grid;
+  grid-template-columns:repeat(4,1fr);
+  border-bottom:1px solid var(--border);
+}
+.sys-cell{
+  padding:10px 12px;
+  border-right:1px solid var(--border);
+  display:flex;
+  flex-direction:column;
+  gap:5px;
+}
+.sys-cell:last-child{border-right:none;}
+.sys-label{
+  font-size:10px;
+  color:var(--text-tertiary);
+  text-transform:uppercase;
+  letter-spacing:0.5px;
+  font-weight:500;
+}
+.sys-value{
+  font-size:13px;
+  font-weight:600;
+  color:var(--text-primary);
+  font-variant-numeric:tabular-nums;
+  letter-spacing:-0.3px;
+}
+.sys-sub{
+  font-size:10px;
+  color:var(--text-secondary);
+  font-variant-numeric:tabular-nums;
+}
+.mini-bar{
+  height:2px;
+  background:var(--border);
+  border-radius:1px;
+  overflow:hidden;
+}
+.mini-bar-fill{
+  height:100%;
+  width:0%;
+  background:var(--text-tertiary);
+  border-radius:1px;
+  transition:width 0.5s ease,background 0.3s;
+}
+
+/* ── Modules collapsible ───────────────────────────────────── */
+.modules-header{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  padding:9px 12px;
+  border-bottom:1px solid var(--border);
+  cursor:pointer;
+  user-select:none;
+  transition:background 0.1s;
+}
+.modules-header:hover{background:var(--hover);}
+.modules-title{
+  font-size:11px;
+  font-weight:500;
+  color:var(--text-secondary);
+  display:flex;
+  align-items:center;
+  gap:6px;
+}
+.modules-count{
+  font-size:10px;
+  color:var(--text-tertiary);
+  background:var(--hover);
+  padding:1px 5px;
+  border-radius:4px;
+}
+.chevron{
+  color:var(--text-tertiary);
+  transition:transform 0.2s;
+  font-size:10px;
+}
+.chevron.open{transform:rotate(180deg);}
+.modules-body{
+  display:none;
+  border-bottom:1px solid var(--border);
+}
+.modules-body.open{display:block;}
+.mod-row{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  padding:6px 12px;
+  border-top:1px solid var(--border);
+}
+.mod-key{font-size:11px;color:var(--text-secondary);}
+.mod-val{
+  font-size:11px;
+  font-weight:500;
+  font-variant-numeric:tabular-nums;
+}
+.mod-val.on{color:var(--accent-green);}
+.mod-val.off{color:var(--text-tertiary);}
+.mod-val.warn{color:var(--accent-amber);}
+
+/* ── Activity Stream ───────────────────────────────────────── */
+.stream-header{
+  padding:7px 12px 5px;
+  font-size:10px;
+  color:var(--text-tertiary);
+  text-transform:uppercase;
+  letter-spacing:0.5px;
+  font-weight:500;
+  border-bottom:1px solid var(--border);
+  flex-shrink:0;
+}
+.stream{
+  flex:1;
+  min-height:140px;
+  overflow-y:auto;
+  font-family:var(--font-mono);
+  font-size:11px;
+  scrollbar-width:thin;
+  scrollbar-color:var(--hover) transparent;
+}
+.stream::-webkit-scrollbar{width:3px;}
+.stream::-webkit-scrollbar-thumb{background:var(--hover);}
+.stream-line{
+  display:flex;
+  align-items:baseline;
+  gap:7px;
+  padding:4px 12px;
+  border-top:1px solid transparent;
+  transition:background 0.1s;
+}
+.stream-line:hover{background:var(--elevated);}
+.stream-line+.stream-line{border-top-color:var(--border);}
+.sl-time{
+  font-size:10px;
+  color:var(--text-tertiary);
+  flex-shrink:0;
+  font-variant-numeric:tabular-nums;
+}
+.sl-src{
+  font-size:10px;
+  font-weight:600;
+  flex-shrink:0;
+  min-width:68px;
+}
+.sl-src.tool{color:var(--accent-blue);}
+.sl-src.user{color:var(--accent-violet);}
+.sl-src.jarvis{color:var(--accent-green);}
+.sl-src.local{color:var(--accent-amber);}
+.sl-src.sys{color:var(--text-tertiary);}
+.sl-text{
+  color:var(--text-secondary);
+  word-break:break-word;
+  white-space:pre-wrap;
+  flex:1;
+  font-size:11px;
+}
+.sl-ms{
+  font-size:10px;
+  color:var(--text-tertiary);
+  flex-shrink:0;
+  font-variant-numeric:tabular-nums;
+}
+
+/* ── Command Dock ──────────────────────────────────────────── */
+.dock{
+  flex-shrink:0;
+  border-top:1px solid var(--border);
+  background:var(--base);
+  padding:8px 10px;
+  display:flex;
+  align-items:center;
+  gap:4px;
+}
+.dock-icon{
+  width:28px;
+  height:28px;
+  border:none;
+  background:transparent;
+  color:var(--text-secondary);
+  border-radius:5px;
+  cursor:pointer;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  flex-shrink:0;
+  transition:background 0.12s,color 0.12s;
+  position:relative;
+}
+.dock-icon:hover{background:var(--hover);color:var(--text-primary);}
+.dock-icon.active-mute{color:var(--accent-red);}
+.dock-icon.active-local{color:var(--accent-violet);}
+.dock-icon.active-gestures{color:var(--accent-blue);}
+.dock-icon.active-sleep{color:var(--accent-green);}
+.dock-sep{
+  width:1px;
+  height:18px;
+  background:var(--border);
+  flex-shrink:0;
+}
+.dock-input{
+  flex:1;
+  height:30px;
+  background:var(--elevated);
+  border:1px solid var(--border);
+  border-radius:6px;
+  color:var(--text-primary);
+  font-family:var(--font-ui);
+  font-size:11.5px;
+  padding:0 10px;
+  outline:none;
+  transition:border-color 0.15s;
+}
+.dock-input:focus{border-color:var(--border-strong);}
+.dock-input::placeholder{color:var(--text-tertiary);}
+.dock-send{
+  width:28px;
+  height:28px;
+  border:none;
+  background:transparent;
+  color:var(--text-secondary);
+  border-radius:5px;
+  cursor:pointer;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  flex-shrink:0;
+  transition:background 0.12s,color 0.12s;
+}
+.dock-send:hover{background:var(--hover);color:var(--text-primary);}
+
+/* ── Modals (Setup Wizard & Settings) ──────────────────────── */
+.modal-backdrop{
+  display:none;position:fixed;inset:0;z-index:100;
+  background:rgba(0,0,0,0.68);
+  align-items:center;justify-content:center;padding:14px;
+}
+.modal-backdrop.open{display:flex;}
+.modal{
+  width:100%;max-width:400px;max-height:92vh;
+  background:var(--elevated);
+  border:1px solid var(--border-strong);
+  border-radius:10px;
+  display:flex;flex-direction:column;overflow:hidden;
+}
+.modal-head{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:11px 14px;border-bottom:1px solid var(--border);
+}
+.modal-title{font-size:13px;font-weight:600;color:var(--text-primary);}
+.modal-tabs{
+  display:flex;gap:2px;padding:6px 12px;
+  border-bottom:1px solid var(--border);background:var(--base);
+}
+.tab-btn{
+  padding:5px 10px;border:none;border-radius:5px;background:transparent;
+  color:var(--text-secondary);font-family:var(--font-ui);font-size:11px;font-weight:500;cursor:pointer;
+}
+.tab-btn:hover{background:var(--hover);color:var(--text-primary);}
+.tab-btn.active{background:var(--hover);color:var(--text-primary);}
+.modal-body{
+  padding:12px 14px;overflow-y:auto;display:flex;flex-direction:column;gap:11px;
+  scrollbar-width:thin;scrollbar-color:var(--hover) transparent;
+}
+.tab-pane{display:none;flex-direction:column;gap:11px;}
+.tab-pane.active{display:flex;}
+.field{display:flex;flex-direction:column;gap:4px;}
+.field-label{
+  display:flex;align-items:center;justify-content:space-between;
+  font-size:11px;color:var(--text-secondary);font-weight:500;
+}
+.status-chip{font-size:10px;color:var(--text-tertiary);}
+.status-chip.ok{color:var(--accent-green);}
+.field-input,.field-select,.field-textarea{
+  width:100%;background:var(--hover);border:1px solid var(--border);
+  border-radius:6px;color:var(--text-primary);font-family:var(--font-ui);
+  font-size:11.5px;padding:6px 9px;outline:none;
+}
+.field-textarea{min-height:54px;resize:vertical;}
+.field-input:focus,.field-select:focus,.field-textarea:focus{border-color:var(--border-strong);}
+.input-row{display:flex;gap:6px;align-items:center;}
+.input-row .field-input{flex:1;}
+.btn-sm{
+  padding:5px 9px;border-radius:6px;border:1px solid var(--border);
+  background:var(--base);color:var(--text-primary);font-family:var(--font-ui);
+  font-size:11px;font-weight:500;cursor:pointer;white-space:nowrap;
+}
+.btn-sm:hover{background:var(--hover);border-color:var(--border-strong);}
+.btn-sm.primary{background:#23232A;border-color:var(--border-strong);}
+.seg-group{display:grid;grid-template-columns:1fr 1fr;gap:6px;}
+.seg-btn{
+  padding:7px 9px;border-radius:6px;border:1px solid var(--border);
+  background:var(--base);color:var(--text-secondary);font-family:var(--font-ui);
+  font-size:11px;font-weight:500;cursor:pointer;text-align:center;
+}
+.seg-btn.active{background:var(--hover);color:var(--text-primary);border-color:var(--border-strong);}
+.toggle-row{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:6px 0;border-bottom:1px solid var(--border);
+}
+.toggle-row:last-child{border-bottom:none;}
+.toggle-name{font-size:11.5px;color:var(--text-primary);}
+.switch{position:relative;width:30px;height:17px;display:inline-block;}
+.switch input{opacity:0;width:0;height:0;}
+.slider{
+  position:absolute;inset:0;background:var(--base);border:1px solid var(--border-strong);
+  border-radius:999px;cursor:pointer;transition:background 0.15s;
+}
+.slider::before{
+  content:"";position:absolute;width:11px;height:11px;left:2px;top:2px;
+  border-radius:50%;background:var(--text-secondary);transition:transform 0.15s,background 0.15s;
+}
+.switch input:checked+.slider{background:var(--hover);}
+.switch input:checked+.slider::before{transform:translateX(13px);background:var(--accent-green);}
+.inline-msg{font-size:10.5px;color:var(--text-secondary);min-height:14px;}
+.inline-msg.ok{color:var(--accent-green);}
+.inline-msg.err{color:var(--accent-red);}
+.inline-msg.warn{color:var(--accent-amber);}
+.modal-foot{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:10px 14px;border-top:1px solid var(--border);background:var(--base);
+}
+.foot-actions{display:flex;gap:6px;margin-left:auto;}
+</style>
+</head>
+<body style="display:flex;flex-direction:column;height:100vh;">
+
+<!-- Titlebar -->
+<div class="titlebar">
+  <div class="pywebview-drag-region">
+    <span id="statusDot" class="status-dot"></span>
+    <span class="title-text">Jarvis</span>
+    <span id="stateLabel" class="state-label">Standby</span>
+    <button id="brainBadge" class="brain-badge cloud" title="Switch Local / Cloud Brain" onclick="action('toggle_offline_mode')">
+      <span id="brainIcon" style="display:inline-flex;align-items:center;">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>
+      </span>
+      <span class="brain-dot"></span>
+      <span id="brainText">Cloud · Gemini</span>
+    </button>
+  </div>
+  <div class="titlebar-right">
+    <button id="gearBtn" class="win-btn" title="Settings" onclick="openSettings()">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+    </button>
+    <button id="pinBtn" class="win-btn" title="Pin on top" onclick="togglePin()">
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><path d="M9.5 1a.5.5 0 0 1 .5.5V4h2.5a.5.5 0 0 1 .354.854L10.5 7.207V13.5a.5.5 0 0 1-.854.354L7 11.207l-2.646 2.647A.5.5 0 0 1 3.5 13.5V7.207L1.146 4.854A.5.5 0 0 1 1.5 4H4V1.5a.5.5 0 0 1 .5-.5h5Z"/></svg>
+    </button>
+    <button class="win-btn" title="Minimize" onclick="winMin()">
+      <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><path d="M2 8h12v1H2z"/></svg>
+    </button>
+    <button class="win-btn close" title="Close" onclick="winClose()">
+      <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 3l10 10M13 3L3 13"/></svg>
+    </button>
+  </div>
+</div>
+
+<!-- Offline / reconnect banner -->
+<div id="banner" class="banner">
+  <span class="banner-dot"></span>
+  <span id="bannerText">Backend offline — reconnecting...</span>
+</div>
+
+<!-- Main scrollable area -->
+<div class="main">
+
+  <!-- System Strip -->
+  <div class="sys-strip" id="sysStrip">
+    <div class="sys-cell">
+      <div class="sys-label">CPU</div>
+      <div id="cpuVal" class="sys-value">—</div>
+      <div class="mini-bar"><div id="cpuBar" class="mini-bar-fill"></div></div>
+    </div>
+    <div class="sys-cell">
+      <div class="sys-label">Memory</div>
+      <div id="ramVal" class="sys-value">—</div>
+      <div id="ramSub" class="sys-sub">— / — GB</div>
+      <div class="mini-bar"><div id="ramBar" class="mini-bar-fill"></div></div>
+    </div>
+    <div id="gpuCell" class="sys-cell" style="display:none">
+      <div id="gpuLabel" class="sys-label">GPU</div>
+      <div id="gpuVal" class="sys-value">—</div>
+      <div id="gpuSub" class="sys-sub">— °C</div>
+      <div class="mini-bar"><div id="gpuBar" class="mini-bar-fill"></div></div>
+    </div>
+    <div id="vramCell" class="sys-cell" style="display:none">
+      <div class="sys-label">VRAM</div>
+      <div id="vramVal" class="sys-value">—</div>
+      <div id="vramSub" class="sys-sub">— / — GB</div>
+      <div class="mini-bar"><div id="vramBar" class="mini-bar-fill"></div></div>
+    </div>
+    <div id="battCell" class="sys-cell">
+      <div class="sys-label">Battery</div>
+      <div id="battVal" class="sys-value">—</div>
+      <div id="battSub" class="sys-sub"></div>
+      <div class="mini-bar"><div id="battBar" class="mini-bar-fill"></div></div>
+    </div>
+  </div>
+
+  <!-- Modules -->
+  <div class="modules-header" onclick="toggleModules()">
+    <div class="modules-title">
+      Modules
+      <span id="modCount" class="modules-count">—</span>
+    </div>
+    <span id="chevron" class="chevron">▾</span>
+  </div>
+  <div id="modulesBody" class="modules-body">
+    <div class="mod-row"><span class="mod-key">Wake-Word</span><span id="mWake" class="mod-val off">—</span></div>
+    <div class="mod-row"><span class="mod-key">Memory turns</span><span id="mTurns" class="mod-val">—</span></div>
+    <div class="mod-row"><span class="mod-key">Ollama</span><span id="mOllama" class="mod-val off">—</span></div>
+    <div class="mod-row"><span class="mod-key">Onshape</span><span id="mOnshape" class="mod-val off">—</span></div>
+    <div class="mod-row"><span class="mod-key">Doc Search</span><span id="mDoc" class="mod-val on">Active</span></div>
+    <div class="mod-row"><span class="mod-key">MCP servers</span><span id="mMcp" class="mod-val off">—</span></div>
+    <div class="mod-row"><span class="mod-key">Gestures</span><span id="mGestures" class="mod-val off">—</span></div>
+  </div>
+
+  <!-- Activity stream header -->
+  <div class="stream-header">Activity</div>
+
+  <!-- Stream -->
+  <div id="stream" class="stream"></div>
+</div>
+
+<!-- Command Dock -->
+<div class="dock">
+  <button id="dockMute" class="dock-icon" title="Toggle Mic Mute" onclick="action('toggle_mute')">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+  </button>
+  <button id="dockLocal" class="dock-icon" title="Toggle Local / Cloud Brain" onclick="action('toggle_offline_mode')">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+  </button>
+  <button id="dockGestures" class="dock-icon" title="Toggle Gestures" onclick="action('toggle_gestures')">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 11V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v5"/><path d="M14 10V4a2 2 0 0 0-2-2 2 2 0 0 0-2 2v6"/><path d="M10 10.5V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2a8 8 0 0 1-8-8v-5"/></svg>
+  </button>
+  <button id="dockSleep" class="dock-icon" title="Wake / Sleep" onclick="action('wake_or_sleep')">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/></svg>
+  </button>
+  <div class="dock-sep"></div>
+  <input id="cmdInput" class="dock-input" type="text" placeholder="Ask Jarvis or run a command..." autocomplete="off" onkeydown="if(event.key==='Enter')sendCmd()"/>
+  <button class="dock-send" title="Send" onclick="sendCmd()">
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+  </button>
+</div>
+
+<!-- First-Run Onboarding Wizard -->
+<div id="setupModal" class="modal-backdrop">
+  <div class="modal">
+    <div class="modal-head">
+      <span class="modal-title">Welcome to Jarvis</span>
+      <span class="status-chip">First-run setup</span>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <div class="field-label"><span>Your Name (optional)</span></div>
+        <input id="wizName" class="field-input" type="text" placeholder="How should Jarvis address you?"/>
+      </div>
+      <div class="field">
+        <div class="field-label"><span>Brain Mode</span></div>
+        <div class="seg-group">
+          <button id="wizModeCloud" class="seg-btn active" type="button" onclick="setWizMode('cloud')">Cloud + Local</button>
+          <button id="wizModeLocal" class="seg-btn" type="button" onclick="setWizMode('local')">100% Local Offline</button>
+        </div>
+      </div>
+      <div id="wizCloudPane" class="field">
+        <div class="field-label"><span>Gemini API Key</span></div>
+        <div class="input-row">
+          <input id="wizGeminiKey" class="field-input" type="password" placeholder="Paste Gemini API key..."/>
+          <button class="btn-sm" type="button" onclick="testConn('gemini','wizGeminiKey','wizTestMsg')">Test</button>
+        </div>
+        <div class="field-label" style="margin-top:6px;"><span>Google OAuth JSON (optional)</span></div>
+        <div class="input-row">
+          <input id="wizGoogleOAuth" class="field-input" type="password" placeholder="Paste OAuth JSON or load file"/>
+          <label class="btn-sm" style="cursor:pointer;">File<input type="file" accept=".json" style="display:none" onchange="loadOAuthFile(this,'wizGoogleOAuth','wizTestMsg')"/></label>
+        </div>
+      </div>
+      <div id="wizLocalPane" class="field" style="display:none">
+        <div class="field-label"><span>Local Ollama Model</span></div>
+        <div class="input-row">
+          <select id="wizOllamaSelect" class="field-select"></select>
+          <button class="btn-sm" type="button" onclick="testConn('ollama','wizOllamaSelect','wizTestMsg')">Test</button>
+        </div>
+      </div>
+      <div id="wizTestMsg" class="inline-msg"></div>
+    </div>
+    <div class="modal-foot">
+      <div class="foot-actions">
+        <button class="btn-sm primary" type="button" onclick="finishSetup()">Finish Setup</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Tabbed Settings Modal -->
+<div id="settingsModal" class="modal-backdrop">
+  <div class="modal">
+    <div class="modal-head">
+      <span class="modal-title">Settings</span>
+      <button class="win-btn close" type="button" onclick="closeSettings()">
+        <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 3l10 10M13 3L3 13"/></svg>
+      </button>
+    </div>
+    <div class="modal-tabs">
+      <button class="tab-btn active" id="tabBtnGeneral" onclick="switchTab('general')">General</button>
+      <button class="tab-btn" id="tabBtnKeys" onclick="switchTab('keys')">API Keys</button>
+      <button class="tab-btn" id="tabBtnModules" onclick="switchTab('modules')">Modules</button>
+    </div>
+    <div class="modal-body">
+      <div class="tab-pane active" id="paneGeneral">
+        <div class="field">
+          <div class="field-label"><span>Your Name</span></div>
+          <input id="setUserName" class="field-input" type="text" placeholder="Optional display name"/>
+        </div>
+        <div class="field">
+          <div class="field-label"><span>Assistant Instructions / Bio</span></div>
+          <textarea id="setUserContext" class="field-textarea" placeholder="Optional context (e.g., role, study focus, response style)"></textarea>
+        </div>
+        <div class="field">
+          <div class="field-label"><span>Default Mode</span></div>
+          <div class="seg-group">
+            <button id="setModeCloud" class="seg-btn active" type="button" onclick="setDefaultMode('cloud')">Cloud</button>
+            <button id="setModeLocal" class="seg-btn" type="button" onclick="setDefaultMode('local')">Local</button>
+          </div>
+        </div>
+        <div class="field">
+          <div class="field-label"><span>Ollama Model</span></div>
+          <div class="input-row">
+            <select id="setOllamaSelect" class="field-select" onchange="syncCustomModelInput()"></select>
+            <input id="setOllamaCustom" class="field-input" type="text" placeholder="qwen3.5:4b"/>
+          </div>
+        </div>
+        <div class="field">
+          <div class="field-label"><span>Local Documents Search Folder</span></div>
+          <input id="setDocRoot" class="field-input" type="text" placeholder="Documents folder path"/>
+        </div>
+      </div>
+
+      <div class="tab-pane" id="paneKeys">
+        <div class="field">
+          <div class="field-label">
+            <span>Gemini API Key</span>
+            <span id="geminiKeyStatus" class="status-chip">Not configured</span>
+          </div>
+          <div class="input-row">
+            <input id="setGeminiKey" class="field-input" type="password" placeholder="Leave blank to keep existing"/>
+            <button class="btn-sm" type="button" onclick="testConn('gemini','setGeminiKey','keysTestMsg')">Test</button>
+            <button class="btn-sm" type="button" onclick="clearKey('gemini_api_key','keysTestMsg')">Clear</button>
+          </div>
+        </div>
+        <div class="field">
+          <div class="field-label">
+            <span>Onshape Access Key</span>
+            <span id="onshapeKeyStatus" class="status-chip">Not configured</span>
+          </div>
+          <input id="setOnshapeAccess" class="field-input" type="password" placeholder="Access key (leave blank to keep)"/>
+        </div>
+        <div class="field">
+          <div class="field-label"><span>Onshape Secret Key</span></div>
+          <div class="input-row">
+            <input id="setOnshapeSecret" class="field-input" type="password" placeholder="Secret key (leave blank to keep)"/>
+            <button class="btn-sm" type="button" onclick="testConn('onshape','setOnshapeAccess','keysTestMsg')">Test</button>
+            <button class="btn-sm" type="button" onclick="clearKey('onshape','keysTestMsg')">Clear</button>
+          </div>
+        </div>
+        <div class="field">
+          <div class="field-label">
+            <span>Google OAuth JSON (optional)</span>
+            <span id="googleOAuthStatus" class="status-chip">Not configured</span>
+          </div>
+          <div class="input-row">
+            <input id="setGoogleOAuth" class="field-input" type="password" placeholder="Paste OAuth JSON or load file"/>
+            <label class="btn-sm" style="cursor:pointer;">File<input type="file" accept=".json" style="display:none" onchange="loadOAuthFile(this,'setGoogleOAuth','keysTestMsg')"/></label>
+            <button class="btn-sm" type="button" onclick="clearKey('google_oauth_json','keysTestMsg')">Clear</button>
+          </div>
+        </div>
+        <div id="keysTestMsg" class="inline-msg"></div>
+      </div>
+
+      <div class="tab-pane" id="paneModules">
+        <div class="toggle-row"><span class="toggle-name">Doc Search</span><label class="switch"><input type="checkbox" id="plug_doc_search" onchange="markRestartNote()"/><span class="slider"></span></label></div>
+        <div class="toggle-row"><span class="toggle-name">Procedure Cache</span><label class="switch"><input type="checkbox" id="plug_procedures" onchange="markRestartNote()"/><span class="slider"></span></label></div>
+        <div class="toggle-row"><span class="toggle-name">Onshape CAD</span><label class="switch"><input type="checkbox" id="plug_cad_api" onchange="markRestartNote()"/><span class="slider"></span></label></div>
+        <div class="toggle-row"><span class="toggle-name">MCP Servers</span><label class="switch"><input type="checkbox" id="plug_mcp_client" onchange="markRestartNote()"/><span class="slider"></span></label></div>
+        <div class="toggle-row"><span class="toggle-name">Hand Gestures</span><label class="switch"><input type="checkbox" id="plug_gestures" onchange="markRestartNote()"/><span class="slider"></span></label></div>
+        <div class="toggle-row"><span class="toggle-name">Wake-Word</span><label class="switch"><input type="checkbox" id="plug_wake_word" onchange="markRestartNote()"/><span class="slider"></span></label></div>
+        <div id="restartNote" class="inline-msg warn"></div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button id="factoryResetBtn" class="btn-sm" style="color:var(--accent-red);border-color:rgba(248,113,113,0.3);" type="button" onclick="triggerFactoryReset()">Factory Reset</button>
+      <div id="saveMsg" class="inline-msg"></div>
+      <div class="foot-actions">
+        <button class="btn-sm" type="button" onclick="closeSettings()">Cancel</button>
+        <button class="btn-sm primary" type="button" onclick="saveSettingsForm()">Save Changes</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function(){
+'use strict';
+
+// ── Helpers ─────────────────────────────────────────────────────
+function qs(id){return document.getElementById(id);}
+function clamp(v,lo,hi){return Math.min(hi,Math.max(lo,v||0));}
+
+function formatTime(d){
+  d=d||new Date();
+  return d.toTimeString().slice(0,8);
+}
+
+// ── Stream ───────────────────────────────────────────────────────
+var streamEl=qs('stream');
+var STREAM_MAX=120;
+
+function formatSafeText(raw){
+  var esc=String(raw||'')
+    .replace(/&/g,'&amp;')
+    .replace(/</g,'&lt;')
+    .replace(/>/g,'&gt;');
+  return esc.replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>');
+}
+
+function addLine(src,srcCls,text,ms){
+  var wrap=document.createElement('div');
+  wrap.className='stream-line';
+
+  var timeEl=document.createElement('span');
+  timeEl.className='sl-time';
+  timeEl.textContent=formatTime();
+
+  var srcEl=document.createElement('span');
+  srcEl.className='sl-src '+(srcCls||'sys');
+  srcEl.textContent=src||'sys';
+
+  var textEl=document.createElement('span');
+  textEl.className='sl-text';
+  textEl.innerHTML=formatSafeText(text);
+
+  wrap.appendChild(timeEl);
+  wrap.appendChild(srcEl);
+  wrap.appendChild(textEl);
+
+  if(ms!=null){
+    var msEl=document.createElement('span');
+    msEl.className='sl-ms';
+    msEl.textContent=ms+'ms';
+    wrap.appendChild(msEl);
+  }
+
+  streamEl.appendChild(wrap);
+  while(streamEl.children.length>STREAM_MAX){
+    streamEl.removeChild(streamEl.firstChild);
+  }
+  streamEl.scrollTop=streamEl.scrollHeight;
+}
+
+function parseLogLine(line){
+  // "[HH:MM:SS] [Source] (STATE) message"
+  var m=line.match(/^\[[\d:]+\]\s*\[([^\]]+)\]\s*\([^)]+\)\s*(.*)/);
+  if(!m)return{src:'sys',cls:'sys',text:line};
+  var src=m[1],text=m[2];
+  var cls='sys';
+  if(src==='ToolCall'){
+    var tm=text.match(/^(\w+)\s+completed in (\d+)ms/);
+    if(tm)return{src:tm[1],cls:'tool',text:'',ms:parseInt(tm[2])};
+    var em=text.match(/^Executing (\w+)/);
+    if(em)return{src:em[1],cls:'tool',text:'running'};
+    return{src:src,cls:'tool',text:text};
+  }
+  if(src==='UserText')return{src:'you',cls:'user',text:text};
+  if(src==='LocalBrain')return{src:'local',cls:'local',text:text};
+  if(src==='LiveLoop'||src==='Boot')return{src:src.toLowerCase(),cls:'sys',text:text};
+  return{src:src.toLowerCase(),cls:'sys',text:text};
+}
+
+// ── State colours ────────────────────────────────────────────────
+var STATE_DOT={
+  SETUP_REQUIRED:'#F59E0B',
+  ASLEEP:'#3B4150',
+  LISTENING:'#34D399',
+  CONNECTING:'#F59E0B',
+  THINKING:'#F59E0B',
+  EXECUTING:'#60A5FA',
+  SPEAKING:'#A78BFA',
+  MUTED:'#F87171'
+};
+var STATE_LABEL={
+  SETUP_REQUIRED:'Setup Required',
+  ASLEEP:'Standby',LISTENING:'Listening',CONNECTING:'Connecting',
+  THINKING:'Thinking',EXECUTING:'Executing',SPEAKING:'Speaking',MUTED:'Muted'
+};
+
+var CHIP_SVG='<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>';
+var CLOUD_SVG='<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>';
+
+function applyState(state,muted,offlineMode,activeBrain){
+  var s=(state||'ASLEEP').toUpperCase();
+  var effective=s;
+  if(muted)effective='MUTED';
+  var dot=STATE_DOT[effective]||STATE_DOT.ASLEEP;
+  qs('statusDot').style.background=dot;
+
+  var labelTxt=STATE_LABEL[effective]||effective.charAt(0)+effective.slice(1).toLowerCase();
+  qs('stateLabel').textContent=labelTxt;
+
+  var isLocal=Boolean(offlineMode)||activeBrain==='local'||activeBrain==='Local Ollama';
+  var badge=qs('brainBadge');
+  badge.classList.toggle('local',isLocal);
+  badge.classList.toggle('cloud',!isLocal);
+  qs('brainIcon').innerHTML=isLocal?CHIP_SVG:CLOUD_SVG;
+  qs('brainText').textContent=isLocal?'Local · Qwen':'Cloud · Gemini';
+
+  // dock sleep & local icons synced to telemetry
+  qs('dockSleep').classList.toggle('active-sleep',s!=='ASLEEP');
+  qs('dockLocal').classList.toggle('active-local',isLocal);
+}
+
+// ── Telemetry application ─────────────────────────────────────
+function applyTelemetry(d){
+  if(!d)return;
+  var hw=d.hardware||{};
+  var j=d.jarvis||{};
+
+  // CPU
+  var cpu=Number(hw.cpu_pct||0);
+  qs('cpuVal').textContent=cpu.toFixed(0)+'%';
+  var cpuBar=qs('cpuBar');
+  cpuBar.style.width=clamp(cpu,0,100)+'%';
+  cpuBar.style.background=cpu>80?'#F87171':cpu>60?'#F59E0B':'#8A8F98';
+
+  // RAM
+  var ramUsed=Number(hw.ram_used_gb||0),ramTot=Number(hw.ram_total_gb||0);
+  var ramPct=Number(hw.ram_pct||0);
+  qs('ramVal').textContent=ramUsed.toFixed(1)+' GB';
+  qs('ramSub').textContent=ramUsed.toFixed(1)+' / '+ramTot.toFixed(1)+' GB';
+  var ramBar=qs('ramBar');
+  ramBar.style.width=clamp(ramPct,0,100)+'%';
+  ramBar.style.background=ramPct>85?'#F87171':ramPct>70?'#F59E0B':'#8A8F98';
+
+  // GPU / VRAM (dynamic — no hardcoded model names)
+  if(hw.gpu){
+    var gpuUtil=Number(hw.gpu.utilization_pct||0);
+    var vUsed=Number(hw.gpu.vram_used_gb||0);
+    var vTot=Number(hw.gpu.vram_total_gb||0);
+    var vPct=vTot>0?(vUsed/vTot)*100:0;
+    var shortName=(hw.gpu.gpu_name||hw.gpu.name||'GPU').replace('NVIDIA GeForce ','').replace('Laptop GPU','').trim();
+
+    qs('gpuCell').style.display='';
+    qs('vramCell').style.display='';
+    qs('gpuLabel').textContent=shortName;
+    qs('gpuVal').textContent=gpuUtil+'%';
+    qs('gpuSub').textContent=(hw.gpu.temp_c!=null?hw.gpu.temp_c+' °C':'—');
+    var gpuBar=qs('gpuBar');
+    gpuBar.style.width=clamp(gpuUtil,0,100)+'%';
+    gpuBar.style.background=gpuUtil>80?'#F87171':gpuUtil>60?'#F59E0B':'#8A8F98';
+
+    qs('vramVal').textContent=vUsed.toFixed(2)+' GB';
+    qs('vramSub').textContent=vUsed.toFixed(2)+' / '+vTot.toFixed(1)+' GB';
+    var vBar=qs('vramBar');
+    vBar.style.width=clamp(vPct,0,100)+'%';
+    vBar.style.background=vPct>85?'#F87171':vPct>70?'#F59E0B':'#8A8F98';
+  }
+
+  // Battery
+  if(hw.battery){
+    var bp=Number(hw.battery.percent||0);
+    qs('battVal').textContent=bp.toFixed(0)+'%';
+    qs('battSub').textContent=hw.battery.plugged?'Charging':'On Battery';
+    var bBar=qs('battBar');
+    bBar.style.width=clamp(bp,0,100)+'%';
+    bBar.style.background=bp<20&&!hw.battery.plugged?'#F87171':'#8A8F98';
+  } else {
+    qs('battVal').textContent='AC';
+    qs('battSub').textContent='Plugged in';
+    qs('battBar').style.width='100%';
+  }
+
+  // Modules row
+  var active=0;
+  function modSet(id,on,label){
+    var el=qs(id);
+    el.textContent=label||( on?'Active':'Off');
+    el.className='mod-val '+(on?'on':'off');
+    if(on)active++;
+  }
+  modSet('mWake',j.wake_word_active,'Active');
+  qs('mTurns').textContent=String(j.memory_turns||0);
+  qs('mTurns').className='mod-val '+(j.memory_turns>0?'on':'off');
+  if(j.memory_turns>0)active++;
+  modSet('mOllama',j.ollama_loaded,'Ready');
+  modSet('mOnshape',j.onshape_configured,'Configured');
+  qs('mDoc').textContent='Active'; qs('mDoc').className='mod-val on'; active++;
+  var mcpOn=(j.mcp_connected||0)>0;
+  qs('mMcp').textContent=(j.mcp_connected||0)+'/'+(j.mcp_configured||0);
+  qs('mMcp').className='mod-val '+(mcpOn?'on':'off');
+  if(mcpOn)active++;
+  var gestTxt=j.gestures_active?(j.gesture_mode||'on'):'Off';
+  qs('mGestures').textContent=gestTxt;
+  qs('mGestures').className='mod-val '+(j.gestures_active?'on':'off');
+  if(j.gestures_active)active++;
+
+  qs('modCount').textContent=active+' active';
+
+  // Dock icon states
+  qs('dockMute').classList.toggle('active-mute',Boolean(j.muted));
+  qs('dockLocal').classList.toggle('active-local',Boolean(j.offline_mode));
+  qs('dockGestures').classList.toggle('active-gestures',Boolean(j.gestures_active));
+
+  applyState(j.state,j.muted,j.offline_mode,j.active_brain);
+}
+
+// ── Modules toggle ───────────────────────────────────────────────
+var modulesOpen=false;
+function toggleModules(){
+  modulesOpen=!modulesOpen;
+  var body=qs('modulesBody');
+  var chev=qs('chevron');
+  body.classList.toggle('open',modulesOpen);
+  chev.classList.toggle('open',modulesOpen);
+}
+
+// ── API helpers ──────────────────────────────────────────────────
+function action(act){
+  fetch('/api/hud/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:act})})
+  .catch(function(){});
+}
+function sendCmd(){
+  var inp=qs('cmdInput');
+  var txt=(inp.value||'').trim();
+  if(!txt)return;
+  inp.value='';
+  fetch('/api/hud/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:txt})})
+  .catch(function(){addLine('err','sys','Command send failed');});
+}
+
+// ── Pin / win controls ───────────────────────────────────────────
+var pinned=false;
+function togglePin(){
+  if(window.pywebview&&window.pywebview.api){
+    window.pywebview.api.toggle_on_top().then(function(v){
+      pinned=Boolean(v);
+      qs('pinBtn').classList.toggle('active',pinned);
+    });
+  }
+}
+function winMin(){if(window.pywebview&&window.pywebview.api)window.pywebview.api.minimize();}
+function winClose(){if(window.pywebview&&window.pywebview.api)window.pywebview.api.close();}
+
+// Make them global (called inline)
+window.togglePin=togglePin; window.winMin=winMin; window.winClose=winClose;
+window.toggleModules=toggleModules;
+window.action=action; window.sendCmd=sendCmd;
+
+// ── Settings & First-Run Setup Wizard ────────────────────────────
+var wizMode='cloud';
+var setDefaultModeVal='cloud';
+var pendingClearSecrets=[];
+var initialPluginsSnapshot='';
+
+function setInlineMsg(id,text,cls){
+  var el=qs(id);
+  if(!el)return;
+  el.textContent=text||'';
+  el.className='inline-msg '+(cls||'');
+}
+
+function populateModelSelect(selectEl,models,selected){
+  selectEl.innerHTML='';
+  var list=Array.isArray(models)?models.slice():[];
+  if(selected&&list.indexOf(selected)===-1)list.unshift(selected);
+  if(!list.length)list.push(selected||'qwen3.5:4b');
+  list.forEach(function(m){
+    var opt=document.createElement('option');
+    opt.value=m;opt.textContent=m;
+    selectEl.appendChild(opt);
+  });
+  var customOpt=document.createElement('option');
+  customOpt.value='__custom__';customOpt.textContent='Custom model...';
+  selectEl.appendChild(customOpt);
+  selectEl.value=selected||list[0];
+}
+
+function syncCustomModelInput(){
+  var sel=qs('setOllamaSelect').value;
+  var inp=qs('setOllamaCustom');
+  if(sel!=='__custom__')inp.value=sel;
+}
+
+function setWizMode(m){
+  wizMode=m==='local'?'local':'cloud';
+  qs('wizModeCloud').classList.toggle('active',wizMode==='cloud');
+  qs('wizModeLocal').classList.toggle('active',wizMode==='local');
+  qs('wizCloudPane').style.display=wizMode==='cloud'?'':'none';
+  qs('wizLocalPane').style.display=wizMode==='local'?'':'none';
+  setInlineMsg('wizTestMsg','','');
+}
+
+function setDefaultMode(m){
+  setDefaultModeVal=m==='local'?'local':'cloud';
+  qs('setModeCloud').classList.toggle('active',setDefaultModeVal==='cloud');
+  qs('setModeLocal').classList.toggle('active',setDefaultModeVal==='local');
+}
+
+function switchTab(tab){
+  ['general','keys','modules'].forEach(function(t){
+    var cap=t.charAt(0).toUpperCase()+t.slice(1);
+    qs('tabBtn'+cap).classList.toggle('active',t===tab);
+    qs('pane'+cap).classList.toggle('active',t===tab);
+  });
+}
+
+function markRestartNote(){
+  var cur=collectPlugins();
+  var changed=JSON.stringify(cur)!==initialPluginsSnapshot;
+  qs('restartNote').textContent=changed?'Restart Jarvis to apply module changes':'';
+}
+
+function collectPlugins(){
+  return {
+    doc_search:Boolean(qs('plug_doc_search').checked),
+    procedures:Boolean(qs('plug_procedures').checked),
+    cad_api:Boolean(qs('plug_cad_api').checked),
+    mcp_client:Boolean(qs('plug_mcp_client').checked),
+    gestures:Boolean(qs('plug_gestures').checked),
+    wake_word:Boolean(qs('plug_wake_word').checked)
+  };
+}
+
+function applySettingsResponse(data){
+  var s=(data&&data.settings)||{};
+  var models=(data&&data.installed_models)||[];
+  qs('setUserName').value=s.user_name||'';
+  qs('setUserContext').value=s.user_context||'';
+  setDefaultMode(s.default_mode||'cloud');
+  populateModelSelect(qs('setOllamaSelect'),models,s.ollama_model||'qwen3.5:4b');
+  qs('setOllamaCustom').value=s.ollama_model||'qwen3.5:4b';
+  qs('setDocRoot').value=s.doc_search_root||'';
+
+  var gOk=Boolean(data&&data.has_gemini_key);
+  var goOk=Boolean(data&&data.has_google_oauth);
+  var oOk=Boolean(data&&data.has_onshape_keys);
+  qs('geminiKeyStatus').textContent=gOk?'Encrypted in DPAPI vault':'Not configured';
+  qs('geminiKeyStatus').className='status-chip '+(gOk?'ok':'');
+  qs('googleOAuthStatus').textContent=goOk?'Encrypted in DPAPI vault':'Not configured';
+  qs('googleOAuthStatus').className='status-chip '+(goOk?'ok':'');
+  qs('onshapeKeyStatus').textContent=oOk?'Encrypted in DPAPI vault':'Not configured';
+  qs('onshapeKeyStatus').className='status-chip '+(oOk?'ok':'');
+
+  var plugs=s.enabled_plugins||{};
+  ['doc_search','procedures','cad_api','mcp_client','gestures','wake_word'].forEach(function(k){
+    var cb=qs('plug_'+k);
+    if(cb)cb.checked=plugs[k]!==false;
+  });
+  initialPluginsSnapshot=JSON.stringify(collectPlugins());
+  qs('restartNote').textContent='';
+  pendingClearSecrets=[];
+  resetArmed=false;
+  qs('factoryResetBtn').textContent='Factory Reset';
+  qs('setGeminiKey').value='';
+  qs('setGoogleOAuth').value='';
+  qs('setOnshapeAccess').value='';
+  qs('setOnshapeSecret').value='';
+
+  populateModelSelect(qs('wizOllamaSelect'),models,s.ollama_model||'qwen3.5:4b');
+  if(data&&data.needs_setup){
+    qs('setupModal').classList.add('open');
+  }
+}
+
+function loadSettingsState(){
+  fetch('/api/settings')
+    .then(function(r){return r.json();})
+    .then(applySettingsResponse)
+    .catch(function(){});
+}
+
+function openSettings(){
+  setInlineMsg('saveMsg','','');
+  setInlineMsg('keysTestMsg','','');
+  loadSettingsState();
+  qs('settingsModal').classList.add('open');
+}
+function closeSettings(){qs('settingsModal').classList.remove('open');}
+
+function clearKey(kind,msgId){
+  if(kind==='gemini_api_key'){
+    pendingClearSecrets.push('gemini_api_key');
+    qs('setGeminiKey').value='';
+    qs('geminiKeyStatus').textContent='Marked for removal';
+    qs('geminiKeyStatus').className='status-chip';
+  } else if(kind==='google_oauth_json'){
+    pendingClearSecrets.push('google_oauth_json','google_token_json');
+    qs('setGoogleOAuth').value='';
+    qs('googleOAuthStatus').textContent='Marked for removal';
+    qs('googleOAuthStatus').className='status-chip';
+  } else {
+    pendingClearSecrets.push('onshape.access_key','onshape.secret_key');
+    qs('setOnshapeAccess').value='';
+    qs('setOnshapeSecret').value='';
+    qs('onshapeKeyStatus').textContent='Marked for removal';
+    qs('onshapeKeyStatus').className='status-chip';
+  }
+  setInlineMsg(msgId,'Will remove on Save Changes.','warn');
+}
+
+function loadOAuthFile(fileInput,targetId,msgId){
+  var f=fileInput.files&&fileInput.files[0];
+  if(!f)return;
+  var r=new FileReader();
+  r.onload=function(){
+    qs(targetId).value=String(r.result||'').trim();
+    setInlineMsg(msgId,'Loaded '+f.name+' (encrypted on save).','ok');
+  };
+  r.readAsText(f);
+}
+
+var resetArmed=false;
+function triggerFactoryReset(){
+  if(!resetArmed){
+    resetArmed=true;
+    qs('factoryResetBtn').textContent='Confirm Wipe?';
+    setInlineMsg('saveMsg','Click "Confirm Wipe?" again to wipe vault & reset.','warn');
+    return;
+  }
+  resetArmed=false;
+  setInlineMsg('saveMsg','Wiping vault & resetting...','');
+  fetch('/api/settings/factory_reset',{method:'POST'})
+    .then(function(r){return r.json();})
+    .then(function(res){
+      if(res.ok){
+        closeSettings();
+        applySettingsResponse(res);
+        qs('setupModal').classList.add('open');
+      } else {
+        setInlineMsg('saveMsg','Factory reset failed.','err');
+      }
+    })
+    .catch(function(){setInlineMsg('saveMsg','Factory reset failed.','err');});
+}
+
+function testConn(target,inputId,msgId){
+  var body={target:target};
+  if(target==='gemini')body.gemini_api_key=qs(inputId).value.trim();
+  if(target==='ollama')body.ollama_model=qs(inputId).value;
+  if(target==='onshape'){
+    body.onshape_access_key=qs('setOnshapeAccess').value.trim();
+    body.onshape_secret_key=qs('setOnshapeSecret').value.trim();
+  }
+  setInlineMsg(msgId,'Testing '+target+'...','');
+  fetch('/api/settings/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+    .then(function(r){return r.json();})
+    .then(function(res){setInlineMsg(msgId,res.message||(res.ok?'OK':'Failed'),res.ok?'ok':'err');})
+    .catch(function(){setInlineMsg(msgId,'Test request failed.','err');});
+}
+
+function finishSetup(){
+  var body={
+    user_name:qs('wizName').value.trim(),
+    default_mode:wizMode
+  };
+  if(wizMode==='cloud'){
+    var gk=qs('wizGeminiKey').value.trim();
+    var go=qs('wizGoogleOAuth').value.trim();
+    if(gk)body.gemini_api_key=gk;
+    if(go)body.google_oauth_json=go;
+  } else {
+    var om=qs('wizOllamaSelect').value;
+    if(om&&om!=='__custom__')body.ollama_model=om;
+  }
+  setInlineMsg('wizTestMsg','Saving...','');
+  fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+    .then(function(r){return r.json();})
+    .then(function(res){
+      if(res.ok){
+        qs('setupModal').classList.remove('open');
+        applySettingsResponse(res);
+      } else {
+        setInlineMsg('wizTestMsg','Save failed.','err');
+      }
+    })
+    .catch(function(){setInlineMsg('wizTestMsg','Failed to save setup.','err');});
+}
+
+function saveSettingsForm(){
+  var selModel=qs('setOllamaSelect').value;
+  var customModel=qs('setOllamaCustom').value.trim();
+  var chosenModel=(selModel==='__custom__'?customModel:(customModel||selModel))||'qwen3.5:4b';
+  var body={
+    user_name:qs('setUserName').value.trim(),
+    user_context:qs('setUserContext').value.trim(),
+    default_mode:setDefaultModeVal,
+    ollama_model:chosenModel,
+    doc_search_root:qs('setDocRoot').value.trim(),
+    enabled_plugins:collectPlugins(),
+    clear_secrets:pendingClearSecrets.slice()
+  };
+  var gk=qs('setGeminiKey').value.trim();
+  var go=qs('setGoogleOAuth').value.trim();
+  var ak=qs('setOnshapeAccess').value.trim();
+  var sk=qs('setOnshapeSecret').value.trim();
+  if(gk)body.gemini_api_key=gk;
+  if(go)body.google_oauth_json=go;
+  if(ak)body.onshape_access_key=ak;
+  if(sk)body.onshape_secret_key=sk;
+
+  setInlineMsg('saveMsg','Saving...','');
+  fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+    .then(function(r){return r.json();})
+    .then(function(res){
+      if(res.ok){
+        applySettingsResponse(res);
+        setInlineMsg('saveMsg',res.restart_required?'Saved (restart to apply module changes).':'Saved.',res.restart_required?'warn':'ok');
+        if(!res.restart_required)setTimeout(closeSettings,450);
+      } else {
+        setInlineMsg('saveMsg','Failed to save settings.','err');
+      }
+    })
+    .catch(function(){setInlineMsg('saveMsg','Failed to save settings.','err');});
+}
+
+window.openSettings=openSettings; window.closeSettings=closeSettings;
+window.switchTab=switchTab; window.setWizMode=setWizMode; window.setDefaultMode=setDefaultMode;
+window.syncCustomModelInput=syncCustomModelInput; window.markRestartNote=markRestartNote;
+window.testConn=testConn; window.clearKey=clearKey;
+window.loadOAuthFile=loadOAuthFile; window.triggerFactoryReset=triggerFactoryReset;
+window.finishSetup=finishSetup; window.saveSettingsForm=saveSettingsForm;
+
+// ── WebSocket with exponential backoff ───────────────────────────
+var banner=qs('banner');
+var bannerText=qs('bannerText');
+var ws=null;
+var backoff=500;
+var MAX_BACKOFF=16000;
+var reconnectTimer=null;
+
+function connect(){
+  if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null;}
+  if(ws){
+    ws.onclose=ws.onerror=null;
+    try{ws.close();}catch(e){}
+  }
+  var proto=location.protocol==='https:'?'wss:':'ws:';
+  ws=new WebSocket(proto+'//'+location.host+'/ws/telemetry');
+
+  ws.onopen=function(){
+    backoff=500;
+    banner.classList.remove('visible');
+  };
+
+  ws.onmessage=function(ev){
+    try{
+      var msg=JSON.parse(ev.data);
+      if(msg.type==='telemetry'){
+        applyTelemetry(msg.data);
+      } else if(msg.type==='logs_init'&&Array.isArray(msg.logs)){
+        streamEl.innerHTML='';
+        msg.logs.slice(-30).forEach(function(line){
+          var p=parseLogLine(line);
+          if(p.text||p.ms!=null) addLine(p.src,p.cls,p.text,p.ms||null);
+        });
+      } else if(msg.type==='log'&&msg.line){
+        var p=parseLogLine(msg.line);
+        if(p.text||p.ms!=null) addLine(p.src,p.cls,p.text,p.ms||null);
+      } else if(msg.type==='tool_event'){
+        if(msg.status==='running'){
+          addLine(msg.tool,'tool','running');
+        } else {
+          addLine(msg.tool,'tool','',msg.duration_ms);
+        }
+      } else if(msg.type==='local_reply'&&msg.text){
+        addLine('local','local',msg.text);
+      }
+    } catch(e){}
+  };
+
+  ws.onerror=function(){
+    try{ws.close();}catch(e){}
+  };
+  ws.onclose=function(){
+    banner.classList.add('visible');
+    bannerText.textContent='Backend offline — reconnecting in '+(backoff/1000).toFixed(1)+'s…';
+    if(!reconnectTimer){
+      reconnectTimer=setTimeout(function(){
+        reconnectTimer=null;
+        backoff=Math.min(backoff*1.6,MAX_BACKOFF);
+        connect();
+loadSettingsState();
+      },backoff);
+    }
+  };
+}
+
+connect();
+loadSettingsState();
+
+})();
+</script>
+</body>
+</html>
