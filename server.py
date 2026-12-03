@@ -1,13 +1,15 @@
 import asyncio
+import sqlite3
 from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from main import Priority
-from paths import APP_DIR
+import paths
 
 
 HUD_HTML = """<!DOCTYPE html>
@@ -208,7 +210,10 @@ def create_app(jarvis) -> FastAPI:
         allow_credentials=True,
     )
 
-    _HUD_HTML_PATH = APP_DIR / "ui" / "hud.html"
+    _UI_DIR = paths.APP_DIR / "ui"
+    _HUD_HTML_PATH = _UI_DIR / "hud.html"
+    if _UI_DIR.exists():
+        app.mount("/ui", StaticFiles(directory=str(_UI_DIR)), name="ui")
 
     @app.get("/hud")
     async def serve_hud():
@@ -356,6 +361,12 @@ def create_app(jarvis) -> FastAPI:
                 return {"ok": True, "action": act, "state": "ASLEEP"}
             await jarvis.emit(Priority.USER_WAKE, "MANUAL_WAKE", {})
             return {"ok": True, "action": act, "state": "WAKING"}
+        if act == "stop_speaking":
+            if hasattr(jarvis, "stop_speaking"):
+                jarvis.stop_speaking()
+            if not getattr(jarvis, "live_active", False):
+                jarvis.set_state("SETUP_REQUIRED" if getattr(jarvis, "setup_required", False) else "ASLEEP")
+            return {"ok": True, "action": act, "state": jarvis.state}
         return {"ok": False, "error": f"Unknown HUD action: {act}"}
 
     @app.get("/api/settings")
@@ -590,6 +601,86 @@ def create_app(jarvis) -> FastAPI:
                 return {"ok": False, "message": f"Offline voice test failed: {exc}"}
 
         return {"ok": False, "message": f"Unknown test target: {target}"}
+
+    @app.get("/api/procedures")
+    async def api_list_procedures():
+        from procedures import list_saved_procedures
+        res = await asyncio.to_thread(list_saved_procedures)
+        return {"ok": True, **res}
+
+    @app.delete("/api/procedures/{proc_id}")
+    async def api_delete_procedure(proc_id: str):
+        from fastapi.responses import JSONResponse
+        from procedures import delete_procedure
+        res = await asyncio.to_thread(delete_procedure, proc_id, True)
+        if not res.get("ok"):
+            return JSONResponse(res, status_code=404)
+        return res
+
+    def _collect_memory_stats_sync() -> Dict[str, Any]:
+        counts = {
+            "turns": 0,
+            "facts": 0,
+            "reminders": 0,
+            "daily_plan": 0,
+            "procedures": 0,
+        }
+        db_path = paths.DB_PATH
+        db_size_bytes = 0
+        if db_path.exists():
+            try:
+                db_size_bytes = int(db_path.stat().st_size)
+                conn = sqlite3.connect(str(db_path), timeout=1.5)
+                try:
+                    existing = {
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        ).fetchall()
+                    }
+                    for tbl in list(counts.keys()):
+                        if tbl in existing:
+                            row = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()
+                            counts[tbl] = int(row[0]) if row else 0
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+
+        vectors = 0
+        collections: Dict[str, int] = {}
+        chroma_sqlite = paths.CHROMA_DIR / "chroma.sqlite3"
+        if chroma_sqlite.exists():
+            try:
+                c_conn = sqlite3.connect(str(chroma_sqlite), timeout=1.5)
+                try:
+                    rows = c_conn.execute(
+                        "SELECT c.name, COUNT(DISTINCT e.embedding_id) "
+                        "FROM collections c "
+                        "LEFT JOIN segments s ON s.collection = c.id "
+                        "LEFT JOIN embeddings e ON e.segment_id = s.id "
+                        "GROUP BY c.id, c.name"
+                    ).fetchall()
+                    for cname, cnt in rows:
+                        n = int(cnt or 0)
+                        collections[str(cname)] = n
+                        vectors += n
+                finally:
+                    c_conn.close()
+            except Exception:
+                pass
+
+        return {
+            "ok": True,
+            **counts,
+            "vectors": vectors,
+            "collections": collections,
+            "db_size_bytes": db_size_bytes,
+        }
+
+    @app.get("/api/memory/stats")
+    async def api_memory_stats():
+        return await asyncio.to_thread(_collect_memory_stats_sync)
 
     @app.websocket("/ws/telemetry")
     async def ws_telemetry(ws: WebSocket):

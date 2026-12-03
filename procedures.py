@@ -624,16 +624,28 @@ def list_saved_procedures() -> Dict[str, Any]:
     _ensure_initialized()
     conn = _get_conn()
     rows = conn.execute(
-        "SELECT id, intent_template, status, risk_level, success_count, fail_count, last_used "
+        "SELECT id, intent_template, steps_json, status, risk_level, success_count, fail_count, last_used, created_at "
         "FROM procedures ORDER BY success_count DESC, created_at DESC"
     ).fetchall()
+    items: List[Dict[str, Any]] = []
+    for r in rows:
+        entry = dict(r)
+        raw_steps = entry.pop("steps_json", "[]")
+        try:
+            parsed_steps = json.loads(raw_steps or "[]")
+        except Exception:
+            parsed_steps = []
+        entry["tools"] = [
+            str(s.get("tool")) for s in parsed_steps if isinstance(s, dict) and s.get("tool")
+        ]
+        items.append(entry)
     return {
-        "count": len(rows),
-        "procedures": [dict(r) for r in rows],
+        "count": len(items),
+        "procedures": items,
     }
 
 
-def delete_procedure(procedure_id_or_query: str) -> Dict[str, Any]:
+def delete_procedure(procedure_id_or_query: str, exact_id: bool = False) -> Dict[str, Any]:
     """Delete a saved Tier-0 procedure by ID or matching intent text from SQLite and ChromaDB."""
     _ensure_initialized()
     q = (procedure_id_or_query or "").strip()
@@ -641,10 +653,13 @@ def delete_procedure(procedure_id_or_query: str) -> Dict[str, Any]:
         return {"ok": False, "error": "procedure_id_or_query is required"}
 
     conn = _get_conn()
-    rows = conn.execute(
-        "SELECT id FROM procedures WHERE id=? OR LOWER(intent_template) LIKE ?",
-        (q, f"%{q.lower()}%"),
-    ).fetchall()
+    if exact_id:
+        rows = conn.execute("SELECT id FROM procedures WHERE id=?", (q,)).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT id FROM procedures WHERE id=? OR LOWER(intent_template) LIKE ?",
+            (q, f"%{q.lower()}%"),
+        ).fetchall()
     ids = [r["id"] for r in rows]
     if not ids:
         return {"ok": False, "deleted": 0, "message": f"No procedure matching '{q}'."}

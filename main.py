@@ -19,7 +19,8 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 if sys.stdout is None or sys.stderr is None:
-    _boot_log = open(BASE_DIR / "jarvis_boot.log", "a", encoding="utf-8", buffering=1)
+    from paths import LOG_DIR as _LOG_DIR
+    _boot_log = open(_LOG_DIR / "jarvis_boot.log", "a", encoding="utf-8", buffering=1)
     if sys.stdout is None:
         sys.stdout = _boot_log
     if sys.stderr is None:
@@ -850,6 +851,8 @@ class JarvisCore:
                                 if getattr(sc, "turn_complete", False):
                                     jarvis_text = "".join(transcript_buf).strip()
                                     user_text = " ".join(user_tx_full).strip()
+                                    if user_text:
+                                        self.log_and_broadcast("UserText", user_text)
                                     if jarvis_text:
                                         self.log_and_broadcast("Jarvis", jarvis_text)
                                     # Persist turn to SQLite + ChromaDB immediately
