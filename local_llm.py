@@ -291,6 +291,61 @@ DIRECT_RETURN_TOOLS = frozenset({
     "recall_notes",
 })
 
+MAX_TOOL_RESULT_CHARS = 2400
+_MAX_RECENT_MESSAGES = 6
+
+
+def _truncate_tool_result(result: Any, max_chars: int = MAX_TOOL_RESULT_CHARS) -> str:
+    """Truncate oversized tool output cleanly so local Ollama never overflows num_ctx."""
+    raw = str(result if result is not None else "")
+    limit = max(200, int(max_chars))
+    if len(raw) <= limit:
+        return raw
+    suffix = "\n...[truncated]"
+    cut = max(0, limit - len(suffix))
+    return raw[:cut].rstrip() + suffix
+
+
+def _msg_role(m: Any) -> str:
+    if isinstance(m, dict):
+        return str(m.get("role") or "")
+    return str(getattr(m, "role", "") or "")
+
+
+def _compact_messages_for_context(
+    messages: List[Any],
+    max_tail: int = _MAX_RECENT_MESSAGES,
+    older_tool_chars: int = 1200,
+) -> List[Any]:
+    """Keep system prompt + recent tail (~6 messages) and trim verbose tool outputs."""
+    if not messages:
+        return []
+    sys_msgs = [messages[0]] if _msg_role(messages[0]) == "system" else []
+    body = messages[1:] if sys_msgs else list(messages)
+
+    tail = list(body[-max_tail:]) if max_tail > 0 else []
+    while tail and _msg_role(tail[0]) == "tool":
+        tail.pop(0)
+
+    compacted: List[Any] = []
+    tail_len = len(tail)
+    for idx, m in enumerate(tail):
+        is_older = idx < max(0, tail_len - 2)
+        if isinstance(m, dict) and m.get("role") == "tool" and is_older:
+            trimmed = dict(m)
+            trimmed["content"] = _truncate_tool_result(trimmed.get("content", ""), max_chars=older_tool_chars)
+            compacted.append(trimmed)
+        else:
+            compacted.append(m)
+    return sys_msgs + compacted
+
+
+def _is_context_length_error(exc: Exception) -> bool:
+    low = str(exc).lower()
+    if "context length" in low or "prompt too long" in low or "too many tokens" in low:
+        return True
+    return "400" in low and ("context" in low or "token" in low)
+
 
 def run_local_agent(
     user_text: str,
@@ -350,22 +405,23 @@ def run_local_agent(
     last_reply = ""
 
     for _ in range(max(1, int(max_steps))):
-        profile = {"num_ctx": 4096, "agent_num_predict": 320, "keep_alive": target_keep_alive}
+        profile = {"num_ctx": 8192, "agent_num_predict": 320, "keep_alive": target_keep_alive}
         try:
             from telemetry import get_local_power_profile
             profile = get_local_power_profile()
         except Exception:
             pass
         options = {
-            "num_ctx": int(profile.get("num_ctx", 4096)),
+            "num_ctx": int(profile.get("num_ctx", 8192)),
             "num_predict": int(profile.get("agent_num_predict", 320)),
             "temperature": 0.2,
             "presence_penalty": 0.0,
         }
         turn_keep_alive = str(profile.get("keep_alive") or target_keep_alive)
+        bounded_messages = _compact_messages_for_context(messages, max_tail=_MAX_RECENT_MESSAGES)
         kwargs: Dict[str, Any] = {
             "model": target_model,
-            "messages": messages,
+            "messages": bounded_messages,
             "think": False,
             "options": options,
             "keep_alive": turn_keep_alive,
@@ -373,11 +429,27 @@ def run_local_agent(
         if tools_list:
             kwargs["tools"] = tools_list
 
+        def _invoke_chat(chat_kwargs: Dict[str, Any]):
+            try:
+                return client.chat(**chat_kwargs)
+            except TypeError:
+                chat_kwargs.pop("think", None)
+                return client.chat(**chat_kwargs)
+
         try:
-            response = client.chat(**kwargs)
-        except TypeError:
-            kwargs.pop("think", None)
-            response = client.chat(**kwargs)
+            response = _invoke_chat(kwargs)
+        except Exception as chat_exc:
+            if not _is_context_length_error(chat_exc):
+                raise
+            # Graceful recovery: drop older history turns & compact tool outputs to 1200 chars, retry once
+            retry_msgs = _compact_messages_for_context(messages, max_tail=3, older_tool_chars=1200)
+            for idx, rm in enumerate(retry_msgs):
+                if isinstance(rm, dict) and rm.get("role") == "tool":
+                    rm_copy = dict(rm)
+                    rm_copy["content"] = _truncate_tool_result(rm_copy.get("content", ""), max_chars=1200)
+                    retry_msgs[idx] = rm_copy
+            kwargs["messages"] = retry_msgs
+            response = _invoke_chat(kwargs)
 
         msg = response.message
         messages.append(msg)
@@ -440,7 +512,7 @@ def run_local_agent(
                 {
                     "role": "tool",
                     "tool_name": fname,
-                    "content": str(result)[:2000],
+                    "content": _truncate_tool_result(result, max_chars=MAX_TOOL_RESULT_CHARS),
                 }
             )
 

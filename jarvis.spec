@@ -12,6 +12,8 @@ if os.path.exists("default_procedures.json"):
     datas.append(("default_procedures.json", "."))
 if os.path.exists("models"):
     datas.append(("models", "models"))
+if os.path.exists("browser_extension"):
+    datas.append(("browser_extension", "browser_extension"))
 
 binaries = []
 hiddenimports = [
@@ -30,6 +32,8 @@ hiddenimports = [
     "clr",
     "clr_loader",
     "pythonnet",
+    "python_multipart",
+    "multipart",
     "chromadb.utils.embedding_functions.onnx_mini_lm_l6_v2",
 ]
 

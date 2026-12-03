@@ -2714,6 +2714,46 @@ def register_tools(jarvis) -> List:
         except Exception as web_err:
             return {"error": f"Internet search failed: {web_err}"}
 
+    def search_external_ai_memory(query: str = "", provider: str = "") -> str:
+        """Searches synced ChatGPT, Claude, Gemini, and imported external AI conversations. Leave provider empty to search ALL providers (ChatGPT, Claude, Gemini) in a single call. Call this tool ONCE with a short keyword query or empty string for the latest chats—do NOT call it separately for each provider."""
+        from ai_memory_bridge import search_external_memory
+
+        q = (query or "").strip()
+        raw_p = (provider or "").strip().lower()
+        alias_map = {
+            "openai": "chatgpt",
+            "gpt": "chatgpt",
+            "anthropic": "claude",
+            "google": "gemini",
+            "bard": "gemini",
+            "all": "",
+            "any": "",
+        }
+        norm_p = alias_map.get(raw_p, raw_p)
+        if norm_p not in ("", "chatgpt", "claude", "gemini", "other"):
+            norm_p = ""
+
+        try:
+            hits = search_external_memory(query=q, provider=norm_p, limit=5)
+        except Exception as exc:
+            return f"External AI memory search error: {exc}"
+
+        if not hits:
+            scope = f" in {norm_p}" if norm_p else ""
+            label = f" for '{q}'" if q else ""
+            return f"No matching external AI memory found{scope}{label}."
+
+        header = (
+            f"Found {len(hits)} external AI memory match(es) for '{q}':"
+            if q
+            else f"Latest {len(hits)} synced external AI conversation(s):"
+        )
+        lines = [header]
+        for h in hits:
+            date_part = f" ({h['date']})" if h.get("date") else ""
+            lines.append(f"- [{h['provider']}] {h['title']}{date_part}: {h['snippet']}")
+        return "\n".join(lines)[:1780]
+
     return [
         launch_jarvis_browser,
         browser_inspect_page,
@@ -2742,4 +2782,5 @@ def register_tools(jarvis) -> List:
         write_clipboard,
         dictate_text,
         search_internet,
+        search_external_ai_memory,
     ]

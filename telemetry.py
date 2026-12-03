@@ -137,7 +137,7 @@ def get_local_power_profile() -> Dict[str, Any]:
             "vision_jpeg_quality": 75,
             "vision_num_predict": 120,
             "agent_num_predict": 180,
-            "num_ctx": 3072,
+            "num_ctx": 6144,
             "keep_alive": "2m",
         }
     return {
@@ -146,7 +146,7 @@ def get_local_power_profile() -> Dict[str, Any]:
         "vision_jpeg_quality": 82,
         "vision_num_predict": 220,
         "agent_num_predict": 320,
-        "num_ctx": 4096,
+        "num_ctx": 8192,
         "keep_alive": "5m",
     }
 

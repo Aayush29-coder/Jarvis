@@ -2,9 +2,9 @@ import asyncio
 import sqlite3
 from typing import Any, Dict, Optional
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, File, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -205,6 +205,7 @@ def create_app(jarvis) -> FastAPI:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://127.0.0.1:8000", "http://localhost:8000", "null"],
+        allow_origin_regex=r"^(https?://(127\.0\.0\.1|localhost)(:\d+)?|chrome-extension://[a-z]+)$",
         allow_methods=["*"],
         allow_headers=["*"],
         allow_credentials=True,
@@ -680,7 +681,172 @@ def create_app(jarvis) -> FastAPI:
 
     @app.get("/api/memory/stats")
     async def api_memory_stats():
-        return await asyncio.to_thread(_collect_memory_stats_sync)
+        stats = await asyncio.to_thread(_collect_memory_stats_sync)
+        try:
+            from ai_memory_bridge import get_bridge_stats
+
+            ext_stats = await asyncio.to_thread(get_bridge_stats)
+            stats["external_threads"] = ext_stats["total_threads"]
+            stats["external_messages"] = ext_stats["total_messages"]
+            stats["provider_counts"] = ext_stats["provider_counts"]
+            stats["last_sync_at"] = ext_stats["last_sync_at"]
+        except Exception:
+            stats.setdefault("external_threads", 0)
+            stats.setdefault("external_messages", 0)
+            stats.setdefault("provider_counts", {})
+            stats.setdefault("last_sync_at", "")
+        return stats
+
+    def _is_local_request(request: Request) -> bool:
+        host = (request.client.host if request.client else "") or ""
+        return host in ("127.0.0.1", "::1", "localhost", "testclient", "")
+
+    @app.post("/api/memory/ingest")
+    async def api_memory_ingest(request: Request, payload: Dict[str, Any] = Body(...)):
+        from ai_memory_bridge import ingest_messages, verify_bridge_token
+
+        token = request.headers.get("x-jarvis-bridge-token", "")
+        if not verify_bridge_token(token):
+            return JSONResponse({"ok": False, "error": "Invalid or missing bridge token."}, status_code=401)
+
+        try:
+            res = await asyncio.to_thread(
+                ingest_messages,
+                provider=str(payload.get("provider") or ""),
+                thread_id=str(payload.get("thread_id") or ""),
+                title=str(payload.get("title") or ""),
+                url=str(payload.get("url") or ""),
+                messages=payload.get("messages") if isinstance(payload.get("messages"), list) else [],
+            )
+            if res.get("inserted", 0) > 0:
+                jarvis.log_and_broadcast(
+                    "MemoryBridge",
+                    f"Synced {res['inserted']} message(s) from {payload.get('provider', 'external')}.",
+                )
+            return {"ok": True, **res}
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    @app.get("/api/memory/bridge-ping")
+    async def api_memory_bridge_ping(request: Request):
+        from ai_memory_bridge import get_bridge_stats, verify_bridge_token
+
+        token = request.headers.get("x-jarvis-bridge-token", "")
+        if not verify_bridge_token(token):
+            return JSONResponse({"ok": False, "error": "Invalid or missing bridge token."}, status_code=401)
+        stats = await asyncio.to_thread(get_bridge_stats)
+        return {
+            "ok": True,
+            "total_threads": stats["total_threads"],
+            "total_messages": stats["total_messages"],
+            "last_sync_at": stats["last_sync_at"],
+        }
+
+    @app.get("/api/memory/bridge-status")
+    async def api_memory_bridge_status(request: Request):
+        if not _is_local_request(request):
+            return JSONResponse({"ok": False, "error": "Localhost access only."}, status_code=403)
+        from ai_memory_bridge import get_bridge_stats, get_or_create_bridge_token
+
+        tok = await asyncio.to_thread(get_or_create_bridge_token)
+        stats = await asyncio.to_thread(get_bridge_stats)
+        srv_cfg = jarvis.config.get("server", {}) if isinstance(getattr(jarvis, "config", None), dict) else {}
+        port = int(srv_cfg.get("port", 8000))
+        return {
+            "ok": True,
+            "has_token": bool(tok),
+            "bridge_url": f"http://127.0.0.1:{port}",
+            "extension_path": str(paths.APP_DIR / "browser_extension"),
+            "total_threads": stats["total_threads"],
+            "total_messages": stats["total_messages"],
+            "provider_counts": stats["provider_counts"],
+            "provider_message_counts": stats["provider_message_counts"],
+            "last_sync_at": stats["last_sync_at"],
+        }
+
+    @app.post("/api/memory/bridge-token")
+    async def api_memory_bridge_token(request: Request, payload: Optional[Dict[str, Any]] = Body(default=None)):
+        if not _is_local_request(request):
+            return JSONResponse({"ok": False, "error": "Localhost access only."}, status_code=403)
+        from ai_memory_bridge import get_or_create_bridge_token, rotate_bridge_token
+
+        rotate = bool(isinstance(payload, dict) and payload.get("rotate"))
+        token = await asyncio.to_thread(rotate_bridge_token if rotate else get_or_create_bridge_token)
+        return {"ok": True, "token": token, "rotated": rotate}
+
+    @app.post("/api/memory/import")
+    async def api_memory_import(file: UploadFile = File(...)):
+        from ai_memory_bridge import import_export_file
+
+        try:
+            raw_bytes = await file.read()
+            res = await asyncio.to_thread(import_export_file, file.filename or "export.json", raw_bytes)
+            jarvis.log_and_broadcast(
+                "MemoryBridge",
+                f"Imported {res['threads_imported']} {res['provider']} thread(s) "
+                f"({res['messages_inserted']} added, {res['messages_skipped']} skipped).",
+            )
+            return {"ok": True, **res}
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": f"Import failed: {exc}"}, status_code=500)
+
+    @app.get("/api/memory/search")
+    async def api_memory_search(q: str = "", provider: str = "", limit: int = 20):
+        from ai_memory_bridge import search_external_memory
+
+        try:
+            results = await asyncio.to_thread(
+                search_external_memory,
+                query=q,
+                provider=provider,
+                limit=limit,
+                max_total_chars=8000,
+            )
+            return {"ok": True, "count": len(results), "results": results}
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.get("/api/memory/threads")
+    async def api_memory_threads(provider: str = "", limit: int = 30):
+        from ai_memory_bridge import list_external_threads
+
+        try:
+            threads = await asyncio.to_thread(list_external_threads, provider=provider, limit=limit)
+            return {"ok": True, "count": len(threads), "threads": threads}
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.delete("/api/memory/threads/{thread_id}")
+    async def api_memory_delete_thread(thread_id: int):
+        from ai_memory_bridge import delete_external_thread
+
+        res = await asyncio.to_thread(delete_external_thread, thread_id)
+        if not res.get("ok"):
+            return JSONResponse(res, status_code=404)
+        return res
+
+    @app.post("/api/memory/open-extension-folder")
+    async def api_memory_open_extension_folder():
+        import subprocess
+        import sys
+
+        ext_dir = paths.APP_DIR / "browser_extension"
+        if not ext_dir.exists():
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "path": str(ext_dir),
+                    "error": "Extension folder not found at browser_extension yet.",
+                },
+                status_code=404,
+            )
+        if sys.platform == "win32":
+            subprocess.Popen(["explorer", str(ext_dir)], creationflags=0x08000000)
+        return {"ok": True, "path": str(ext_dir)}
 
     @app.websocket("/ws/telemetry")
     async def ws_telemetry(ws: WebSocket):

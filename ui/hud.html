@@ -149,49 +149,99 @@
       <!-- View: Memory & Sync -->
       <section id="viewMemory" class="view">
         <div class="page-scroll">
-          <div class="page-container">
+          <div class="page-container wide">
             <div class="section-head">
               <div>
-                <h2 class="section-title">Local Memory</h2>
-                <p class="section-desc">Structured facts, session history, and vector embeddings stored locally on this PC.</p>
+                <h2 class="section-title">Memory &amp; Sync</h2>
+                <p class="section-desc">Cross-AI conversation recall across ChatGPT, Claude, Gemini, and local Jarvis memory.</p>
               </div>
-              <button class="btn-secondary" type="button" onclick="loadMemoryStats()">Refresh</button>
+              <button class="btn-secondary" type="button" onclick="refreshMemoryWorkspace()">Refresh</button>
             </div>
 
-            <div class="stats-grid" id="memoryStatsGrid">
-              <div class="stat-card"><span class="stat-label">Conversation Turns</span><span id="statTurns" class="stat-val">—</span></div>
-              <div class="stat-card"><span class="stat-label">Saved Facts</span><span id="statFacts" class="stat-val">—</span></div>
-              <div class="stat-card"><span class="stat-label">Semantic Vectors</span><span id="statVectors" class="stat-val">—</span></div>
-              <div class="stat-card"><span class="stat-label">Reminders</span><span id="statReminders" class="stat-val">—</span></div>
-              <div class="stat-card"><span class="stat-label">Daily Plan Items</span><span id="statPlan" class="stat-val">—</span></div>
-              <div class="stat-card"><span class="stat-label">Cached Procedures</span><span id="statProcedures" class="stat-val">—</span></div>
-            </div>
-
-            <div class="meta-footnote" id="memoryDbFoot">SQLite database size: —</div>
-
-            <div class="section-divider"></div>
-
-            <div class="section-head">
-              <div>
-                <h2 class="section-title">Sync &amp; Importers</h2>
-                <p class="section-desc">Prepared integrations for external conversation archives and live browser context.</p>
+            <!-- Compact Top Strip -->
+            <div class="sync-strip" id="syncTopStrip">
+              <div class="sync-strip-main">
+                <span class="sync-metric"><strong id="statExtThreads">0</strong> synced threads</span>
+                <span class="sync-dot">·</span>
+                <span class="sync-metric"><strong id="statExtMessages">0</strong> messages</span>
+                <span class="sync-dot">·</span>
+                <span class="sync-providers" id="statProviders">ChatGPT 0 · Claude 0 · Gemini 0</span>
+              </div>
+              <div class="sync-strip-meta">
+                <span id="lastSyncLabel">Last sync: Never</span>
+                <span class="sync-dot">·</span>
+                <span id="localMemSummary">Local DB: 0 turns · 0 facts</span>
               </div>
             </div>
 
-            <div class="card-grid">
-              <div class="scaffold-card">
-                <div class="scaffold-top">
-                  <span class="scaffold-title">External AI Export Importer</span>
-                  <span class="scaffold-tag">Planned</span>
+            <!-- Bridge & Backfill Importer Grid -->
+            <div class="sync-grid">
+              <div class="panel-card">
+                <div class="panel-head">
+                  <div>
+                    <h3 class="panel-title">Auto-Sync Bridge</h3>
+                    <p class="panel-sub">Pair your browser extension directly with this PC over localhost.</p>
+                  </div>
                 </div>
-                <p class="scaffold-desc">Import ChatGPT or Claude conversation archive JSON files directly into local SQLite and ChromaDB semantic recall.</p>
-              </div>
-              <div class="scaffold-card">
-                <div class="scaffold-top">
-                  <span class="scaffold-title">Jarvis Bridge Browser Extension</span>
-                  <span class="scaffold-tag">Planned</span>
+
+                <div class="kv-row">
+                  <span class="kv-label">Endpoint</span>
+                  <code id="bridgeUrlVal" class="mono-val">http://127.0.0.1:8000</code>
                 </div>
-                <p class="scaffold-desc">Stream active browser tab context and structured page selections over local WebSocket without screenshots.</p>
+
+                <div class="kv-row">
+                  <span class="kv-label">Pairing Token</span>
+                  <div class="token-actions">
+                    <code id="bridgeTokenMask" class="mono-val">••••••••••••••••</code>
+                    <button id="copyBridgeTokenBtn" class="btn-secondary btn-xs" type="button" onclick="copyBridgeToken()">Copy Token</button>
+                    <button class="btn-secondary btn-xs" type="button" onclick="rotateBridgeToken()">Rotate</button>
+                  </div>
+                </div>
+
+                <ol class="setup-steps">
+                  <li>Click <strong>Open Extension Folder</strong> and load it unpacked in <code>chrome://extensions</code> (Developer mode on).</li>
+                  <li>Click <strong>Copy Token</strong> above and paste it into the extension popup.</li>
+                  <li>Browse ChatGPT, Claude, or Gemini — new turns sync automatically.</li>
+                </ol>
+
+                <div class="panel-foot">
+                  <button class="btn-secondary" type="button" onclick="openExtensionFolder()">Open Extension Folder</button>
+                  <span id="bridgeStatusMsg" class="inline-msg"></span>
+                </div>
+              </div>
+
+              <div class="panel-card">
+                <div class="panel-head">
+                  <div>
+                    <h3 class="panel-title">Backfill Export Importer</h3>
+                    <p class="panel-sub">One-time import for ChatGPT, Claude, or Google Takeout Gemini exports.</p>
+                  </div>
+                </div>
+
+                <div id="importDropzone" class="dropzone" tabindex="0" role="button" aria-label="Upload AI conversation export" onclick="triggerImportPicker()">
+                  <div class="dropzone-title">Drop export file here, or click to browse</div>
+                  <div class="dropzone-hint">Supports <code>.zip</code>, <code>conversations.json</code>, Gemini <code>MyActivity.json</code>, <code>.md</code>, and <code>.txt</code></div>
+                  <input id="importFileInput" type="file" accept=".zip,.json,.md,.txt" hidden onchange="handleImportFileInput(this)"/>
+                </div>
+
+                <div id="importResultMsg" class="inline-msg"></div>
+              </div>
+            </div>
+
+            <!-- Searchable Memory Archive -->
+            <div class="archive-section">
+              <div class="archive-toolbar">
+                <div class="filter-pills" role="tablist" aria-label="Filter by provider">
+                  <button class="filter-pill active" data-provider="" type="button" onclick="setMemoryProviderFilter('')">All</button>
+                  <button class="filter-pill" data-provider="chatgpt" type="button" onclick="setMemoryProviderFilter('chatgpt')">ChatGPT</button>
+                  <button class="filter-pill" data-provider="claude" type="button" onclick="setMemoryProviderFilter('claude')">Claude</button>
+                  <button class="filter-pill" data-provider="gemini" type="button" onclick="setMemoryProviderFilter('gemini')">Gemini</button>
+                </div>
+                <input id="memSearchInput" class="input-search archive-search" type="search" placeholder="Search synced conversations..." oninput="onMemorySearchInput()"/>
+              </div>
+
+              <div id="memThreadList" class="archive-list">
+                <div class="archive-empty">No synced external conversations yet.</div>
               </div>
             </div>
           </div>

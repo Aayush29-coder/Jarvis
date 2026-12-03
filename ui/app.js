@@ -214,7 +214,7 @@
     qs('viewTitle').textContent = VIEW_TITLES[view];
 
     if (view === 'procedures') loadProcedures();
-    if (view === 'memory') loadMemoryStats();
+    if (view === 'memory') refreshMemoryWorkspace();
     if (view === 'settings') {
       setInlineMsg('saveMsg', '', '');
       setInlineMsg('keysTestMsg', '', '');
@@ -846,18 +846,262 @@
   }
 
   // ── Memory & Sync View ───────────────────────────────────────
+  var memProviderFilter = '';
+  var memSearchTimer = null;
+
   function loadMemoryStats() {
     fetch('/api/memory/stats')
       .then(function (r) { return r.json(); })
       .then(function (s) {
         if (!s) return;
-        qs('statTurns').textContent = String(s.turns != null ? s.turns : 0);
-        qs('statFacts').textContent = String(s.facts != null ? s.facts : 0);
-        qs('statVectors').textContent = String(s.vectors != null ? s.vectors : 0);
-        qs('statReminders').textContent = String(s.reminders != null ? s.reminders : 0);
-        qs('statPlan').textContent = String(s.daily_plan != null ? s.daily_plan : 0);
-        qs('statProcedures').textContent = String(s.procedures != null ? s.procedures : 0);
-        qs('memoryDbFoot').textContent = 'SQLite database size: ' + formatBytes(s.db_size_bytes);
+        qs('localMemSummary').textContent =
+          'Local DB: ' + Number(s.turns || 0) + ' turns · ' + Number(s.facts || 0) + ' facts · ' + formatBytes(s.db_size_bytes);
+      })
+      .catch(function () {});
+
+    fetch('/api/memory/bridge-status')
+      .then(function (r) { return r.json(); })
+      .then(function (b) {
+        if (!b || !b.ok) return;
+        qs('statExtThreads').textContent = String(b.total_threads != null ? b.total_threads : 0);
+        qs('statExtMessages').textContent = String(b.total_messages != null ? b.total_messages : 0);
+        var pc = b.provider_counts || {};
+        qs('statProviders').textContent =
+          'ChatGPT ' + Number(pc.chatgpt || 0) + ' · Claude ' + Number(pc.claude || 0) + ' · Gemini ' + Number(pc.gemini || 0);
+        qs('lastSyncLabel').textContent = b.last_sync_at
+          ? 'Last sync: ' + String(b.last_sync_at).replace('T', ' ')
+          : 'Last sync: Never';
+        qs('bridgeUrlVal').textContent = b.bridge_url || 'http://127.0.0.1:8000';
+      })
+      .catch(function () {});
+  }
+
+  function refreshMemoryWorkspace() {
+    loadMemoryStats();
+    loadMemoryArchive();
+  }
+
+  function copyBridgeToken() {
+    setInlineMsg('bridgeStatusMsg', 'Fetching token...', '');
+    fetch('/api/memory/bridge-token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rotate: false })
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (res && res.ok && res.token) {
+          copyToClipboard(res.token, qs('copyBridgeTokenBtn'));
+          setInlineMsg('bridgeStatusMsg', 'Token copied to clipboard.', 'ok');
+        } else {
+          setInlineMsg('bridgeStatusMsg', 'Could not read bridge token.', 'err');
+        }
+      })
+      .catch(function () { setInlineMsg('bridgeStatusMsg', 'Failed to fetch token.', 'err'); });
+  }
+
+  function rotateBridgeToken() {
+    setInlineMsg('bridgeStatusMsg', 'Rotating token...', '');
+    fetch('/api/memory/bridge-token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rotate: true })
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (res && res.ok && res.token) {
+          copyToClipboard(res.token, qs('copyBridgeTokenBtn'));
+          setInlineMsg('bridgeStatusMsg', 'Rotated & copied new token.', 'ok');
+        } else {
+          setInlineMsg('bridgeStatusMsg', 'Rotate failed.', 'err');
+        }
+      })
+      .catch(function () { setInlineMsg('bridgeStatusMsg', 'Rotate failed.', 'err'); });
+  }
+
+  function openExtensionFolder() {
+    fetch('/api/memory/open-extension-folder', { method: 'POST' })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (res && res.ok) {
+          setInlineMsg('bridgeStatusMsg', 'Opened extension folder.', 'ok');
+        } else {
+          setInlineMsg('bridgeStatusMsg', (res && res.error) || 'Extension folder unavailable.', 'warn');
+        }
+      })
+      .catch(function () { setInlineMsg('bridgeStatusMsg', 'Could not open folder.', 'err'); });
+  }
+
+  function triggerImportPicker() {
+    var inp = qs('importFileInput');
+    if (inp) inp.click();
+  }
+
+  function uploadImportFile(file) {
+    if (!file) return;
+    setInlineMsg('importResultMsg', 'Importing ' + file.name + '...', '');
+    var fd = new FormData();
+    fd.append('file', file);
+    fetch('/api/memory/import', { method: 'POST', body: fd })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (res && res.ok) {
+          setInlineMsg(
+            'importResultMsg',
+            res.threads_imported + ' thread(s), ' + res.messages_inserted + ' message(s) added, ' + res.messages_skipped + ' duplicate(s) skipped.',
+            'ok'
+          );
+          refreshMemoryWorkspace();
+        } else {
+          setInlineMsg('importResultMsg', (res && res.error) || 'Import failed.', 'err');
+        }
+      })
+      .catch(function () { setInlineMsg('importResultMsg', 'Upload failed.', 'err'); });
+  }
+
+  function handleImportFileInput(input) {
+    var f = input.files && input.files[0];
+    if (f) uploadImportFile(f);
+    input.value = '';
+  }
+
+  (function wireDropzone() {
+    var dz = qs('importDropzone');
+    if (!dz) return;
+    dz.addEventListener('dragover', function (ev) {
+      ev.preventDefault();
+      dz.classList.add('dragover');
+    });
+    dz.addEventListener('dragleave', function () {
+      dz.classList.remove('dragover');
+    });
+    dz.addEventListener('drop', function (ev) {
+      ev.preventDefault();
+      dz.classList.remove('dragover');
+      var f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+      if (f) uploadImportFile(f);
+    });
+    dz.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        triggerImportPicker();
+      }
+    });
+  })();
+
+  function setMemoryProviderFilter(prov) {
+    memProviderFilter = prov || '';
+    document.querySelectorAll('.filter-pill').forEach(function (btn) {
+      btn.classList.toggle('active', (btn.dataset.provider || '') === memProviderFilter);
+    });
+    loadMemoryArchive();
+  }
+
+  function onMemorySearchInput() {
+    if (memSearchTimer) clearTimeout(memSearchTimer);
+    memSearchTimer = setTimeout(loadMemoryArchive, 180);
+  }
+
+  function loadMemoryArchive() {
+    var listEl = qs('memThreadList');
+    if (!listEl) return;
+    var q = (qs('memSearchInput').value || '').trim();
+    if (q) {
+      var sUrl = '/api/memory/search?q=' + encodeURIComponent(q) + '&provider=' + encodeURIComponent(memProviderFilter) + '&limit=25';
+      fetch(sUrl)
+        .then(function (r) { return r.json(); })
+        .then(function (res) {
+          var results = (res && Array.isArray(res.results)) ? res.results : [];
+          renderArchiveItems(results, true);
+        })
+        .catch(function () {
+          listEl.innerHTML = '<div class="archive-empty">Search failed.</div>';
+        });
+      return;
+    }
+
+    var tUrl = '/api/memory/threads?provider=' + encodeURIComponent(memProviderFilter) + '&limit=30';
+    fetch(tUrl)
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        var threads = (res && Array.isArray(res.threads)) ? res.threads : [];
+        renderArchiveItems(threads, false);
+      })
+      .catch(function () {
+        listEl.innerHTML = '<div class="archive-empty">Could not load threads.</div>';
+      });
+  }
+
+  function renderArchiveItems(items, isSearchMode) {
+    var listEl = qs('memThreadList');
+    if (!items.length) {
+      listEl.innerHTML = '<div class="archive-empty">' + (isSearchMode ? 'No matching conversations found.' : 'No synced external conversations yet.') + '</div>';
+      return;
+    }
+
+    listEl.innerHTML = '';
+    items.forEach(function (item) {
+      var wrap = document.createElement('div');
+      wrap.className = 'archive-item';
+
+      var dbId = isSearchMode ? item.db_thread_id : item.id;
+      var dateStr = isSearchMode
+        ? (item.date || '')
+        : String(item.updated_at || item.created_at || '').slice(0, 10);
+      var countMeta = isSearchMode
+        ? dateStr
+        : (Number(item.message_count || 0) + ' msgs' + (dateStr ? ' · ' + dateStr : ''));
+
+      var previewHtml = '';
+      if (isSearchMode) {
+        previewHtml = '<div class="preview-turn"><span class="preview-role">match</span>' + escapeHtml(item.snippet || '') + '</div>';
+      } else {
+        var msgs = Array.isArray(item.preview_messages) ? item.preview_messages : [];
+        previewHtml = msgs.length
+          ? msgs.map(function (m) {
+              return '<div class="preview-turn"><span class="preview-role">' + escapeHtml(m.role) + '</span>' + escapeHtml(m.content || '') + '</div>';
+            }).join('')
+          : '<div class="preview-turn">No message preview available.</div>';
+      }
+
+      wrap.innerHTML =
+        '<div class="archive-row">' +
+          '<div class="archive-row-left">' +
+            '<span class="provider-tag">' + escapeHtml(item.provider || 'other') + '</span>' +
+            '<span class="archive-title">' + escapeHtml(item.title || 'Untitled') + '</span>' +
+          '</div>' +
+          '<div class="archive-row-right">' +
+            '<span class="archive-meta">' + escapeHtml(countMeta) + '</span>' +
+            (dbId ? '<button class="btn-ghost-danger" type="button">Delete</button>' : '') +
+          '</div>' +
+        '</div>' +
+        '<div class="archive-preview">' + previewHtml + '</div>';
+
+      var rowEl = wrap.querySelector('.archive-row');
+      rowEl.addEventListener('click', function (ev) {
+        if (ev.target && ev.target.closest && ev.target.closest('.btn-ghost-danger')) return;
+        wrap.classList.toggle('open');
+      });
+
+      var delBtn = wrap.querySelector('.btn-ghost-danger');
+      if (delBtn && dbId) {
+        delBtn.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          deleteExternalThread(dbId);
+        });
+      }
+
+      listEl.appendChild(wrap);
+    });
+  }
+
+  function deleteExternalThread(threadId) {
+    fetch('/api/memory/threads/' + encodeURIComponent(threadId), { method: 'DELETE' })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (res && res.ok) {
+          refreshMemoryWorkspace();
+        }
       })
       .catch(function () {});
   }
@@ -1380,6 +1624,14 @@
   window.loadProcedures = loadProcedures;
   window.renderProcedures = renderProcedures;
   window.loadMemoryStats = loadMemoryStats;
+  window.refreshMemoryWorkspace = refreshMemoryWorkspace;
+  window.copyBridgeToken = copyBridgeToken;
+  window.rotateBridgeToken = rotateBridgeToken;
+  window.openExtensionFolder = openExtensionFolder;
+  window.triggerImportPicker = triggerImportPicker;
+  window.handleImportFileInput = handleImportFileInput;
+  window.setMemoryProviderFilter = setMemoryProviderFilter;
+  window.onMemorySearchInput = onMemorySearchInput;
   window.switchSettingsPane = switchSettingsPane;
   window.setWizMode = setWizMode;
   window.setDefaultMode = setDefaultMode;

@@ -487,6 +487,8 @@ class JarvisCore:
             "forget_memory",
             "update_user_profile",
             "get_jarvis_briefing",
+            # ai_memory_bridge via actions.py
+            "search_external_ai_memory",
             # mcp_client.py (local MCP tools)
             "list_mcp_tools",
             "call_mcp_tool",
@@ -573,7 +575,8 @@ class JarvisCore:
                 f"{user_line}{ctx_line} "
                 "Use the available tools when needed to fulfill the user's request, then answer concisely. "
                 "ALWAYS call analyze_screen(question=...) (never browser DOM readers) when asked what is visually on screen or inside an image. "
-                "ALWAYS call list_open_taskbar_apps() (never guess from screenshots) when asked what apps or windows are open."
+                "ALWAYS call list_open_taskbar_apps() (never guess from screenshots) when asked what apps or windows are open. "
+                "ALWAYS call search_external_ai_memory(query=..., provider=...) when asked about past ChatGPT, Claude, or Gemini conversations."
             )
             agent_res = await asyncio.to_thread(
                 run_local_agent,
@@ -724,7 +727,7 @@ class JarvisCore:
             "6. COMPLEX CANVAS / UNLABELED VISUAL TASKS ONLY: Call execute_visual_task(goal=...) ONCE.\n"
             "7. CAMERA / REMINDERS / WEB SEARCH / CALLS / HAND GESTURES: Call look_at_camera, toggle_live_camera, set_reminder, manage_daily_plan, search_internet, handle_incoming_call, toggle_hand_gestures, or set_gesture_mode directly.\n"
             "8. SLEEP COMMAND: Whenever the user says 'go to sleep', 'go sleep', 'sleep now', 'sleep mode', or 'goodbye', immediately call go_to_sleep. Never call go_to_sleep unless asked.\n"
-            "9. MEMORY RECALL: Whenever the user asks about anything discussed, mentioned, or decided in a previous or earlier session (e.g. 'what did we discuss', 'do you remember when', 'what was that thing about', 'earlier you said'), IMMEDIATELY call recall_notes(query=<relevant keywords>) BEFORE answering. Do NOT rely on context window alone for cross-session memory.\n"
+            "9. MEMORY RECALL: Whenever the user asks about anything discussed, mentioned, or decided in a previous or earlier session (e.g. 'what did we discuss', 'do you remember when', 'what was that thing about', 'earlier you said'), IMMEDIATELY call recall_notes(query=<relevant keywords>) BEFORE answering. Whenever asked about past conversations in ChatGPT, Claude, or Gemini (e.g. 'what did I discuss with Claude about...', 'recall my ChatGPT notes on...'), IMMEDIATELY call search_external_ai_memory(query=..., provider=...) BEFORE answering. Do NOT rely on context window alone for cross-session memory.\n"
             "10. VISUAL SCREEN & TASKBAR APPS: Whenever asked what is visually on screen, to describe an image, or read text inside an image, ALWAYS call analyze_screen(question=...) (never DOM scraping). Whenever asked what apps or windows are open, ALWAYS call list_open_taskbar_apps() instead of guessing."
         )
         if user_memory_block:

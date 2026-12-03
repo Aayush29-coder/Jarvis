@@ -87,10 +87,23 @@ def isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         monkeypatch.setattr(mcp_client, "DATA_DIR", data_dir)
         monkeypatch.setattr(mcp_client, "MCP_SERVERS_PATH", data_dir / "mcp_servers.json")
 
+    if "ai_memory_bridge" in sys.modules:
+        import ai_memory_bridge
+
+        old_ext = getattr(ai_memory_bridge._TLS, "conn", None)
+        if old_ext is not None:
+            try:
+                old_ext.close()
+            except Exception:
+                pass
+        ai_memory_bridge._TLS.conn = None
+        ai_memory_bridge._TLS.db_path = None
+        monkeypatch.setattr(ai_memory_bridge, "_EXT_COLLECTION", None)
+
     yield data_dir
 
     # Clean up thread-local SQLite handles before tmp_path teardown on Windows
-    for mod_name, tls_attr in (("memory", "_tls"), ("procedures", "_TLS")):
+    for mod_name, tls_attr in (("memory", "_tls"), ("procedures", "_TLS"), ("ai_memory_bridge", "_TLS")):
         if mod_name in sys.modules:
             mod = sys.modules[mod_name]
             tls_obj = getattr(mod, tls_attr, None)
