@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import secrets
 import sys
 import threading
 import time
@@ -35,6 +36,9 @@ VOICE_SLEEP_RE = re.compile(
     r"\b(go\s+to\s+sleep|go\s+sleep|sleep\s+now|sleep\s+mode|jarvis\s+sleep|turn\s+off\s+listening)\b",
     re.IGNORECASE,
 )
+
+# Pop inherited ephemeral token if spawned by hud.py, otherwise generate one fresh per launch
+HUD_SESSION_TOKEN: str = os.environ.pop("JARVIS_HUD_TOKEN", "").strip() or secrets.token_urlsafe(32)
 
 
 class Priority(IntEnum):
@@ -299,6 +303,7 @@ class JarvisCore:
 
         self.tool_registry: Dict[str, Callable] = {}
         self.tool_declarations: List[types.Tool] = []
+        self.hud_session_token: str = HUD_SESSION_TOKEN
 
     def _get_offline_tts(self):
         if self._pocket_tts is None:
@@ -414,6 +419,32 @@ class JarvisCore:
         api_key = get_secret("gemini_api_key").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
         self.api_key_ready = bool(api_key and "PASTE_YOUR" not in api_key)
         self.client = genai.Client(api_key=api_key) if self.api_key_ready else None
+        if not self.settings.get("enable_onshape", False):
+            for _onshape_tool in ("list_onshape_documents", "list_onshape_parts", "export_onshape_stl"):
+                self.tool_registry.pop(_onshape_tool, None)
+        elif "list_onshape_documents" not in self.tool_registry:
+            try:
+                cad_mod = importlib.import_module("cad_api")
+                for fn in cad_mod.register_tools(self):
+                    self.tool_registry[fn.__name__] = fn
+            except Exception:
+                pass
+
+        if not self.settings.get("gestures_enabled", False):
+            gc = getattr(self, "gesture_controller", None)
+            if gc is not None and getattr(gc, "active", False):
+                try:
+                    gc.stop()
+                except Exception:
+                    pass
+        elif getattr(self, "gesture_controller", None) is None:
+            try:
+                g_mod = importlib.import_module("gestures")
+                for fn in g_mod.register_tools(self):
+                    self.tool_registry[fn.__name__] = fn
+            except Exception:
+                pass
+
         if self.setup_required:
             self.set_state("SETUP_REQUIRED")
         elif self.state == "SETUP_REQUIRED":
@@ -432,9 +463,17 @@ class JarvisCore:
         declarations.append(_build_function_declaration(go_to_sleep))
 
         enabled = self.settings.get("enabled_plugins", {})
+        enable_onshape = bool(self.settings.get("enable_onshape", False))
+        gestures_enabled = bool(self.settings.get("gestures_enabled", False))
         optional_keys = {"gestures", "cad_api", "mcp_client", "procedures", "doc_search"}
 
         for mod_name in ("actions", "comms", "memory", "camera", "gestures", "local_llm", "cad_api", "mcp_client", "procedures", "doc_search"):
+            if mod_name == "cad_api" and not enable_onshape:
+                self.log_and_broadcast("Boot", "Onshape CAD disabled in settings (skipped).")
+                continue
+            if mod_name == "gestures" and not gestures_enabled:
+                self.log_and_broadcast("Boot", "Hand Gestures disabled in settings (skipped).")
+                continue
             if mod_name in optional_keys and not enabled.get(mod_name, True):
                 self.log_and_broadcast("Boot", f"Plugin '{mod_name}' disabled in settings (skipped).")
                 continue
@@ -470,6 +509,7 @@ class JarvisCore:
             "read_clipboard",
             "write_clipboard",
             "dictate_text",
+            "control_camera_gestures",
             "execute_app_shortcut",
             "inspect_active_app",
             "analyze_screen",
@@ -498,6 +538,24 @@ class JarvisCore:
             for name, fn in self.tool_registry.items()
             if name in allowed_names and callable(fn)
         }
+        onshape_names = ("list_onshape_documents", "list_onshape_parts", "export_onshape_stl")
+        if bool(self.settings.get("enable_onshape", False)):
+            have_onshape = all(n in self.tool_registry for n in onshape_names)
+            if not have_onshape:
+                try:
+                    cad_mod = importlib.import_module("cad_api")
+                    for fn in cad_mod.register_tools(self):
+                        if callable(fn):
+                            self.tool_registry[fn.__name__] = fn
+                except Exception:
+                    pass
+            for n in onshape_names:
+                fn = self.tool_registry.get(n)
+                if callable(fn):
+                    offline_map[n] = fn
+        else:
+            for n in onshape_names:
+                offline_map.pop(n, None)
         # Optional doc_search.py tools if module is present
         try:
             doc_mod = importlib.import_module("doc_search")
@@ -576,6 +634,7 @@ class JarvisCore:
                 "Use the available tools when needed to fulfill the user's request, then answer concisely. "
                 "ALWAYS call analyze_screen(question=...) (never browser DOM readers) when asked what is visually on screen or inside an image. "
                 "ALWAYS call list_open_taskbar_apps() (never guess from screenshots) when asked what apps or windows are open. "
+                "ALWAYS call control_camera_gestures(action='start'|'stop'|'status') when asked to open, start, enable, or stop camera hand gestures. "
                 "ALWAYS call search_external_ai_memory(query=..., provider=...) when asked about past ChatGPT, Claude, or Gemini conversations."
             )
             agent_res = await asyncio.to_thread(
@@ -606,9 +665,11 @@ class JarvisCore:
             return reply
         except Exception as exc:
             try:
+                from secrets_manager import redact_secrets
                 DATA_DIR.mkdir(parents=True, exist_ok=True)
+                safe_msg = redact_secrets(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Offline agent error: {exc}\n{traceback.format_exc()}")
                 with open(DATA_DIR / "hud_error.log", "a", encoding="utf-8") as f:
-                    f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Offline agent error: {exc}\n{traceback.format_exc()}")
+                    f.write(safe_msg)
             except Exception:
                 pass
             low = str(exc).lower()
@@ -725,7 +786,7 @@ class JarvisCore:
             "4. NAMED BUTTONS & DROPDOWNS: Call click_ui_sequence or smart_click_ui immediately.\n"
             "5. TYPE / DICTATE IN SEARCH BOX: Call dictate_text(text=..., target_field='search', press_enter=True).\n"
             "6. COMPLEX CANVAS / UNLABELED VISUAL TASKS ONLY: Call execute_visual_task(goal=...) ONCE.\n"
-            "7. CAMERA / REMINDERS / WEB SEARCH / CALLS / HAND GESTURES: Call look_at_camera, toggle_live_camera, set_reminder, manage_daily_plan, search_internet, handle_incoming_call, toggle_hand_gestures, or set_gesture_mode directly.\n"
+            "7. CAMERA / REMINDERS / WEB SEARCH / CALLS / HAND GESTURES: Call control_camera_gestures(action='start'|'stop'|'status'), look_at_camera, toggle_live_camera, set_reminder, manage_daily_plan, search_internet, or handle_incoming_call directly.\n"
             "8. SLEEP COMMAND: Whenever the user says 'go to sleep', 'go sleep', 'sleep now', 'sleep mode', or 'goodbye', immediately call go_to_sleep. Never call go_to_sleep unless asked.\n"
             "9. MEMORY RECALL: Whenever the user asks about anything discussed, mentioned, or decided in a previous or earlier session (e.g. 'what did we discuss', 'do you remember when', 'what was that thing about', 'earlier you said'), IMMEDIATELY call recall_notes(query=<relevant keywords>) BEFORE answering. Whenever asked about past conversations in ChatGPT, Claude, or Gemini (e.g. 'what did I discuss with Claude about...', 'recall my ChatGPT notes on...'), IMMEDIATELY call search_external_ai_memory(query=..., provider=...) BEFORE answering. Do NOT rely on context window alone for cross-session memory.\n"
             "10. VISUAL SCREEN & TASKBAR APPS: Whenever asked what is visually on screen, to describe an image, or read text inside an image, ALWAYS call analyze_screen(question=...) (never DOM scraping). Whenever asked what apps or windows are open, ALWAYS call list_open_taskbar_apps() instead of guessing."
@@ -1104,7 +1165,8 @@ async def main():
     app = create_app(jarvis)
 
     srv_cfg = jarvis.config.get("server", {})
-    host = srv_cfg.get("host", "127.0.0.1")
+    raw_host = str(srv_cfg.get("host", "127.0.0.1")).strip()
+    host = raw_host if raw_host in ("127.0.0.1", "::1", "localhost") else "127.0.0.1"
     port = int(srv_cfg.get("port", 8000))
 
     uv_config = uvicorn.Config(app, host=host, port=port, log_level="warning", use_colors=False)
@@ -1122,9 +1184,12 @@ async def main():
             import subprocess
             from paths import APP_DIR
             hud_cwd = str(Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else APP_DIR)
+            hud_env = dict(os.environ)
+            hud_env["JARVIS_HUD_TOKEN"] = jarvis.hud_session_token
             jarvis.hud_proc = subprocess.Popen(
                 get_hud_launch_cmd(),
                 cwd=hud_cwd,
+                env=hud_env,
                 creationflags=0x08000000,
             )
 
@@ -1157,10 +1222,11 @@ if __name__ == "__main__":
         except Exception:
             try:
                 from paths import DATA_DIR
+                from secrets_manager import redact_secrets
                 DATA_DIR.mkdir(parents=True, exist_ok=True)
                 with open(DATA_DIR / "crash.log", "a", encoding="utf-8") as f:
                     f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] HUD fatal crash:\n")
-                    f.write(traceback.format_exc())
+                    f.write(redact_secrets(traceback.format_exc()))
             except Exception:
                 pass
         sys.exit(0)
@@ -1170,10 +1236,11 @@ if __name__ == "__main__":
     except Exception:
         try:
             from paths import DATA_DIR
+            from secrets_manager import redact_secrets
             DATA_DIR.mkdir(parents=True, exist_ok=True)
             with open(DATA_DIR / "crash.log", "a", encoding="utf-8") as f:
                 f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Main fatal crash:\n")
-                f.write(traceback.format_exc())
+                f.write(redact_secrets(traceback.format_exc()))
         except Exception:
             pass
         raise

@@ -11,6 +11,7 @@ from ctypes import wintypes
 import json
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import threading
@@ -250,16 +251,21 @@ def _set_native_min_size(window: Any, min_w: int, min_h: int) -> None:
 class HudApi:
     """Lightweight pywebview JS-bridge for desktop window controls."""
 
-    def __init__(self, initial_state: Optional[Dict[str, Any]] = None) -> None:
+    def __init__(self, initial_state: Optional[Dict[str, Any]] = None, session_token: str = "") -> None:
         self._on_top = False
         self._compact = False
         self._fullscreen = False
+        self._session_token = str(session_token or "").strip()
         self._normal_state: Dict[str, Any] = dict(
             initial_state or {"width": DEFAULT_WIDTH, "height": DEFAULT_HEIGHT, "x": None, "y": None, "maximized": False}
         )
         self._is_minimized = False
         self._save_timer: Optional[threading.Timer] = None
         self._lock = threading.Lock()
+
+    def get_session_token(self) -> str:
+        """Return the ephemeral per-launch HUD session token (never persisted to disk)."""
+        return self._session_token
 
     def attach_window(self, win: Any) -> None:
         self._win = win
@@ -440,17 +446,24 @@ def _get_python_exe() -> str:
 
 def main() -> None:
     core_proc = None
+    # Pop immediately so child/grandchild processes never inherit the HUD session token
+    session_token = os.environ.pop("JARVIS_HUD_TOKEN", "").strip()
     try:
         if not _probe_hud():
+            if not session_token:
+                session_token = secrets.token_urlsafe(32)
             if getattr(sys, "frozen", False):
                 backend_cmd = [sys.executable]
                 backend_cwd = str(Path(sys.executable).resolve().parent)
             else:
                 backend_cmd = [_get_python_exe(), "-u", str(APP_DIR / "main.py")]
                 backend_cwd = str(APP_DIR)
+            backend_env = dict(os.environ)
+            backend_env["JARVIS_HUD_TOKEN"] = session_token
             core_proc = subprocess.Popen(
                 backend_cmd,
                 cwd=backend_cwd,
+                env=backend_env,
                 creationflags=CREATE_NO_WINDOW,
             )
             deadline = time.monotonic() + 10.0
@@ -461,7 +474,7 @@ def main() -> None:
 
         screens = list(webview.screens) if webview.screens else []
         geom = load_window_state(screens=screens)
-        api = HudApi(initial_state=geom)
+        api = HudApi(initial_state=geom, session_token=session_token)
 
         common_kwargs: Dict[str, Any] = {
             "title": "Jarvis",
@@ -496,8 +509,10 @@ def main() -> None:
 
         webview.start()
     except Exception:
+        from secrets_manager import redact_secrets
+
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        tb = traceback.format_exc()
+        tb = redact_secrets(traceback.format_exc())
         for fname in ("hud_error.log", "crash.log"):
             with open(DATA_DIR / fname, "a", encoding="utf-8") as f:
                 f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] HUD crash:\n{tb}")

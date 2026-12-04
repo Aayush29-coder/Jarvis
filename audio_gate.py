@@ -5,9 +5,10 @@ import time
 from typing import Optional
 
 import numpy as np
-import pyaudio
+import sounddevice as sd
 
 from main import JarvisCore, Priority
+from voice_offline import resolve_input_microphone
 
 
 def _init_wake_model(wake_word: str):
@@ -46,20 +47,58 @@ async def start_audio_gate(jarvis: JarvisCore):
     stop_flag = threading.Event()
 
     def _mic_worker():
-        pa = pyaudio.PyAudio()
-        stream: Optional[pyaudio.Stream] = None
+        stream: Optional[sd.InputStream] = None
         last_wake_ts = 0.0
+        active_mic_name: Optional[str] = None
+
+        def _open_input_stream(mic_name: str) -> sd.InputStream:
+            dev_idx = resolve_input_microphone(mic_name)
+            try:
+                s = sd.InputStream(
+                    samplerate=sample_rate,
+                    channels=1,
+                    dtype="int16",
+                    blocksize=chunk_samples,
+                    device=dev_idx,
+                )
+                s.start()
+                return s
+            except Exception:
+                if dev_idx is not None:
+                    jarvis.log_and_broadcast(
+                        "AudioGate",
+                        f"Microphone '{mic_name}' unavailable; falling back to system default.",
+                    )
+                    s = sd.InputStream(
+                        samplerate=sample_rate,
+                        channels=1,
+                        dtype="int16",
+                        blocksize=chunk_samples,
+                        device=None,
+                    )
+                    s.start()
+                    return s
+                raise
+
         try:
-            stream = pa.open(
-                format=pyaudio.paInt16,
-                channels=1,
-                rate=sample_rate,
-                input=True,
-                frames_per_buffer=chunk_samples,
-            )
+            active_mic_name = str(getattr(jarvis, "settings", {}).get("microphone_device_name") or "").strip()
+            stream = _open_input_stream(active_mic_name)
             while not stop_flag.is_set():
+                desired_mic = str(getattr(jarvis, "settings", {}).get("microphone_device_name") or "").strip()
+                if desired_mic != active_mic_name:
+                    try:
+                        if stream is not None:
+                            stream.stop()
+                            stream.close()
+                    except Exception:
+                        pass
+                    active_mic_name = desired_mic
+                    stream = _open_input_stream(active_mic_name)
+
                 try:
-                    raw_pcm = stream.read(chunk_samples, exception_on_overflow=False)
+                    frames, _ = stream.read(chunk_samples)
+                    audio_np = np.asarray(frames, dtype=np.int16).reshape(-1).copy()
+                    raw_pcm = audio_np.tobytes()
                 except Exception:
                     time.sleep(0.05)
                     continue
@@ -83,7 +122,6 @@ async def start_audio_gate(jarvis: JarvisCore):
                     now = time.time()
                     if (now - last_wake_ts) < 2.5:
                         continue
-                    audio_np = np.frombuffer(raw_pcm, dtype=np.int16)
                     preds = oww_model.predict(audio_np)
                     best_score = 0.0
                     for k, val in preds.items():
@@ -108,14 +146,10 @@ async def start_audio_gate(jarvis: JarvisCore):
         finally:
             if stream is not None:
                 try:
-                    stream.stop_stream()
+                    stream.stop()
                     stream.close()
                 except Exception:
                     pass
-            try:
-                pa.terminate()
-            except Exception:
-                pass
 
     worker_thread = threading.Thread(target=_mic_worker, daemon=True)
     worker_thread.start()

@@ -50,6 +50,7 @@ _COLLECT_ALL_PKGS = [
     "huggingface_hub",
     "safetensors",
     "mediapipe",
+    "cv2_enumerate_cameras",
     "openwakeword",
     "rapidocr_onnxruntime",
 ]
@@ -95,6 +96,38 @@ a = Analysis(
     cipher=block_cipher,
     noarchive=False,
 )
+
+# Security leak guard: never bundle runtime user data, secrets, DBs, logs, or tests.
+_SENSITIVE_BASENAMES = {
+    ".env",
+    "vault.bin",
+    "settings.json",
+    "window_state.json",
+    "token.json",
+    "google_oauth.json",
+}
+_SENSITIVE_SUFFIXES = (".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".log")
+
+
+def _is_blocked_bundle_entry(entry) -> bool:
+    dest = str(entry[0] or "").replace("\\", "/")
+    src = str(entry[1] or "").replace("\\", "/")
+    base = dest.rsplit("/", 1)[-1].lower()
+    src_base = src.rsplit("/", 1)[-1].lower()
+    parts = [p.lower() for p in dest.split("/") if p]
+    if base in _SENSITIVE_BASENAMES or src_base in _SENSITIVE_BASENAMES:
+        return True
+    if base.startswith(".env.") or src_base.startswith(".env."):
+        return True
+    if base.endswith(_SENSITIVE_SUFFIXES) or src_base.endswith(_SENSITIVE_SUFFIXES):
+        return True
+    if any(p in {"tests", ".git"} for p in parts):
+        return True
+    return False
+
+
+a.datas = [entry for entry in a.datas if not _is_blocked_bundle_entry(entry)]
+a.binaries = [entry for entry in a.binaries if not _is_blocked_bundle_entry(entry)]
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 

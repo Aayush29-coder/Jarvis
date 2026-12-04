@@ -22,13 +22,44 @@ def _encode_frame_jpeg(frame, max_width: int = 800, quality: int = 80) -> bytes:
     return buf.tobytes()
 
 
-def _capture_single_webcam_jpeg(camera_index: int = 0) -> bytes:
-    """Opens the Windows webcam via DirectShow, stabilizes exposure, captures 1 frame, and releases immediately."""
+def _open_webcam(explicit_source=None) -> Optional[cv2.VideoCapture]:
+    try:
+        from gestures import resolve_gesture_camera
+        cam_info = resolve_gesture_camera(explicit_source=explicit_source)
+    except Exception:
+        cam_info = None
+
+    if cam_info is not None:
+        idx = int(cam_info.get("index", 0))
+        backend = cam_info.get("backend")
+        cap = cv2.VideoCapture(idx, int(backend)) if backend is not None else cv2.VideoCapture(idx)
+        if cap.isOpened():
+            return cap
+        try:
+            cap.release()
+        except Exception:
+            pass
+        cap = cv2.VideoCapture(idx)
+        if cap.isOpened():
+            return cap
+        try:
+            cap.release()
+        except Exception:
+            pass
+        return None
+
+    fallback_idx = int(explicit_source) if isinstance(explicit_source, int) else 0
+    cap = cv2.VideoCapture(fallback_idx, cv2.CAP_DSHOW)
+    if not cap.isOpened():
+        cap = cv2.VideoCapture(fallback_idx)
+    return cap if cap.isOpened() else None
+
+
+def _capture_single_webcam_jpeg(camera_index: Optional[int] = None) -> bytes:
+    """Opens the Windows webcam, stabilizes exposure, captures 1 frame, and releases immediately."""
     with _CAMERA_LOCK:
-        cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
-        if not cap.isOpened():
-            cap = cv2.VideoCapture(camera_index)
-        if not cap.isOpened():
+        cap = _open_webcam(explicit_source=camera_index)
+        if cap is None or not cap.isOpened():
             raise RuntimeError("Could not access laptop webcam. Check Windows Camera privacy settings.")
         try:
             frame = None
@@ -47,7 +78,8 @@ def _capture_single_webcam_jpeg(camera_index: int = 0) -> bytes:
 async def camera_stream_loop(jarvis):
     """Streams 1 FPS webcam video into the active Gemini Live session whenever live camera mode is enabled."""
     cap: Optional[cv2.VideoCapture] = None
-    cam_idx = int(jarvis.config.get("camera", {}).get("device_index", 0))
+    cam_cfg = jarvis.config.get("camera", {})
+    cam_idx = cam_cfg.get("device_index")
 
     try:
         while True:
@@ -69,10 +101,7 @@ async def camera_stream_loop(jarvis):
             if cap is None:
                 def _open_cam():
                     with _CAMERA_LOCK:
-                        c = cv2.VideoCapture(cam_idx, cv2.CAP_DSHOW)
-                        if not c.isOpened():
-                            c = cv2.VideoCapture(cam_idx)
-                        return c
+                        return _open_webcam(explicit_source=cam_idx)
 
                 cap = await asyncio.to_thread(_open_cam)
                 if not cap or not cap.isOpened():
@@ -123,7 +152,7 @@ async def camera_stream_loop(jarvis):
 
 def register_tools(jarvis) -> List:
     """Registers live camera vision tools with JarvisCore."""
-    cam_idx = int(jarvis.config.get("camera", {}).get("device_index", 0))
+    cam_idx = jarvis.config.get("camera", {}).get("device_index")
 
     def look_at_camera(
         question: str = "Describe clearly what you see in front of the camera right now.",

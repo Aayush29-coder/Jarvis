@@ -17,6 +17,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Union
 
 import ollama
+import requests
 
 from paths import APP_DIR
 
@@ -57,7 +58,8 @@ def _load_ollama_settings(config: Optional[Dict[str, Any]] = None) -> Dict[str, 
     settings_model = ""
     try:
         from settings_store import load_settings
-        settings_model = str(load_settings().get("ollama_model") or "").strip()
+        st = load_settings()
+        settings_model = str(st.get("local_model") or st.get("ollama_model") or "").strip()
     except Exception:
         pass
 
@@ -82,6 +84,58 @@ def _load_ollama_settings(config: Optional[Dict[str, Any]] = None) -> Dict[str, 
         "model": model or DEFAULT_LOCAL_MODEL,
         "keep_alive": keep_alive or DEFAULT_KEEP_ALIVE,
     }
+
+
+def list_ollama_models(
+    base_url: Optional[str] = None,
+    timeout: float = 2.0,
+    config: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Query Ollama /api/tags and return installed model names and sizes (2s default timeout)."""
+    settings = _load_ollama_settings(config)
+    target_host = (base_url or settings["host"] or DEFAULT_OLLAMA_HOST).strip().rstrip("/")
+    try:
+        resp = requests.get(f"{target_host}/api/tags", timeout=float(timeout))
+        resp.raise_for_status()
+        payload = resp.json() if resp.content else {}
+        raw_models = payload.get("models", []) if isinstance(payload, dict) else []
+        parsed: List[Dict[str, Any]] = []
+        for item in raw_models:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or item.get("model") or "").strip()
+            if not name:
+                continue
+            size_bytes = int(item.get("size") or 0)
+            details = item.get("details") if isinstance(item.get("details"), dict) else {}
+            parsed.append(
+                {
+                    "name": name,
+                    "size_bytes": size_bytes,
+                    "size_gb": round(size_bytes / (1024 ** 3), 2) if size_bytes > 0 else 0.0,
+                    "parameter_size": str(details.get("parameter_size") or ""),
+                    "family": str(details.get("family") or ""),
+                }
+            )
+        return {
+            "ok": True,
+            "installed": True,
+            "base_url": target_host,
+            "models": parsed,
+            "model_names": [m["name"] for m in parsed],
+            "recommended": DEFAULT_LOCAL_MODEL,
+            "error": "",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "installed": False,
+            "base_url": target_host,
+            "models": [],
+            "model_names": [],
+            "recommended": DEFAULT_LOCAL_MODEL,
+            "error": str(exc),
+        }
 
 
 def is_ollama_available(
@@ -289,6 +343,7 @@ DIRECT_RETURN_TOOLS = frozenset({
     "list_open_taskbar_apps",
     "search_local_documents",
     "recall_notes",
+    "control_camera_gestures",
 })
 
 MAX_TOOL_RESULT_CHARS = 2400

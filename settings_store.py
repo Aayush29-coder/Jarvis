@@ -31,33 +31,56 @@ _DEFAULT_PLUGINS = {
     "procedures": True,
     "cad_api": False,
     "mcp_client": True,
-    "gestures": True,
+    "gestures": False,
     "wake_word": True,
 }
+
+_VALID_GESTURE_SENSITIVITIES = ("strict", "balanced", "fast")
+
+
+def _normalize_folder_list(raw_list: Any) -> list[str]:
+    if not isinstance(raw_list, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_list:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        key = os.path.normcase(cleaned)
+        if key not in seen:
+            seen.add(key)
+            out.append(cleaned)
+    return out
 
 
 def default_settings() -> Dict[str, Any]:
     """Return fresh, machine-portable default settings."""
-    has_onshape = False
-    try:
-        from secrets_manager import has_secret
-        has_onshape = has_secret("onshape.access_key") and has_secret("onshape.secret_key")
-    except Exception:
-        pass
-
     plugins = dict(_DEFAULT_PLUGINS)
-    plugins["cad_api"] = has_onshape
+    plugins["cad_api"] = False
+    plugins["gestures"] = False
 
     return {
         "setup_completed": False,
         "user_name": "",
         "user_context": "",
         "default_mode": "cloud",
+        "local_model": "qwen3.5:4b",
         "ollama_model": "qwen3.5:4b",
         "offline_stt_model": "base.en",
         "offline_tts_voice": "alba",
+        "microphone_device_name": "",
         "speak_offline_text_replies": True,
+        "enable_onshape": False,
+        "gestures_enabled": False,
+        "gesture_camera_name": "",
+        "gesture_camera_index": None,
+        "gesture_camera_backend": None,
+        "gesture_sensitivity": "balanced",
         "doc_search_root": str(Path.home() / "Documents"),
+        "doc_search_folders": [],
         "auto_open_hud": True,
         "enabled_plugins": plugins,
     }
@@ -76,16 +99,50 @@ def _normalize_settings(raw: Any) -> Dict[str, Any]:
         base["user_context"] = raw["user_context"].strip()
     if raw.get("default_mode") in ("cloud", "local"):
         base["default_mode"] = raw["default_mode"]
-    if isinstance(raw.get("ollama_model"), str) and raw["ollama_model"].strip():
-        base["ollama_model"] = raw["ollama_model"].strip()
+
+    model_val = ""
+    if isinstance(raw.get("local_model"), str) and raw["local_model"].strip():
+        model_val = raw["local_model"].strip()
+    elif isinstance(raw.get("ollama_model"), str) and raw["ollama_model"].strip():
+        model_val = raw["ollama_model"].strip()
+    if model_val:
+        base["local_model"] = model_val
+        base["ollama_model"] = model_val
+
     if raw.get("offline_stt_model") in ("tiny.en", "base.en", "small.en"):
         base["offline_stt_model"] = raw["offline_stt_model"]
     if isinstance(raw.get("offline_tts_voice"), str) and raw["offline_tts_voice"].strip():
         base["offline_tts_voice"] = raw["offline_tts_voice"].strip()
+    if isinstance(raw.get("microphone_device_name"), str):
+        base["microphone_device_name"] = raw["microphone_device_name"].strip()
     if "speak_offline_text_replies" in raw:
         base["speak_offline_text_replies"] = bool(raw["speak_offline_text_replies"])
+
+    if "enable_onshape" in raw:
+        base["enable_onshape"] = bool(raw["enable_onshape"])
+    if "gestures_enabled" in raw:
+        base["gestures_enabled"] = bool(raw["gestures_enabled"])
+
+    if isinstance(raw.get("gesture_camera_name"), str):
+        base["gesture_camera_name"] = raw["gesture_camera_name"].strip()
+    for int_key in ("gesture_camera_index", "gesture_camera_backend"):
+        val = raw.get(int_key)
+        if val is None or val == "":
+            base[int_key] = None
+        else:
+            try:
+                base[int_key] = int(val)
+            except Exception:
+                base[int_key] = None
+
+    sens = str(raw.get("gesture_sensitivity") or "").strip().lower()
+    if sens in _VALID_GESTURE_SENSITIVITIES:
+        base["gesture_sensitivity"] = sens
+
     if isinstance(raw.get("doc_search_root"), str) and raw["doc_search_root"].strip():
         base["doc_search_root"] = raw["doc_search_root"].strip()
+    if "doc_search_folders" in raw:
+        base["doc_search_folders"] = _normalize_folder_list(raw.get("doc_search_folders"))
     if "auto_open_hud" in raw:
         base["auto_open_hud"] = bool(raw["auto_open_hud"])
 
@@ -94,6 +151,14 @@ def _normalize_settings(raw: Any) -> Dict[str, Any]:
         for k in _DEFAULT_PLUGINS:
             if k in raw_plugins:
                 base["enabled_plugins"][k] = bool(raw_plugins[k])
+        if "cad_api" in raw_plugins and "enable_onshape" not in raw:
+            base["enable_onshape"] = bool(raw_plugins["cad_api"])
+        if "gestures" in raw_plugins and "gestures_enabled" not in raw:
+            base["gestures_enabled"] = bool(raw_plugins["gestures"])
+
+    # Keep top-level toggles synchronized with enabled_plugins
+    base["enabled_plugins"]["cad_api"] = bool(base["enable_onshape"])
+    base["enabled_plugins"]["gestures"] = bool(base["gestures_enabled"])
 
     return base
 
@@ -134,6 +199,23 @@ def save_settings(patch: Dict[str, Any]) -> Dict[str, Any]:
                     merged["enabled_plugins"] = plugs
                 elif key in current:
                     merged[key] = val
+
+            if "ollama_model" in patch and "local_model" not in patch:
+                merged["local_model"] = patch["ollama_model"]
+            elif "local_model" in patch and "ollama_model" not in patch:
+                merged["ollama_model"] = patch["local_model"]
+
+            raw_p = patch.get("enabled_plugins") if isinstance(patch.get("enabled_plugins"), dict) else {}
+            if "enable_onshape" in patch:
+                merged["enabled_plugins"]["cad_api"] = bool(patch["enable_onshape"])
+            elif "cad_api" in raw_p:
+                merged["enable_onshape"] = bool(raw_p["cad_api"])
+
+            if "gestures_enabled" in patch:
+                merged["enabled_plugins"]["gestures"] = bool(patch["gestures_enabled"])
+            elif "gestures" in raw_p:
+                merged["gestures_enabled"] = bool(raw_p["gestures"])
+
             current = _normalize_settings(merged)
 
         spath.parent.mkdir(parents=True, exist_ok=True)

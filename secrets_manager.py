@@ -14,6 +14,7 @@ from ctypes import wintypes
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
@@ -22,8 +23,32 @@ from typing import Any, Dict, Optional
 from paths import DATA_DIR
 
 CRYPTPROTECT_UI_FORBIDDEN = 0x01
+CRYPTPROTECT_LOCAL_MACHINE = 0x04  # Explicitly NEVER set: vault is strictly current-user scope
 _ENTROPY_BYTES = b"JarvisAssistant-DPAPI-Vault-v1"
 _LOCK = threading.Lock()
+
+_REDACT_PATTERNS = (
+    re.compile(r"AIza[A-Za-z0-9_-]{20,}"),
+    re.compile(r"AQ\.[A-Za-z0-9._-]{20,}"),
+    re.compile(r"sk-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"hf_[A-Za-z0-9]{20,}"),
+)
+_HEADER_REDACT_RE = re.compile(
+    r"(?i)((?:X-Jarvis-Bridge-Token|X-Jarvis-Session-Token|Authorization)\s*[:=]\s*(?:Bearer\s+)?)([^\s,;\"']+)"
+)
+_JSON_TOKEN_RE = re.compile(
+    r'(?i)("(?:gemini_api_key|google_api_key|bridge_token|session_token|hf_token|onshape_secret_key|password)"\s*:\s*")([^"]+)(")'
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Mask API keys, auth tokens, and credential headers before logging or error reporting."""
+    out = str(text or "")
+    for pat in _REDACT_PATTERNS:
+        out = pat.sub("[REDACTED]", out)
+    out = _HEADER_REDACT_RE.sub(r"\1[REDACTED]", out)
+    out = _JSON_TOKEN_RE.sub(r"\1[REDACTED]\3", out)
+    return out
 
 
 class _DATA_BLOB(ctypes.Structure):

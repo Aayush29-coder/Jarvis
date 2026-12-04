@@ -42,6 +42,108 @@ def get_voices_dir() -> Path:
     return p
 
 
+_MAPPER_MIC_NAMES = {
+    "microsoft sound mapper - input",
+    "primary sound capture driver",
+}
+
+
+def list_input_microphones() -> List[Dict[str, Any]]:
+    """Return deduplicated input microphones prioritizing Windows WASAPI and DirectSound."""
+    try:
+        import sounddevice as sd
+        apis = list(sd.query_hostapis())
+        devices = list(sd.query_devices())
+    except Exception:
+        return []
+
+    def _api_priority(api_name: str, is_default_api: bool) -> int:
+        low = api_name.lower()
+        if "wasapi" in low:
+            return 0
+        if "directsound" in low:
+            return 1
+        if is_default_api:
+            return 2
+        if "mme" in low:
+            return 3
+        if "wdm" in low:
+            return 5
+        return 4
+
+    default_api_idx = -1
+    try:
+        import sounddevice as sd
+        default_api_idx = int(getattr(sd.default, "hostapi", -1) or -1)
+    except Exception:
+        default_api_idx = -1
+
+    candidates = []
+    for raw_idx, dev in enumerate(devices):
+        try:
+            in_ch = int(dev.get("max_input_channels") or 0)
+        except Exception:
+            in_ch = 0
+        if in_ch <= 0:
+            continue
+        name = str(dev.get("name") or "").strip()
+        if not name or name.lower() in _MAPPER_MIC_NAMES:
+            continue
+        api_idx = int(dev.get("hostapi") or 0)
+        api_name = str(apis[api_idx].get("name") if 0 <= api_idx < len(apis) else "Unknown")
+        dev_index = int(dev.get("index") if dev.get("index") is not None else raw_idx)
+        sr = int(dev.get("default_samplerate") or 16000)
+        rank = _api_priority(api_name, api_idx == default_api_idx)
+        candidates.append((rank, dev_index, name, api_name, in_ch, sr))
+
+    candidates.sort(key=lambda item: (item[0], item[1]))
+
+    results: List[Dict[str, Any]] = []
+    seen_names: List[str] = []
+    for rank, dev_index, name, api_name, in_ch, sr in candidates:
+        low = name.lower()
+        if low in seen_names:
+            continue
+        # Windows MME truncates long device names to 30-31 characters
+        if ("mme" in api_name.lower() or len(name) == 31) and len(name) >= 30 and any(prev.startswith(low) for prev in seen_names):
+            continue
+        seen_names.append(low)
+        results.append(
+            {
+                "index": dev_index,
+                "name": name,
+                "hostapi": api_name,
+                "channels": in_ch,
+                "default_samplerate": sr,
+            }
+        )
+    return results
+
+
+def resolve_input_microphone(device_name: Optional[str] = None) -> Optional[int]:
+    """Resolve saved or explicit microphone name to a sounddevice index, or None for system default."""
+    target = device_name
+    if target is None:
+        try:
+            from settings_store import load_settings
+            target = str(load_settings().get("microphone_device_name") or "").strip()
+        except Exception:
+            target = ""
+    target = str(target or "").strip()
+    if not target:
+        return None
+
+    mics = list_input_microphones()
+    low = target.lower()
+    for m in mics:
+        if m["name"].lower() == low:
+            return int(m["index"])
+    for m in mics:
+        if low in m["name"].lower() or m["name"].lower().startswith(low):
+            return int(m["index"])
+    return None
+
+
 def list_available_voices() -> List[str]:
     """Return built-in Pocket TTS presets plus custom .wav filenames in DATA_DIR / 'voices'."""
     vdir = get_voices_dir()
@@ -116,6 +218,7 @@ class OfflineSTT:
         silence_sec: float = 1.1,
         min_speech_sec: float = 0.35,
         rms_threshold: float = 0.015,
+        microphone_name: Optional[str] = None,
     ) -> str:
         """Capture mic audio via sounddevice until trailing silence, then transcribe on CPU."""
         if model_size and model_size.strip():
@@ -131,30 +234,66 @@ class OfflineSTT:
         silence_elapsed = 0.0
         total_elapsed = 0.0
 
-        with sd.InputStream(
-            samplerate=sample_rate,
-            channels=1,
-            dtype="float32",
-            blocksize=block_samples,
-        ) as stream:
-            while total_elapsed < max_seconds:
-                data, _ = stream.read(block_samples)
-                mono = np.asarray(data, dtype=np.float32).reshape(-1).copy()
-                chunks.append(mono)
-                total_elapsed += block_sec
+        dev_idx = resolve_input_microphone(microphone_name)
 
-                rms = float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0
-                if rms >= rms_threshold:
-                    heard_speech = True
-                    speech_elapsed += block_sec
-                    silence_elapsed = 0.0
-                elif heard_speech:
-                    silence_elapsed += block_sec
-                    if silence_elapsed >= silence_sec:
+        def _open_stream(device: Optional[int]):
+            return sd.InputStream(
+                samplerate=sample_rate,
+                channels=1,
+                dtype="float32",
+                blocksize=block_samples,
+                device=device,
+            )
+
+        try:
+            ctx = _open_stream(dev_idx)
+        except Exception:
+            ctx = _open_stream(None)
+
+        try:
+            stream_cm = ctx
+            with stream_cm as stream:
+                while total_elapsed < max_seconds:
+                    data, _ = stream.read(block_samples)
+                    mono = np.asarray(data, dtype=np.float32).reshape(-1).copy()
+                    chunks.append(mono)
+                    total_elapsed += block_sec
+
+                    rms = float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0
+                    if rms >= rms_threshold:
+                        heard_speech = True
+                        speech_elapsed += block_sec
+                        silence_elapsed = 0.0
+                    elif heard_speech:
+                        silence_elapsed += block_sec
+                        if silence_elapsed >= silence_sec:
+                            break
+                    elif total_elapsed >= 4.0:
+                        # No speech started within initial window
                         break
-                elif total_elapsed >= 4.0:
-                    # No speech started within initial window
-                    break
+        except Exception:
+            if dev_idx is not None:
+                # Retry cleanly with system default if selected mic vanished mid-open
+                with _open_stream(None) as stream:
+                    while total_elapsed < max_seconds:
+                        data, _ = stream.read(block_samples)
+                        mono = np.asarray(data, dtype=np.float32).reshape(-1).copy()
+                        chunks.append(mono)
+                        total_elapsed += block_sec
+
+                        rms = float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0
+                        if rms >= rms_threshold:
+                            heard_speech = True
+                            speech_elapsed += block_sec
+                            silence_elapsed = 0.0
+                        elif heard_speech:
+                            silence_elapsed += block_sec
+                            if silence_elapsed >= silence_sec:
+                                break
+                        elif total_elapsed >= 4.0:
+                            break
+            else:
+                raise
 
         if not heard_speech or speech_elapsed < min_speech_sec:
             return ""
@@ -302,16 +441,20 @@ class OfflineTTS:
                             if arr.size:
                                 stream.write(arr)
             except Exception as exc:
+                from secrets_manager import redact_secrets
+
+                safe_exc = redact_secrets(str(exc))
                 try:
                     err_path = _data_dir() / "hud_error.log"
                     err_path.parent.mkdir(parents=True, exist_ok=True)
+                    safe_tb = redact_secrets(traceback.format_exc())
                     with open(err_path, "a", encoding="utf-8") as f:
-                        f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] OfflineTTS error: {exc}\n{traceback.format_exc()}")
+                        f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] OfflineTTS error: {safe_exc}\n{safe_tb}")
                 except Exception:
                     pass
                 if on_error:
                     try:
-                        on_error(f"Offline TTS error: {exc}")
+                        on_error(f"Offline TTS error: {safe_exc}")
                     except Exception:
                         pass
             finally:

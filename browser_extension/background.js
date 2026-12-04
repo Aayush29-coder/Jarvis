@@ -307,7 +307,7 @@ async function handlePingJarvis(overrides) {
   }
 
   try {
-    const resp = await fetch(`${baseUrl}/api/memory/bridge-ping`, {
+    const resp = await fetch(`${baseUrl}/api/memory/ping`, {
       method: 'GET',
       headers: {
         'X-Jarvis-Bridge-Token': token

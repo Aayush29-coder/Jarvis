@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import psutil
 
@@ -128,8 +128,29 @@ def is_on_battery() -> bool:
         return False
 
 
+def _resolve_vram_ctx_limits() -> Tuple[int, int, Optional[float]]:
+    """Scale AC/battery Ollama num_ctx cleanly by detected GPU VRAM (or system RAM fallback)."""
+    gpu = _get_gpu_metrics()
+    if gpu is not None:
+        vram_gb = float(gpu.get("vram_total_gb") or 0.0)
+        if vram_gb >= 11.5:
+            return 16384, 8192, vram_gb
+        if vram_gb >= 5.5:
+            return 8192, 6144, vram_gb
+        return 4096, 4096, vram_gb
+
+    try:
+        ram_gb = psutil.virtual_memory().total / (1024 ** 3)
+    except Exception:
+        ram_gb = 8.0
+    if ram_gb >= 12.0:
+        return 8192, 6144, None
+    return 4096, 4096, None
+
+
 def get_local_power_profile() -> Dict[str, Any]:
-    """Return live AC vs. battery scaling parameters for local vision and LLM."""
+    """Return live AC vs. battery and GPU VRAM-aware scaling parameters for local vision/LLM."""
+    ac_ctx, bat_ctx, vram_gb = _resolve_vram_ctx_limits()
     if is_on_battery():
         return {
             "mode": "battery",
@@ -137,8 +158,9 @@ def get_local_power_profile() -> Dict[str, Any]:
             "vision_jpeg_quality": 75,
             "vision_num_predict": 120,
             "agent_num_predict": 180,
-            "num_ctx": 6144,
+            "num_ctx": bat_ctx,
             "keep_alive": "2m",
+            "vram_total_gb": vram_gb,
         }
     return {
         "mode": "ac",
@@ -146,8 +168,9 @@ def get_local_power_profile() -> Dict[str, Any]:
         "vision_jpeg_quality": 82,
         "vision_num_predict": 220,
         "agent_num_predict": 320,
-        "num_ctx": 8192,
+        "num_ctx": ac_ctx,
         "keep_alive": "5m",
+        "vram_total_gb": vram_gb,
     }
 
 

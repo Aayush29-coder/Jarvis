@@ -35,7 +35,7 @@ def test_offline_command_routes_to_local_agent(isolated_data_dir: Path, monkeypa
     monkeypatch.setattr(local_llm, "run_local_agent", fake_agent)
 
     app = create_app(j)
-    client = TestClient(app)
+    client = TestClient(app, headers={"X-Jarvis-Session-Token": j.hud_session_token})
 
     r1 = client.post("/api/hud/action", json={"action": "toggle_offline_mode"})
     assert r1.status_code == 200
@@ -60,7 +60,7 @@ def test_offline_command_reports_clear_error_when_ollama_down(
     monkeypatch.setattr(local_llm, "is_ollama_available", lambda **kwargs: False)
 
     app = create_app(j)
-    client = TestClient(app)
+    client = TestClient(app, headers={"X-Jarvis-Session-Token": j.hud_session_token})
     r = client.post("/api/hud/command", json={"text": "hi"})
     assert r.status_code == 200
     data = r.json()

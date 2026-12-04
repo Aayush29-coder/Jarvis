@@ -12,7 +12,7 @@ from server import create_app
 def _make_test_client(isolated_data_dir: Path) -> tuple[JarvisCore, TestClient]:
     j = JarvisCore(config_path=isolated_data_dir / "nonexistent_config.json")
     app = create_app(j)
-    return j, TestClient(app)
+    return j, TestClient(app, headers={"X-Jarvis-Session-Token": j.hud_session_token})
 
 
 def test_fresh_install_defaults_and_first_run_gate(isolated_data_dir: Path) -> None:

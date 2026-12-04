@@ -20,7 +20,7 @@ def _disable_chroma_in_api_tests(monkeypatch: pytest.MonkeyPatch) -> None:
 def _make_client(isolated_data_dir: Path) -> tuple[JarvisCore, TestClient]:
     j = JarvisCore(config_path=isolated_data_dir / "nonexistent_config.json")
     j.load_modules()
-    return j, TestClient(create_app(j))
+    return j, TestClient(create_app(j), headers={"X-Jarvis-Session-Token": j.hud_session_token})
 
 
 def test_ui_assets_and_hud_route_served(isolated_data_dir: Path) -> None:

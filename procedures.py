@@ -48,6 +48,7 @@ SAFE_CACHEABLE_TOOLS = frozenset({
     "list_onshape_documents",
     "list_onshape_parts",
     "ask_local_brain",
+    "control_camera_gestures",
 })
 
 _STARTER_PATH = APP_DIR / "default_procedures.json"

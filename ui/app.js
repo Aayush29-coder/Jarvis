@@ -30,6 +30,42 @@
     return (b / (1024 * 1024)).toFixed(2) + ' MB';
   }
 
+  // ── Ephemeral Session Auth & API Fetch ───────────────────────
+  var _hudSessionToken = '';
+  var _tokenPromise = null;
+
+  function resolveSessionToken() {
+    if (_hudSessionToken) return Promise.resolve(_hudSessionToken);
+    if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.get_session_token === 'function') {
+      if (!_tokenPromise) {
+        _tokenPromise = Promise.resolve(window.pywebview.api.get_session_token())
+          .then(function (tok) {
+            _hudSessionToken = String(tok || '').trim();
+            _tokenPromise = null;
+            return _hudSessionToken;
+          })
+          .catch(function () {
+            _tokenPromise = null;
+            return _hudSessionToken;
+          });
+      }
+      return _tokenPromise;
+    }
+    return Promise.resolve(_hudSessionToken);
+  }
+
+  function apiFetch(url, opts) {
+    return resolveSessionToken().then(function (tok) {
+      var nextOpts = Object.assign({}, opts || {});
+      var hdrs = Object.assign({}, (opts && opts.headers) || {});
+      if (tok) {
+        hdrs['X-Jarvis-Session-Token'] = tok;
+      }
+      nextOpts.headers = hdrs;
+      return fetch(url, nextOpts);
+    });
+  }
+
   // ── Safe Markdown Renderer ───────────────────────────────────
   var _codeStore = [];
 
@@ -40,8 +76,12 @@
       codes.push('<code>' + code + '</code>');
       return '\u0000ICODE' + (codes.length - 1) + '\u0000';
     });
-    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, function (_, label, url) {
-      return '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + label + '</a>';
+    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, function (_, label, url) {
+      var cleanUrl = String(url || '').trim();
+      if (!/^https?:\/\/[^\s"'<>()]+$/i.test(cleanUrl)) {
+        return label;
+      }
+      return '<a href="' + cleanUrl + '" target="_blank" rel="noopener noreferrer">' + label + '</a>';
     });
     s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
@@ -220,6 +260,9 @@
       setInlineMsg('keysTestMsg', '', '');
       setInlineMsg('voiceTestMsg', '', '');
       loadSettingsState();
+      refreshOllamaModels();
+      refreshHardwareMicrophones();
+      refreshHardwareCameras();
     }
     if (view === 'chat') {
       setTimeout(function () {
@@ -418,7 +461,10 @@
     turn.thinkingEl.classList.add('hidden');
     turn.proseEl.classList.remove('hidden');
     if (isError) {
-      turn.proseEl.innerHTML = '<div class="msg-error">' + escapeHtml(text) + '</div>';
+      var errDiv = document.createElement('div');
+      errDiv.className = 'msg-error';
+      errDiv.textContent = String(text || '');
+      turn.proseEl.replaceChildren(errDiv);
     } else {
       turn.proseEl.innerHTML = renderMarkdown(text);
     }
@@ -682,7 +728,9 @@
     qs('mMcp').className = 'mod-val ' + (mcpOn ? 'on' : 'off');
     if (mcpOn) active++;
 
-    var gestTxt = j.gestures_active ? (j.gesture_mode || 'Active') : 'Off';
+    var gestTxt = j.gestures_active
+      ? (j.gesture_mode && j.gesture_mode !== 'auto' && j.gesture_mode !== 'off' ? 'Active · ' + j.gesture_mode : 'Active')
+      : 'Off';
     qs('mGestures').textContent = gestTxt;
     qs('mGestures').className = 'mod-val ' + (j.gestures_active ? 'on' : 'off');
     if (j.gestures_active) active++;
@@ -708,7 +756,7 @@
 
   // ── Actions & Command Sending ────────────────────────────────
   function action(act) {
-    return fetch('/api/hud/action', {
+    return apiFetch('/api/hud/action', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: act })
@@ -748,7 +796,7 @@
       setTurnThinking('Thinking locally...');
     }
 
-    fetch('/api/hud/command', {
+    apiFetch('/api/hud/command', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: txt })
@@ -780,16 +828,27 @@
   // ── Procedures View ──────────────────────────────────────────
   var cachedProcedures = [];
 
+  function setTableEmptyRow(tbody, msg) {
+    if (!tbody) return;
+    var tr = document.createElement('tr');
+    var td = document.createElement('td');
+    td.colSpan = 6;
+    td.className = 'empty-cell';
+    td.textContent = msg;
+    tr.appendChild(td);
+    tbody.replaceChildren(tr);
+  }
+
   function loadProcedures() {
     var tbody = qs('procTableBody');
-    fetch('/api/procedures')
+    apiFetch('/api/procedures')
       .then(function (r) { return r.json(); })
       .then(function (res) {
         cachedProcedures = (res && Array.isArray(res.procedures)) ? res.procedures : [];
         renderProcedures();
       })
       .catch(function () {
-        if (tbody) tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">Could not load procedures.</td></tr>';
+        setTableEmptyRow(tbody, 'Could not load procedures.');
       });
   }
 
@@ -804,37 +863,61 @@
     });
 
     if (!rows.length) {
-      tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">No matching procedures found.</td></tr>';
+      setTableEmptyRow(tbody, 'No matching procedures found.');
       return;
     }
 
-    tbody.innerHTML = '';
+    tbody.replaceChildren();
     rows.forEach(function (p) {
       var tr = document.createElement('tr');
-      var toolsHtml = (Array.isArray(p.tools) ? p.tools : []).map(function (t) {
-        return '<span class="mono-pill">' + escapeHtml(t) + '</span>';
-      }).join('') || '<span class="mono-pill">—</span>';
 
-      var statusCls = p.status === 'stale' ? 'proc-status stale' : 'proc-status';
-      var lastUsed = p.last_used ? escapeHtml(String(p.last_used).replace('T', ' ')) : '—';
+      var intentTd = document.createElement('td');
+      intentTd.textContent = p.intent_template || '';
+      tr.appendChild(intentTd);
 
-      tr.innerHTML =
-        '<td>' + escapeHtml(p.intent_template || '') + '</td>' +
-        '<td>' + toolsHtml + '</td>' +
-        '<td><span class="' + statusCls + '">' + escapeHtml(p.status || 'active') + '</span></td>' +
-        '<td>' + Number(p.success_count || 0) + ' / ' + Number(p.fail_count || 0) + '</td>' +
-        '<td>' + lastUsed + '</td>' +
-        '<td style="text-align:right"><button class="btn-ghost-danger" type="button">Delete</button></td>';
+      var toolsTd = document.createElement('td');
+      var tools = (Array.isArray(p.tools) && p.tools.length) ? p.tools : ['—'];
+      tools.forEach(function (t) {
+        var pill = document.createElement('span');
+        pill.className = 'mono-pill';
+        pill.textContent = String(t);
+        toolsTd.appendChild(pill);
+      });
+      tr.appendChild(toolsTd);
 
-      tr.querySelector('.btn-ghost-danger').addEventListener('click', function () {
+      var statusTd = document.createElement('td');
+      var statusSpan = document.createElement('span');
+      statusSpan.className = p.status === 'stale' ? 'proc-status stale' : 'proc-status';
+      statusSpan.textContent = String(p.status || 'active');
+      statusTd.appendChild(statusSpan);
+      tr.appendChild(statusTd);
+
+      var countsTd = document.createElement('td');
+      countsTd.textContent = Number(p.success_count || 0) + ' / ' + Number(p.fail_count || 0);
+      tr.appendChild(countsTd);
+
+      var lastTd = document.createElement('td');
+      lastTd.textContent = p.last_used ? String(p.last_used).replace('T', ' ') : '—';
+      tr.appendChild(lastTd);
+
+      var actionTd = document.createElement('td');
+      actionTd.style.textAlign = 'right';
+      var delBtn = document.createElement('button');
+      delBtn.className = 'btn-ghost-danger';
+      delBtn.type = 'button';
+      delBtn.textContent = 'Delete';
+      delBtn.addEventListener('click', function () {
         deleteProcedure(p.id);
       });
+      actionTd.appendChild(delBtn);
+      tr.appendChild(actionTd);
+
       tbody.appendChild(tr);
     });
   }
 
   function deleteProcedure(id) {
-    fetch('/api/procedures/' + encodeURIComponent(id), { method: 'DELETE' })
+    apiFetch('/api/procedures/' + encodeURIComponent(id), { method: 'DELETE' })
       .then(function (r) { return r.json(); })
       .then(function (res) {
         if (res && res.ok) {
@@ -850,7 +933,7 @@
   var memSearchTimer = null;
 
   function loadMemoryStats() {
-    fetch('/api/memory/stats')
+    apiFetch('/api/memory/stats')
       .then(function (r) { return r.json(); })
       .then(function (s) {
         if (!s) return;
@@ -859,7 +942,7 @@
       })
       .catch(function () {});
 
-    fetch('/api/memory/bridge-status')
+    apiFetch('/api/memory/bridge-status')
       .then(function (r) { return r.json(); })
       .then(function (b) {
         if (!b || !b.ok) return;
@@ -883,7 +966,7 @@
 
   function copyBridgeToken() {
     setInlineMsg('bridgeStatusMsg', 'Fetching token...', '');
-    fetch('/api/memory/bridge-token', {
+    apiFetch('/api/memory/bridge-token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ rotate: false })
@@ -902,7 +985,7 @@
 
   function rotateBridgeToken() {
     setInlineMsg('bridgeStatusMsg', 'Rotating token...', '');
-    fetch('/api/memory/bridge-token', {
+    apiFetch('/api/memory/bridge-token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ rotate: true })
@@ -920,7 +1003,7 @@
   }
 
   function openExtensionFolder() {
-    fetch('/api/memory/open-extension-folder', { method: 'POST' })
+    apiFetch('/api/memory/open-extension-folder', { method: 'POST' })
       .then(function (r) { return r.json(); })
       .then(function (res) {
         if (res && res.ok) {
@@ -942,7 +1025,7 @@
     setInlineMsg('importResultMsg', 'Importing ' + file.name + '...', '');
     var fd = new FormData();
     fd.append('file', file);
-    fetch('/api/memory/import', { method: 'POST', body: fd })
+    apiFetch('/api/memory/import', { method: 'POST', body: fd })
       .then(function (r) { return r.json(); })
       .then(function (res) {
         if (res && res.ok) {
@@ -1002,44 +1085,55 @@
     memSearchTimer = setTimeout(loadMemoryArchive, 180);
   }
 
+  function setArchiveEmpty(listEl, msg) {
+    if (!listEl) return;
+    var empty = document.createElement('div');
+    empty.className = 'archive-empty';
+    empty.textContent = msg;
+    listEl.replaceChildren(empty);
+  }
+
   function loadMemoryArchive() {
     var listEl = qs('memThreadList');
     if (!listEl) return;
     var q = (qs('memSearchInput').value || '').trim();
     if (q) {
       var sUrl = '/api/memory/search?q=' + encodeURIComponent(q) + '&provider=' + encodeURIComponent(memProviderFilter) + '&limit=25';
-      fetch(sUrl)
+      apiFetch(sUrl)
         .then(function (r) { return r.json(); })
         .then(function (res) {
           var results = (res && Array.isArray(res.results)) ? res.results : [];
           renderArchiveItems(results, true);
         })
         .catch(function () {
-          listEl.innerHTML = '<div class="archive-empty">Search failed.</div>';
+          setArchiveEmpty(listEl, 'Search failed.');
         });
       return;
     }
 
     var tUrl = '/api/memory/threads?provider=' + encodeURIComponent(memProviderFilter) + '&limit=30';
-    fetch(tUrl)
+    apiFetch(tUrl)
       .then(function (r) { return r.json(); })
       .then(function (res) {
         var threads = (res && Array.isArray(res.threads)) ? res.threads : [];
         renderArchiveItems(threads, false);
       })
       .catch(function () {
-        listEl.innerHTML = '<div class="archive-empty">Could not load threads.</div>';
+        setArchiveEmpty(listEl, 'Could not load threads.');
       });
   }
 
   function renderArchiveItems(items, isSearchMode) {
     var listEl = qs('memThreadList');
     if (!items.length) {
-      listEl.innerHTML = '<div class="archive-empty">' + (isSearchMode ? 'No matching conversations found.' : 'No synced external conversations yet.') + '</div>';
+      setArchiveEmpty(
+        listEl,
+        isSearchMode ? 'No matching conversations found.' : 'No synced external conversations yet.'
+      );
       return;
     }
 
-    listEl.innerHTML = '';
+    listEl.replaceChildren();
     items.forEach(function (item) {
       var wrap = document.createElement('div');
       wrap.className = 'archive-item';
@@ -1052,51 +1146,86 @@
         ? dateStr
         : (Number(item.message_count || 0) + ' msgs' + (dateStr ? ' · ' + dateStr : ''));
 
-      var previewHtml = '';
-      if (isSearchMode) {
-        previewHtml = '<div class="preview-turn"><span class="preview-role">match</span>' + escapeHtml(item.snippet || '') + '</div>';
-      } else {
-        var msgs = Array.isArray(item.preview_messages) ? item.preview_messages : [];
-        previewHtml = msgs.length
-          ? msgs.map(function (m) {
-              return '<div class="preview-turn"><span class="preview-role">' + escapeHtml(m.role) + '</span>' + escapeHtml(m.content || '') + '</div>';
-            }).join('')
-          : '<div class="preview-turn">No message preview available.</div>';
+      var rowEl = document.createElement('div');
+      rowEl.className = 'archive-row';
+
+      var rowLeft = document.createElement('div');
+      rowLeft.className = 'archive-row-left';
+      var provSpan = document.createElement('span');
+      provSpan.className = 'provider-tag';
+      provSpan.textContent = String(item.provider || 'other');
+      var titleSpan = document.createElement('span');
+      titleSpan.className = 'archive-title';
+      titleSpan.textContent = String(item.title || 'Untitled');
+      rowLeft.appendChild(provSpan);
+      rowLeft.appendChild(titleSpan);
+
+      var rowRight = document.createElement('div');
+      rowRight.className = 'archive-row-right';
+      var metaSpan = document.createElement('span');
+      metaSpan.className = 'archive-meta';
+      metaSpan.textContent = String(countMeta || '');
+      rowRight.appendChild(metaSpan);
+
+      if (dbId) {
+        var delBtn = document.createElement('button');
+        delBtn.className = 'btn-ghost-danger';
+        delBtn.type = 'button';
+        delBtn.textContent = 'Delete';
+        delBtn.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          deleteExternalThread(dbId);
+        });
+        rowRight.appendChild(delBtn);
       }
 
-      wrap.innerHTML =
-        '<div class="archive-row">' +
-          '<div class="archive-row-left">' +
-            '<span class="provider-tag">' + escapeHtml(item.provider || 'other') + '</span>' +
-            '<span class="archive-title">' + escapeHtml(item.title || 'Untitled') + '</span>' +
-          '</div>' +
-          '<div class="archive-row-right">' +
-            '<span class="archive-meta">' + escapeHtml(countMeta) + '</span>' +
-            (dbId ? '<button class="btn-ghost-danger" type="button">Delete</button>' : '') +
-          '</div>' +
-        '</div>' +
-        '<div class="archive-preview">' + previewHtml + '</div>';
-
-      var rowEl = wrap.querySelector('.archive-row');
+      rowEl.appendChild(rowLeft);
+      rowEl.appendChild(rowRight);
       rowEl.addEventListener('click', function (ev) {
         if (ev.target && ev.target.closest && ev.target.closest('.btn-ghost-danger')) return;
         wrap.classList.toggle('open');
       });
 
-      var delBtn = wrap.querySelector('.btn-ghost-danger');
-      if (delBtn && dbId) {
-        delBtn.addEventListener('click', function (ev) {
-          ev.stopPropagation();
-          deleteExternalThread(dbId);
-        });
+      var previewEl = document.createElement('div');
+      previewEl.className = 'archive-preview';
+      if (isSearchMode) {
+        var matchTurn = document.createElement('div');
+        matchTurn.className = 'preview-turn';
+        var matchRole = document.createElement('span');
+        matchRole.className = 'preview-role';
+        matchRole.textContent = 'match';
+        matchTurn.appendChild(matchRole);
+        matchTurn.appendChild(document.createTextNode(String(item.snippet || '')));
+        previewEl.appendChild(matchTurn);
+      } else {
+        var msgs = Array.isArray(item.preview_messages) ? item.preview_messages : [];
+        if (msgs.length) {
+          msgs.forEach(function (m) {
+            var pTurn = document.createElement('div');
+            pTurn.className = 'preview-turn';
+            var pRole = document.createElement('span');
+            pRole.className = 'preview-role';
+            pRole.textContent = String(m.role || '');
+            pTurn.appendChild(pRole);
+            pTurn.appendChild(document.createTextNode(String(m.content || '')));
+            previewEl.appendChild(pTurn);
+          });
+        } else {
+          var noPrev = document.createElement('div');
+          noPrev.className = 'preview-turn';
+          noPrev.textContent = 'No message preview available.';
+          previewEl.appendChild(noPrev);
+        }
       }
 
+      wrap.appendChild(rowEl);
+      wrap.appendChild(previewEl);
       listEl.appendChild(wrap);
     });
   }
 
   function deleteExternalThread(threadId) {
-    fetch('/api/memory/threads/' + encodeURIComponent(threadId), { method: 'DELETE' })
+    apiFetch('/api/memory/threads/' + encodeURIComponent(threadId), { method: 'DELETE' })
       .then(function (r) { return r.json(); })
       .then(function (res) {
         if (res && res.ok) {
@@ -1112,6 +1241,9 @@
   var pendingClearSecrets = [];
   var initialPluginsSnapshot = '';
   var resetArmed = false;
+  var detectedCameras = [];
+  var detectedMicrophones = [];
+  var docSearchFolders = [];
 
   function setInlineMsg(id, text, cls) {
     var el = qs(id);
@@ -1121,7 +1253,8 @@
   }
 
   function populateModelSelect(selectEl, models, selected) {
-    selectEl.innerHTML = '';
+    if (!selectEl) return;
+    selectEl.replaceChildren();
     var list = Array.isArray(models) ? models.slice() : [];
     if (selected && list.indexOf(selected) === -1) list.unshift(selected);
     if (!list.length) list.push(selected || 'qwen3.5:4b');
@@ -1136,6 +1269,197 @@
     customOpt.textContent = 'Custom model...';
     selectEl.appendChild(customOpt);
     selectEl.value = selected || list[0];
+  }
+
+  function updateOllamaStatusUi(installed, modelNames) {
+    var statusEl = qs('ollamaModelsStatus');
+    var hintEl = qs('ollamaPullHint');
+    var hasModels = Array.isArray(modelNames) && modelNames.length > 0;
+    if (statusEl) {
+      if (installed && hasModels) {
+        statusEl.textContent = modelNames.length + ' model(s) ready';
+        statusEl.className = 'status-chip ok';
+      } else if (installed) {
+        statusEl.textContent = 'Running (0 models)';
+        statusEl.className = 'status-chip';
+      } else {
+        statusEl.textContent = 'Ollama offline';
+        statusEl.className = 'status-chip';
+      }
+    }
+    if (hintEl) {
+      hintEl.classList.toggle('hidden', Boolean(installed && hasModels));
+    }
+  }
+
+  function refreshOllamaModels() {
+    var statusEl = qs('ollamaModelsStatus');
+    if (statusEl) statusEl.textContent = 'Checking Ollama...';
+    apiFetch('/api/ollama/models')
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (!res) return;
+        var names = Array.isArray(res.model_names) ? res.model_names : [];
+        var curCustom = qs('setOllamaCustom') ? qs('setOllamaCustom').value.trim() : '';
+        var selected = res.selected || curCustom || (names.length ? names[0] : 'qwen3.5:4b');
+        if (names.length && (!curCustom || (curCustom === 'qwen3.5:4b' && names.indexOf('qwen3.5:4b') === -1))) {
+          selected = res.selected && names.indexOf(res.selected) !== -1 ? res.selected : names[0];
+          if (qs('setOllamaCustom')) qs('setOllamaCustom').value = selected;
+        }
+        populateModelSelect(qs('setOllamaSelect'), names, selected);
+        populateModelSelect(qs('wizOllamaSelect'), names, selected);
+        updateOllamaStatusUi(Boolean(res.installed), names);
+      })
+      .catch(function () {
+        updateOllamaStatusUi(false, []);
+      });
+  }
+
+  function populateMicSelect(mics, selectedName) {
+    var sel = qs('setMicSelect');
+    if (!sel) return;
+    sel.replaceChildren();
+    var defOpt = document.createElement('option');
+    defOpt.value = '';
+    defOpt.textContent = 'System Default';
+    sel.appendChild(defOpt);
+
+    var foundSelected = !selectedName;
+    (Array.isArray(mics) ? mics : []).forEach(function (m) {
+      var opt = document.createElement('option');
+      opt.value = m.name;
+      opt.textContent = m.name + (m.hostapi ? ' (' + m.hostapi + ')' : '');
+      sel.appendChild(opt);
+      if (selectedName && m.name === selectedName) foundSelected = true;
+    });
+    if (selectedName && !foundSelected) {
+      var missingOpt = document.createElement('option');
+      missingOpt.value = selectedName;
+      missingOpt.textContent = selectedName + ' (disconnected)';
+      sel.appendChild(missingOpt);
+    }
+    sel.value = selectedName || '';
+  }
+
+  function refreshHardwareMicrophones(overrideSelected) {
+    apiFetch('/api/hardware/microphones')
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (!res || !res.ok) return;
+        detectedMicrophones = Array.isArray(res.microphones) ? res.microphones.slice() : [];
+        var sel = overrideSelected !== undefined ? overrideSelected : (res.selected || '');
+        populateMicSelect(detectedMicrophones, sel);
+      })
+      .catch(function () {});
+  }
+
+  function populateCameraSelect(cams, selectedName) {
+    var sel = qs('setGestureCamSelect');
+    var notice = qs('noCameraNotice');
+    if (!sel) return;
+    detectedCameras = Array.isArray(cams) ? cams.slice() : [];
+    sel.replaceChildren();
+
+    var autoOpt = document.createElement('option');
+    autoOpt.value = '';
+    autoOpt.textContent = detectedCameras.length ? 'Auto-detect camera' : 'No camera detected';
+    sel.appendChild(autoOpt);
+
+    var found = !selectedName;
+    detectedCameras.forEach(function (c) {
+      var opt = document.createElement('option');
+      opt.value = c.name;
+      opt.textContent = c.name + ' (#' + Number(c.index || 0) + ')';
+      sel.appendChild(opt);
+      if (selectedName && c.name === selectedName) found = true;
+    });
+    if (selectedName && !found) {
+      var disOpt = document.createElement('option');
+      disOpt.value = selectedName;
+      disOpt.textContent = selectedName + ' (disconnected)';
+      sel.appendChild(disOpt);
+    }
+    sel.value = selectedName || '';
+    if (notice) notice.classList.toggle('hidden', detectedCameras.length > 0);
+  }
+
+  function refreshHardwareCameras(overrideSelected) {
+    apiFetch('/api/hardware/cameras')
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (!res || !res.ok) return;
+        var selObj = res.selected || {};
+        var wantName = overrideSelected !== undefined ? overrideSelected : (selObj.name || '');
+        populateCameraSelect(res.cameras || [], wantName);
+      })
+      .catch(function () {});
+  }
+
+  function renderDocFolders() {
+    var listEl = qs('docFoldersList');
+    if (!listEl) return;
+    listEl.replaceChildren();
+    if (!docSearchFolders.length) {
+      var empty = document.createElement('div');
+      empty.className = 'folder-empty';
+      empty.textContent = 'No custom folders added. Uses Windows Recent & Search Index.';
+      listEl.appendChild(empty);
+      return;
+    }
+    docSearchFolders.forEach(function (folderPath, idx) {
+      var row = document.createElement('div');
+      row.className = 'folder-item';
+      var span = document.createElement('span');
+      span.className = 'folder-path';
+      span.textContent = folderPath;
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn-ghost-danger';
+      btn.textContent = 'Remove';
+      btn.addEventListener('click', function () {
+        docSearchFolders.splice(idx, 1);
+        renderDocFolders();
+      });
+      row.appendChild(span);
+      row.appendChild(btn);
+      listEl.appendChild(row);
+    });
+  }
+
+  function addDocFolder() {
+    var inp = qs('docFolderInput');
+    if (!inp) return;
+    var val = (inp.value || '').trim();
+    if (!val) return;
+    var exists = docSearchFolders.some(function (f) { return f.toLowerCase() === val.toLowerCase(); });
+    if (!exists) {
+      docSearchFolders.push(val);
+      renderDocFolders();
+    }
+    inp.value = '';
+  }
+
+  function updateOnshapeVisibility() {
+    var enabled = Boolean(qs('setEnableOnshape') && qs('setEnableOnshape').checked);
+    var wrap = qs('onshapeKeysWrap');
+    if (wrap) wrap.classList.toggle('hidden', !enabled);
+    var pCad = qs('plug_cad_api');
+    if (pCad && pCad.checked !== enabled) {
+      pCad.checked = enabled;
+      markRestartNote();
+    }
+  }
+
+  function syncGesturesToggle(fromPlugin) {
+    var gMain = qs('setGesturesEnabled');
+    var gPlug = qs('plug_gestures');
+    if (!gMain || !gPlug) return;
+    if (fromPlugin) {
+      gMain.checked = gPlug.checked;
+    } else {
+      gPlug.checked = gMain.checked;
+      markRestartNote();
+    }
   }
 
   function syncCustomModelInput() {
@@ -1160,7 +1484,7 @@
   }
 
   function switchSettingsPane(pane) {
-    var map = { general: 'General', keys: 'Keys', voice: 'Voice', data: 'Data' };
+    var map = { general: 'General', keys: 'Keys', voice: 'Voice', gestures: 'Gestures', data: 'Data' };
     Object.keys(map).forEach(function (k) {
       var el = qs('setPane' + map[k]);
       if (el) el.classList.toggle('active', k === pane);
@@ -1174,9 +1498,9 @@
     return {
       doc_search: Boolean(qs('plug_doc_search').checked),
       procedures: Boolean(qs('plug_procedures').checked),
-      cad_api: Boolean(qs('plug_cad_api').checked),
+      cad_api: Boolean(qs('setEnableOnshape') ? qs('setEnableOnshape').checked : qs('plug_cad_api').checked),
       mcp_client: Boolean(qs('plug_mcp_client').checked),
-      gestures: Boolean(qs('plug_gestures').checked),
+      gestures: Boolean(qs('setGesturesEnabled') ? qs('setGesturesEnabled').checked : qs('plug_gestures').checked),
       wake_word: Boolean(qs('plug_wake_word').checked)
     };
   }
@@ -1190,16 +1514,23 @@
   function applySettingsResponse(data) {
     var s = (data && data.settings) || {};
     var models = (data && data.installed_models) || [];
+    var activeModel = s.local_model || s.ollama_model || 'qwen3.5:4b';
     qs('setUserName').value = s.user_name || '';
     qs('setUserContext').value = s.user_context || '';
     setDefaultMode(s.default_mode || 'cloud');
-    populateModelSelect(qs('setOllamaSelect'), models, s.ollama_model || 'qwen3.5:4b');
-    qs('setOllamaCustom').value = s.ollama_model || 'qwen3.5:4b';
+    populateModelSelect(qs('setOllamaSelect'), models, activeModel);
+    qs('setOllamaCustom').value = activeModel;
+    if (data && data.ollama_installed !== undefined) {
+      updateOllamaStatusUi(Boolean(data.ollama_installed), models);
+    }
+
     qs('setDocRoot').value = s.doc_search_root || '';
+    docSearchFolders = Array.isArray(s.doc_search_folders) ? s.doc_search_folders.slice() : [];
+    renderDocFolders();
 
     var voices = (data && data.offline_voices) || ['alba', 'marius', 'javert', 'jean', 'fantine', 'cosette', 'eponine', 'azelma'];
     var vSel = qs('setOfflineVoice');
-    vSel.innerHTML = '';
+    vSel.replaceChildren();
     voices.forEach(function (v) {
       var o = document.createElement('option');
       o.value = v;
@@ -1209,6 +1540,17 @@
     vSel.value = s.offline_tts_voice || 'alba';
     qs('setOfflineStt').value = s.offline_stt_model || 'base.en';
     qs('setSpeakTextReplies').checked = Boolean(s.speak_offline_text_replies);
+    populateMicSelect(detectedMicrophones, s.microphone_device_name || '');
+
+    var gEnabled = Boolean(s.gestures_enabled);
+    if (qs('setGesturesEnabled')) qs('setGesturesEnabled').checked = gEnabled;
+    if (qs('setGestureSensitivity')) qs('setGestureSensitivity').value = s.gesture_sensitivity || 'balanced';
+    populateCameraSelect(detectedCameras, s.gesture_camera_name || '');
+
+    var onshapeOn = Boolean(s.enable_onshape);
+    if (qs('setEnableOnshape')) qs('setEnableOnshape').checked = onshapeOn;
+    var wrap = qs('onshapeKeysWrap');
+    if (wrap) wrap.classList.toggle('hidden', !onshapeOn);
 
     var gOk = Boolean(data && data.has_gemini_key);
     var goOk = Boolean(data && data.has_google_oauth);
@@ -1227,7 +1569,10 @@
     var plugs = s.enabled_plugins || {};
     ['doc_search', 'procedures', 'cad_api', 'mcp_client', 'gestures', 'wake_word'].forEach(function (k) {
       var cb = qs('plug_' + k);
-      if (cb) cb.checked = plugs[k] !== false;
+      if (!cb) return;
+      if (k === 'cad_api') cb.checked = onshapeOn;
+      else if (k === 'gestures') cb.checked = gEnabled;
+      else cb.checked = plugs[k] !== false;
     });
     initialPluginsSnapshot = JSON.stringify(collectPlugins());
     qs('restartNote').textContent = '';
@@ -1241,7 +1586,7 @@
     qs('setOnshapeSecret').value = '';
     qs('setHfToken').value = '';
 
-    populateModelSelect(qs('wizOllamaSelect'), models, s.ollama_model || 'qwen3.5:4b');
+    populateModelSelect(qs('wizOllamaSelect'), models, activeModel);
     if (data && data.needs_setup) {
       qs('onboardingView').classList.remove('hidden');
     } else {
@@ -1250,7 +1595,7 @@
   }
 
   function loadSettingsState() {
-    fetch('/api/settings')
+    apiFetch('/api/settings')
       .then(function (r) { return r.json(); })
       .then(applySettingsResponse)
       .catch(function () {});
@@ -1302,7 +1647,7 @@
     }
     resetArmed = false;
     setInlineMsg('saveMsg', 'Wiping vault and resetting...', '');
-    fetch('/api/settings/factory_reset', { method: 'POST' })
+    apiFetch('/api/settings/factory_reset', { method: 'POST' })
       .then(function (r) { return r.json(); })
       .then(function (res) {
         if (res.ok) {
@@ -1326,7 +1671,7 @@
       body.onshape_secret_key = qs('setOnshapeSecret').value.trim();
     }
     setInlineMsg(msgId, 'Testing ' + target + '...', '');
-    fetch('/api/settings/test', {
+    apiFetch('/api/settings/test', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
@@ -1353,7 +1698,7 @@
       if (om && om !== '__custom__') body.ollama_model = om;
     }
     setInlineMsg('wizTestMsg', 'Saving...', '');
-    fetch('/api/settings', {
+    apiFetch('/api/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
@@ -1375,15 +1720,30 @@
     var selModel = qs('setOllamaSelect').value;
     var customModel = qs('setOllamaCustom').value.trim();
     var chosenModel = (selModel === '__custom__' ? customModel : (customModel || selModel)) || 'qwen3.5:4b';
+
+    var camName = qs('setGestureCamSelect') ? (qs('setGestureCamSelect').value || '').trim() : '';
+    var matchedCam = detectedCameras.find(function (c) { return c.name === camName; }) || null;
+    var enableOnshape = Boolean(qs('setEnableOnshape') && qs('setEnableOnshape').checked);
+    var gesturesEnabled = Boolean(qs('setGesturesEnabled') && qs('setGesturesEnabled').checked);
+
     var body = {
       user_name: qs('setUserName').value.trim(),
       user_context: qs('setUserContext').value.trim(),
       default_mode: setDefaultModeVal,
+      local_model: chosenModel,
       ollama_model: chosenModel,
       offline_tts_voice: qs('setOfflineVoice').value || 'alba',
       offline_stt_model: qs('setOfflineStt').value || 'base.en',
+      microphone_device_name: qs('setMicSelect') ? (qs('setMicSelect').value || '') : '',
       speak_offline_text_replies: Boolean(qs('setSpeakTextReplies').checked),
+      enable_onshape: enableOnshape,
+      gestures_enabled: gesturesEnabled,
+      gesture_camera_name: camName,
+      gesture_camera_index: matchedCam ? matchedCam.index : null,
+      gesture_camera_backend: matchedCam ? matchedCam.backend : null,
+      gesture_sensitivity: qs('setGestureSensitivity') ? (qs('setGestureSensitivity').value || 'balanced') : 'balanced',
       doc_search_root: qs('setDocRoot').value.trim(),
+      doc_search_folders: docSearchFolders.slice(),
       enabled_plugins: collectPlugins(),
       clear_secrets: pendingClearSecrets.slice()
     };
@@ -1399,7 +1759,7 @@
     if (hf) body.hf_token = hf;
 
     setInlineMsg('saveMsg', 'Saving...', '');
-    fetch('/api/settings', {
+    apiFetch('/api/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
@@ -1447,12 +1807,17 @@
     });
     if (paletteIndex >= paletteFiltered.length) paletteIndex = 0;
     var list = qs('paletteList');
-    list.innerHTML = '';
+    list.replaceChildren();
     paletteFiltered.forEach(function (cmd, idx) {
       var btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'palette-item' + (idx === paletteIndex ? ' selected' : '');
-      btn.innerHTML = '<span>' + escapeHtml(cmd.label) + '</span><kbd>' + escapeHtml(cmd.hint) + '</kbd>';
+      var lblSpan = document.createElement('span');
+      lblSpan.textContent = String(cmd.label || '');
+      var kbdEl = document.createElement('kbd');
+      kbdEl.textContent = String(cmd.hint || '');
+      btn.appendChild(lblSpan);
+      btn.appendChild(kbdEl);
       btn.addEventListener('click', function () {
         closeCommandPalette();
         cmd.run();
@@ -1562,6 +1927,11 @@
     ws = new WebSocket(proto + '//' + location.host + '/ws/telemetry');
 
     ws.onopen = function () {
+      if (_hudSessionToken) {
+        try {
+          ws.send(JSON.stringify({ type: 'auth', token: _hudSessionToken }));
+        } catch (e) {}
+      }
       backoff = 500;
       banner.classList.remove('visible');
     };
@@ -1607,43 +1977,180 @@
     };
   }
 
-  // Expose inline handlers
-  window.switchView = switchView;
-  window.toggleSidebar = toggleSidebar;
-  window.toggleInspector = toggleInspector;
-  window.toggleCompactMode = toggleCompactMode;
-  window.toggleFullscreen = toggleFullscreen;
-  window.toggleModules = toggleModules;
-  window.toggleDebugStream = toggleDebugStream;
-  window.openCommandPalette = openCommandPalette;
-  window.closeCommandPalette = closeCommandPalette;
-  window.action = action;
-  window.setBrainMode = setBrainMode;
-  window.sendCmd = sendCmd;
-  window.useStarter = useStarter;
-  window.loadProcedures = loadProcedures;
-  window.renderProcedures = renderProcedures;
-  window.loadMemoryStats = loadMemoryStats;
-  window.refreshMemoryWorkspace = refreshMemoryWorkspace;
-  window.copyBridgeToken = copyBridgeToken;
-  window.rotateBridgeToken = rotateBridgeToken;
-  window.openExtensionFolder = openExtensionFolder;
-  window.triggerImportPicker = triggerImportPicker;
-  window.handleImportFileInput = handleImportFileInput;
-  window.setMemoryProviderFilter = setMemoryProviderFilter;
-  window.onMemorySearchInput = onMemorySearchInput;
-  window.switchSettingsPane = switchSettingsPane;
-  window.setWizMode = setWizMode;
-  window.setDefaultMode = setDefaultMode;
-  window.syncCustomModelInput = syncCustomModelInput;
-  window.markRestartNote = markRestartNote;
-  window.testConn = testConn;
-  window.clearKey = clearKey;
-  window.loadOAuthFile = loadOAuthFile;
-  window.triggerFactoryReset = triggerFactoryReset;
-  window.finishSetup = finishSetup;
-  window.saveSettingsForm = saveSettingsForm;
+  // ── CSP-Safe DOM Event Bindings ──────────────────────────────
+  function onClick(el, fn) {
+    if (el) el.addEventListener('click', fn);
+  }
 
-  connect();
-  loadSettingsState();
+  function bindUiEvents() {
+    onClick(qs('collapseSidebarBtn'), toggleSidebar);
+    onClick(qs('expandSidebarBtn'), toggleSidebar);
+    onClick(qs('sidebarInspectorBtn'), function () { toggleInspector(); });
+    onClick(qs('headerInspectorBtn'), function () { toggleInspector(); });
+    onClick(qs('closeInspectorBtn'), function () { toggleInspector(false); });
+    onClick(qs('sidebarCompactBtn'), toggleCompactMode);
+    onClick(qs('headerCompactBtn'), toggleCompactMode);
+    onClick(qs('cmdPaletteBtn'), openCommandPalette);
+
+    var backdrop = qs('paletteBackdrop');
+    onClick(backdrop, function (ev) {
+      if (ev.target === backdrop) closeCommandPalette();
+    });
+
+    document.querySelectorAll('.nav-item[data-view], .compact-tab[data-view]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        switchView(btn.dataset.view);
+      });
+    });
+
+    onClick(qs('brainCloudBtn'), function () { setBrainMode('cloud'); });
+    onClick(qs('brainLocalBtn'), function () { setBrainMode('local'); });
+
+    document.querySelectorAll('.starter-chip').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        useStarter((btn.textContent || '').trim());
+      });
+    });
+
+    document.querySelectorAll('[data-jarvis-action]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        action(btn.dataset.jarvisAction);
+      });
+    });
+
+    onClick(qs('sendBtn'), sendCmd);
+    onClick(qs('refreshMemoryBtn'), refreshMemoryWorkspace);
+    onClick(qs('copyBridgeTokenBtn'), copyBridgeToken);
+    onClick(qs('rotateBridgeTokenBtn'), rotateBridgeToken);
+    onClick(qs('openExtensionFolderBtn'), openExtensionFolder);
+    onClick(qs('importDropzone'), triggerImportPicker);
+
+    var importInp = qs('importFileInput');
+    if (importInp) {
+      importInp.addEventListener('change', function () {
+        handleImportFileInput(importInp);
+      });
+    }
+
+    document.querySelectorAll('.filter-pill[data-provider]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        setMemoryProviderFilter(btn.dataset.provider || '');
+      });
+    });
+
+    var memSearch = qs('memSearchInput');
+    if (memSearch) memSearch.addEventListener('input', onMemorySearchInput);
+
+    var procSearch = qs('procSearch');
+    if (procSearch) procSearch.addEventListener('input', renderProcedures);
+    onClick(qs('refreshProceduresBtn'), loadProcedures);
+
+    document.querySelectorAll('.set-nav-btn[data-pane]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        switchSettingsPane(btn.dataset.pane);
+      });
+    });
+
+    onClick(qs('setModeCloud'), function () { setDefaultMode('cloud'); });
+    onClick(qs('setModeLocal'), function () { setDefaultMode('local'); });
+
+    var ollamaSel = qs('setOllamaSelect');
+    if (ollamaSel) ollamaSel.addEventListener('change', syncCustomModelInput);
+
+    document.querySelectorAll('[data-test-target]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        testConn(btn.dataset.testTarget, btn.dataset.testInput, btn.dataset.testMsg);
+      });
+    });
+
+    document.querySelectorAll('[data-clear-key]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        clearKey(btn.dataset.clearKey, btn.dataset.clearMsg);
+      });
+    });
+
+    document.querySelectorAll('.oauth-file-input').forEach(function (inp) {
+      inp.addEventListener('change', function () {
+        loadOAuthFile(inp, inp.dataset.oauthTarget, inp.dataset.oauthMsg);
+      });
+    });
+
+    document.querySelectorAll('input[id^="plug_"]').forEach(function (chk) {
+      chk.addEventListener('change', function () {
+        if (chk.id === 'plug_cad_api' && qs('setEnableOnshape')) {
+          qs('setEnableOnshape').checked = chk.checked;
+          updateOnshapeVisibility();
+        }
+        if (chk.id === 'plug_gestures') {
+          syncGesturesToggle(true);
+        }
+        markRestartNote();
+      });
+    });
+
+    onClick(qs('refreshOllamaModelsBtn'), refreshOllamaModels);
+    onClick(qs('copyPullCmdBtn'), function () {
+      var cmd = qs('ollamaPullCmdText') ? qs('ollamaPullCmdText').textContent : 'ollama pull qwen3.5:4b';
+      copyToClipboard(cmd, qs('copyPullCmdBtn'));
+    });
+    onClick(qs('refreshMicsBtn'), function () {
+      var cur = qs('setMicSelect') ? qs('setMicSelect').value : undefined;
+      refreshHardwareMicrophones(cur);
+    });
+    onClick(qs('refreshCamerasBtn'), function () {
+      var cur = qs('setGestureCamSelect') ? qs('setGestureCamSelect').value : undefined;
+      refreshHardwareCameras(cur);
+    });
+    onClick(qs('addDocFolderBtn'), addDocFolder);
+    var dfInp = qs('docFolderInput');
+    if (dfInp) {
+      dfInp.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          addDocFolder();
+        }
+      });
+    }
+    var onshapeCb = qs('setEnableOnshape');
+    if (onshapeCb) onshapeCb.addEventListener('change', updateOnshapeVisibility);
+    var gesturesCb = qs('setGesturesEnabled');
+    if (gesturesCb) {
+      gesturesCb.addEventListener('change', function () {
+        syncGesturesToggle(false);
+      });
+    }
+
+    onClick(qs('factoryResetBtn'), triggerFactoryReset);
+    onClick(qs('saveSettingsBtn'), saveSettingsForm);
+    onClick(qs('wizModeCloud'), function () { setWizMode('cloud'); });
+    onClick(qs('wizModeLocal'), function () { setWizMode('local'); });
+    onClick(qs('finishSetupBtn'), finishSetup);
+    onClick(qs('modulesToggleRow'), toggleModules);
+    onClick(qs('debugStreamToggleRow'), toggleDebugStream);
+  }
+
+  bindUiEvents();
+
+  var _bootStarted = false;
+  function bootHud() {
+    if (_bootStarted) return;
+    _bootStarted = true;
+    resolveSessionToken().then(function () {
+      connect();
+      loadSettingsState();
+    });
+  }
+
+  if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.get_session_token === 'function') {
+    bootHud();
+  } else {
+    window.addEventListener('pywebviewready', function () {
+      resolveSessionToken().then(function () {
+        _bootStarted = true;
+        connect();
+        loadSettingsState();
+      });
+    }, { once: true });
+    setTimeout(bootHud, 500);
+  }
 })();

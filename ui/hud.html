@@ -1,11 +1,13 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
-  <meta charset="UTF-8"/>
-  <meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1.0" />
   <title>Jarvis</title>
-  <link rel="stylesheet" href="/ui/app.css"/>
+  <link rel="stylesheet" href="/ui/app.css" />
 </head>
+
 <body>
   <div id="appShell" class="app-shell">
     <!-- Left Sidebar -->
@@ -15,34 +17,54 @@
           <span class="wordmark-mark" aria-hidden="true"></span>
           <span class="wordmark-text">Jarvis</span>
         </div>
-        <button id="collapseSidebarBtn" class="icon-btn" type="button" title="Toggle sidebar (Ctrl+B)" onclick="toggleSidebar()">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+        <button id="collapseSidebarBtn" class="icon-btn" type="button" title="Toggle sidebar (Ctrl+B)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"
+            stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2" />
+            <line x1="9" y1="3" x2="9" y2="21" />
+          </svg>
         </button>
       </div>
 
       <nav class="nav-list">
-        <button class="nav-item active" data-view="chat" type="button" onclick="switchView('chat')">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <button class="nav-item active" data-view="chat" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"
+            stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+          </svg>
           <span>Chat</span>
         </button>
-        <button class="nav-item" data-view="memory" type="button" onclick="switchView('memory')">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3"/></svg>
+        <button class="nav-item" data-view="memory" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"
+            stroke-linecap="round" stroke-linejoin="round">
+            <ellipse cx="12" cy="5" rx="9" ry="3" />
+            <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5" />
+            <path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3" />
+          </svg>
           <span>Memory &amp; Sync</span>
         </button>
-        <button class="nav-item" data-view="procedures" type="button" onclick="switchView('procedures')">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+        <button class="nav-item" data-view="procedures" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"
+            stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+          </svg>
           <span>Procedures</span>
         </button>
-        <button class="nav-item" data-view="settings" type="button" onclick="switchView('settings')">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <button class="nav-item" data-view="settings" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"
+            stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3" />
+            <path
+              d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
           <span>Settings</span>
         </button>
       </nav>
 
       <div class="sidebar-footer">
         <div class="brain-switch" role="group" aria-label="Active brain mode">
-          <button id="brainCloudBtn" class="brain-seg active" type="button" onclick="setBrainMode('cloud')">Cloud · Gemini</button>
-          <button id="brainLocalBtn" class="brain-seg" type="button" onclick="setBrainMode('local')">Local · Qwen</button>
+          <button id="brainCloudBtn" class="brain-seg active" type="button">Cloud · Gemini</button>
+          <button id="brainLocalBtn" class="brain-seg" type="button">Local · Qwen</button>
         </div>
 
         <div class="footer-status-row">
@@ -51,11 +73,18 @@
             <span id="stateLabel" class="state-label">Standby</span>
           </div>
           <div class="footer-actions">
-            <button id="sidebarInspectorBtn" class="icon-btn" type="button" title="Toggle Inspector (Ctrl+I)" onclick="toggleInspector()">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+            <button id="sidebarInspectorBtn" class="icon-btn" type="button" title="Toggle Inspector (Ctrl+I)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"
+                stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+              </svg>
             </button>
-            <button id="sidebarCompactBtn" class="icon-btn" type="button" title="Compact Side Panel" onclick="toggleCompactMode()">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+            <button id="sidebarCompactBtn" class="icon-btn" type="button" title="Compact Side Panel">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"
+                stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="3" width="18" height="18" rx="2" />
+                <line x1="15" y1="3" x2="15" y2="21" />
+              </svg>
             </button>
           </div>
         </div>
@@ -66,26 +95,39 @@
     <main class="workspace">
       <header class="workspace-header">
         <div class="header-left">
-          <button id="expandSidebarBtn" class="icon-btn hidden" type="button" title="Show sidebar (Ctrl+B)" onclick="toggleSidebar()">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+          <button id="expandSidebarBtn" class="icon-btn hidden" type="button" title="Show sidebar (Ctrl+B)">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"
+              stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="18" height="18" rx="2" />
+              <line x1="9" y1="3" x2="9" y2="21" />
+            </svg>
           </button>
           <h1 id="viewTitle" class="view-title">Chat</h1>
           <div id="compactNav" class="compact-nav hidden">
-            <button class="compact-tab active" data-view="chat" type="button" onclick="switchView('chat')">Chat</button>
-            <button class="compact-tab" data-view="procedures" type="button" onclick="switchView('procedures')">Procedures</button>
-            <button class="compact-tab" data-view="settings" type="button" onclick="switchView('settings')">Settings</button>
+            <button class="compact-tab active" data-view="chat" type="button">Chat</button>
+            <button class="compact-tab" data-view="procedures" type="button">Procedures</button>
+            <button class="compact-tab" data-view="settings" type="button">Settings</button>
           </div>
         </div>
         <div class="header-right">
-          <button id="cmdPaletteBtn" class="header-pill" type="button" title="Command Palette (Ctrl+K)" onclick="openCommandPalette()">
+          <button id="cmdPaletteBtn" class="header-pill" type="button" title="Command Palette (Ctrl+K)">
             <span>Commands</span>
             <kbd>Ctrl+K</kbd>
           </button>
-          <button id="headerInspectorBtn" class="icon-btn" type="button" title="Inspector (Ctrl+I)" onclick="toggleInspector()">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <button id="headerInspectorBtn" class="icon-btn" type="button" title="Inspector (Ctrl+I)">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"
+              stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+            </svg>
           </button>
-          <button id="headerCompactBtn" class="icon-btn hidden" type="button" title="Restore workspace size" onclick="toggleCompactMode()">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+          <button id="headerCompactBtn" class="icon-btn hidden" type="button" title="Restore workspace size">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"
+              stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="15 3 21 3 21 9" />
+              <polyline points="9 21 3 21 3 15" />
+              <line x1="21" y1="3" x2="14" y2="10" />
+              <line x1="3" y1="21" x2="10" y2="14" />
+            </svg>
           </button>
         </div>
       </header>
@@ -104,9 +146,9 @@
               <div class="chat-empty-title">What can I help with?</div>
               <div class="chat-empty-sub">Type a request below or use your wake word anytime.</div>
               <div class="starter-row">
-                <button class="starter-chip" type="button" onclick="useStarter('What apps are open right now?')">What apps are open right now?</button>
-                <button class="starter-chip" type="button" onclick="useStarter('Give me a quick system briefing')">Give me a quick system briefing</button>
-                <button class="starter-chip" type="button" onclick="useStarter('List my saved reminders')">List my saved reminders</button>
+                <button class="starter-chip" type="button">What apps are open right now?</button>
+                <button class="starter-chip" type="button">Give me a quick system briefing</button>
+                <button class="starter-chip" type="button">List my saved reminders</button>
               </div>
             </div>
           </div>
@@ -114,31 +156,47 @@
 
         <div class="composer-wrap">
           <div class="composer-box" id="composerBox">
-            <textarea
-              id="cmdInput"
-              class="composer-input"
-              rows="1"
-              placeholder="Message Jarvis..."
-              autocomplete="off"
-            ></textarea>
+            <textarea id="cmdInput" class="composer-input" rows="1" placeholder="Message Jarvis..."
+              autocomplete="off"></textarea>
             <div class="composer-bar">
               <div class="composer-left">
-                <button id="dockSleep" class="comp-btn" type="button" title="Wake / Listen" onclick="action('wake_or_sleep')">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+                <button id="dockSleep" class="comp-btn" type="button" title="Wake / Listen"
+                  data-jarvis-action="wake_or_sleep">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+                    stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+                    <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                    <line x1="12" y1="19" x2="12" y2="23" />
+                    <line x1="8" y1="23" x2="16" y2="23" />
+                  </svg>
                   <span id="wakeBtnLabel">Listen</span>
                 </button>
-                <button id="dockStopSpeak" class="comp-btn hidden" type="button" title="Stop speaking (barge-in)" onclick="action('stop_speaking')">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+                <button id="dockStopSpeak" class="comp-btn hidden" type="button" title="Stop speaking (barge-in)"
+                  data-jarvis-action="stop_speaking">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+                    stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="6" y="6" width="12" height="12" rx="2" />
+                  </svg>
                   <span>Stop speaking</span>
                 </button>
-                <button id="dockMute" class="comp-btn" type="button" title="Mute / Unmute microphone" onclick="action('toggle_mute')">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="1" y1="1" x2="23" y2="23"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"/></svg>
+                <button id="dockMute" class="comp-btn" type="button" title="Mute / Unmute microphone"
+                  data-jarvis-action="toggle_mute">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+                    stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="1" y1="1" x2="23" y2="23" />
+                    <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6" />
+                    <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23" />
+                  </svg>
                   <span id="muteBtnLabel">Mute</span>
                 </button>
               </div>
               <div class="composer-right">
-                <button id="sendBtn" class="send-btn" type="button" title="Send (Enter)" onclick="sendCmd()">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                <button id="sendBtn" class="send-btn" type="button" title="Send (Enter)">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                    stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="12" y1="19" x2="12" y2="5" />
+                    <polyline points="5 12 12 5 19 12" />
+                  </svg>
                 </button>
               </div>
             </div>
@@ -153,9 +211,10 @@
             <div class="section-head">
               <div>
                 <h2 class="section-title">Memory &amp; Sync</h2>
-                <p class="section-desc">Cross-AI conversation recall across ChatGPT, Claude, Gemini, and local Jarvis memory.</p>
+                <p class="section-desc">Cross-AI conversation recall across ChatGPT, Claude, Gemini, and local Jarvis
+                  memory.</p>
               </div>
-              <button class="btn-secondary" type="button" onclick="refreshMemoryWorkspace()">Refresh</button>
+              <button id="refreshMemoryBtn" class="btn-secondary" type="button">Refresh</button>
             </div>
 
             <!-- Compact Top Strip -->
@@ -193,19 +252,20 @@
                   <span class="kv-label">Pairing Token</span>
                   <div class="token-actions">
                     <code id="bridgeTokenMask" class="mono-val">••••••••••••••••</code>
-                    <button id="copyBridgeTokenBtn" class="btn-secondary btn-xs" type="button" onclick="copyBridgeToken()">Copy Token</button>
-                    <button class="btn-secondary btn-xs" type="button" onclick="rotateBridgeToken()">Rotate</button>
+                    <button id="copyBridgeTokenBtn" class="btn-secondary btn-xs" type="button">Copy Token</button>
+                    <button id="rotateBridgeTokenBtn" class="btn-secondary btn-xs" type="button">Rotate</button>
                   </div>
                 </div>
 
                 <ol class="setup-steps">
-                  <li>Click <strong>Open Extension Folder</strong> and load it unpacked in <code>chrome://extensions</code> (Developer mode on).</li>
+                  <li>Click <strong>Open Extension Folder</strong> and load it unpacked in
+                    <code>chrome://extensions</code> (Developer mode on).</li>
                   <li>Click <strong>Copy Token</strong> above and paste it into the extension popup.</li>
                   <li>Browse ChatGPT, Claude, or Gemini — new turns sync automatically.</li>
                 </ol>
 
                 <div class="panel-foot">
-                  <button class="btn-secondary" type="button" onclick="openExtensionFolder()">Open Extension Folder</button>
+                  <button id="openExtensionFolderBtn" class="btn-secondary" type="button">Open Extension Folder</button>
                   <span id="bridgeStatusMsg" class="inline-msg"></span>
                 </div>
               </div>
@@ -218,10 +278,12 @@
                   </div>
                 </div>
 
-                <div id="importDropzone" class="dropzone" tabindex="0" role="button" aria-label="Upload AI conversation export" onclick="triggerImportPicker()">
+                <div id="importDropzone" class="dropzone" tabindex="0" role="button"
+                  aria-label="Upload AI conversation export">
                   <div class="dropzone-title">Drop export file here, or click to browse</div>
-                  <div class="dropzone-hint">Supports <code>.zip</code>, <code>conversations.json</code>, Gemini <code>MyActivity.json</code>, <code>.md</code>, and <code>.txt</code></div>
-                  <input id="importFileInput" type="file" accept=".zip,.json,.md,.txt" hidden onchange="handleImportFileInput(this)"/>
+                  <div class="dropzone-hint">Supports <code>.zip</code>, <code>conversations.json</code>, Gemini
+                    <code>MyActivity.json</code>, <code>.md</code>, and <code>.txt</code></div>
+                  <input id="importFileInput" type="file" accept=".zip,.json,.md,.txt" hidden />
                 </div>
 
                 <div id="importResultMsg" class="inline-msg"></div>
@@ -232,12 +294,13 @@
             <div class="archive-section">
               <div class="archive-toolbar">
                 <div class="filter-pills" role="tablist" aria-label="Filter by provider">
-                  <button class="filter-pill active" data-provider="" type="button" onclick="setMemoryProviderFilter('')">All</button>
-                  <button class="filter-pill" data-provider="chatgpt" type="button" onclick="setMemoryProviderFilter('chatgpt')">ChatGPT</button>
-                  <button class="filter-pill" data-provider="claude" type="button" onclick="setMemoryProviderFilter('claude')">Claude</button>
-                  <button class="filter-pill" data-provider="gemini" type="button" onclick="setMemoryProviderFilter('gemini')">Gemini</button>
+                  <button class="filter-pill active" data-provider="" type="button">All</button>
+                  <button class="filter-pill" data-provider="chatgpt" type="button">ChatGPT</button>
+                  <button class="filter-pill" data-provider="claude" type="button">Claude</button>
+                  <button class="filter-pill" data-provider="gemini" type="button">Gemini</button>
                 </div>
-                <input id="memSearchInput" class="input-search archive-search" type="search" placeholder="Search synced conversations..." oninput="onMemorySearchInput()"/>
+                <input id="memSearchInput" class="input-search archive-search" type="search"
+                  placeholder="Search synced conversations..." />
               </div>
 
               <div id="memThreadList" class="archive-list">
@@ -255,11 +318,12 @@
             <div class="section-head">
               <div>
                 <h2 class="section-title">Tier-0 Procedures</h2>
-                <p class="section-desc">Verified repeatable workflows replayed directly without consuming model tokens.</p>
+                <p class="section-desc">Verified repeatable workflows replayed directly without consuming model tokens.
+                </p>
               </div>
               <div class="proc-toolbar">
-                <input id="procSearch" class="input-search" type="search" placeholder="Search procedures or tools..." oninput="renderProcedures()"/>
-                <button class="btn-secondary" type="button" onclick="loadProcedures()">Refresh</button>
+                <input id="procSearch" class="input-search" type="search" placeholder="Search procedures or tools..." />
+                <button id="refreshProceduresBtn" class="btn-secondary" type="button">Refresh</button>
               </div>
             </div>
 
@@ -276,7 +340,9 @@
                   </tr>
                 </thead>
                 <tbody id="procTableBody">
-                  <tr><td colspan="6" class="empty-cell">Loading procedures...</td></tr>
+                  <tr>
+                    <td colspan="6" class="empty-cell">Loading procedures...</td>
+                  </tr>
                 </tbody>
               </table>
             </div>
@@ -289,10 +355,11 @@
         <div class="page-scroll">
           <div class="settings-shell">
             <nav class="settings-nav" aria-label="Settings sections">
-              <button class="set-nav-btn active" data-pane="general" type="button" onclick="switchSettingsPane('general')">General</button>
-              <button class="set-nav-btn" data-pane="keys" type="button" onclick="switchSettingsPane('keys')">API Keys</button>
-              <button class="set-nav-btn" data-pane="voice" type="button" onclick="switchSettingsPane('voice')">Offline Voice</button>
-              <button class="set-nav-btn" data-pane="data" type="button" onclick="switchSettingsPane('data')">Data &amp; Reset</button>
+              <button class="set-nav-btn active" data-pane="general" type="button">General</button>
+              <button class="set-nav-btn" data-pane="voice" type="button">Voice &amp; Audio</button>
+              <button class="set-nav-btn" data-pane="gestures" type="button">Gestures &amp; Camera</button>
+              <button class="set-nav-btn" data-pane="keys" type="button">API Keys</button>
+              <button class="set-nav-btn" data-pane="data" type="button">Files &amp; Data</button>
             </nav>
 
             <div class="settings-content">
@@ -304,25 +371,36 @@
                 <div class="form-stack">
                   <div class="field">
                     <label class="field-label" for="setUserName">Your Name</label>
-                    <input id="setUserName" class="field-input" type="text" placeholder="Optional display name"/>
+                    <input id="setUserName" class="field-input" type="text" placeholder="Optional display name" />
                   </div>
                   <div class="field">
                     <label class="field-label" for="setUserContext">Assistant Instructions / Bio</label>
-                    <textarea id="setUserContext" class="field-textarea" placeholder="Optional context (e.g., role, workflows, response style)"></textarea>
+                    <textarea id="setUserContext" class="field-textarea"
+                      placeholder="Optional context (e.g., role, workflows, response style)"></textarea>
                   </div>
                   <div class="field">
                     <span class="field-label">Default Mode</span>
                     <div class="seg-group">
-                      <button id="setModeCloud" class="seg-btn active" type="button" onclick="setDefaultMode('cloud')">Cloud · Gemini</button>
-                      <button id="setModeLocal" class="seg-btn" type="button" onclick="setDefaultMode('local')">Local · Offline</button>
+                      <button id="setModeCloud" class="seg-btn active" type="button">Cloud · Gemini</button>
+                      <button id="setModeLocal" class="seg-btn" type="button">Local · Offline</button>
                     </div>
                   </div>
                   <div class="field">
-                    <label class="field-label" for="setOllamaSelect">Ollama Model</label>
+                    <div class="field-label-row">
+                      <label class="field-label" for="setOllamaSelect">Local AI (Ollama Model)</label>
+                      <span id="ollamaModelsStatus" class="status-chip">Checking Ollama...</span>
+                    </div>
                     <div class="input-row">
-                      <select id="setOllamaSelect" class="field-select" onchange="syncCustomModelInput()"></select>
-                      <input id="setOllamaCustom" class="field-input" type="text" placeholder="qwen3.5:4b"/>
-                      <button class="btn-secondary" type="button" onclick="testConn('ollama','setOllamaCustom','saveMsg')">Test</button>
+                      <select id="setOllamaSelect" class="field-select"></select>
+                      <input id="setOllamaCustom" class="field-input" type="text" placeholder="qwen3.5:4b" />
+                      <button id="refreshOllamaModelsBtn" class="btn-secondary" type="button">Refresh</button>
+                      <button class="btn-secondary" type="button" data-test-target="ollama"
+                        data-test-input="setOllamaCustom" data-test-msg="saveMsg">Test</button>
+                    </div>
+                    <div id="ollamaPullHint" class="hint-banner hidden">
+                      <span>Ollama unreachable or no models installed. Run:</span>
+                      <code id="ollamaPullCmdText" class="mono-pill">ollama pull qwen3.5:4b</code>
+                      <button id="copyPullCmdBtn" class="btn-secondary btn-xs" type="button">Copy</button>
                     </div>
                   </div>
                 </div>
@@ -331,7 +409,8 @@
               <!-- Pane: API Keys -->
               <div class="set-pane" id="setPaneKeys">
                 <h2 class="section-title">API Keys</h2>
-                <p class="section-desc">Credentials are encrypted locally using Windows DPAPI (`vault.bin`) and never returned in plaintext.</p>
+                <p class="section-desc">Credentials are encrypted locally using Windows DPAPI (`vault.bin`) and never
+                  returned in plaintext.</p>
 
                 <div class="form-stack">
                   <div class="field">
@@ -340,24 +419,12 @@
                       <span id="geminiKeyStatus" class="status-chip">Not configured</span>
                     </div>
                     <div class="input-row">
-                      <input id="setGeminiKey" class="field-input" type="password" placeholder="Leave blank to keep existing"/>
-                      <button class="btn-secondary" type="button" onclick="testConn('gemini','setGeminiKey','keysTestMsg')">Test</button>
-                      <button class="btn-secondary" type="button" onclick="clearKey('gemini_api_key','keysTestMsg')">Clear</button>
-                    </div>
-                  </div>
-
-                  <div class="field">
-                    <div class="field-label-row">
-                      <label class="field-label" for="setOnshapeAccess">Onshape Credentials</label>
-                      <span id="onshapeKeyStatus" class="status-chip">Not configured</span>
-                    </div>
-                    <div class="input-stack">
-                      <input id="setOnshapeAccess" class="field-input" type="password" placeholder="Access key (leave blank to keep)"/>
-                      <div class="input-row">
-                        <input id="setOnshapeSecret" class="field-input" type="password" placeholder="Secret key (leave blank to keep)"/>
-                        <button class="btn-secondary" type="button" onclick="testConn('onshape','setOnshapeAccess','keysTestMsg')">Test</button>
-                        <button class="btn-secondary" type="button" onclick="clearKey('onshape','keysTestMsg')">Clear</button>
-                      </div>
+                      <input id="setGeminiKey" class="field-input" type="password"
+                        placeholder="Leave blank to keep existing" />
+                      <button class="btn-secondary" type="button" data-test-target="gemini"
+                        data-test-input="setGeminiKey" data-test-msg="keysTestMsg">Test</button>
+                      <button class="btn-secondary" type="button" data-clear-key="gemini_api_key"
+                        data-clear-msg="keysTestMsg">Clear</button>
                     </div>
                   </div>
 
@@ -367,9 +434,13 @@
                       <span id="googleOAuthStatus" class="status-chip">Not configured</span>
                     </div>
                     <div class="input-row">
-                      <input id="setGoogleOAuth" class="field-input" type="password" placeholder="Paste OAuth JSON or load file"/>
-                      <label class="btn-secondary file-btn">File<input type="file" accept=".json" hidden onchange="loadOAuthFile(this,'setGoogleOAuth','keysTestMsg')"/></label>
-                      <button class="btn-secondary" type="button" onclick="clearKey('google_oauth_json','keysTestMsg')">Clear</button>
+                      <input id="setGoogleOAuth" class="field-input" type="password"
+                        placeholder="Paste OAuth JSON or load file" />
+                      <label class="btn-secondary file-btn">File<input class="oauth-file-input" type="file"
+                          accept=".json" hidden data-oauth-target="setGoogleOAuth"
+                          data-oauth-msg="keysTestMsg" /></label>
+                      <button class="btn-secondary" type="button" data-clear-key="google_oauth_json"
+                        data-clear-msg="keysTestMsg">Clear</button>
                     </div>
                   </div>
 
@@ -379,8 +450,37 @@
                       <span id="hfTokenStatus" class="status-chip">Not configured</span>
                     </div>
                     <div class="input-row">
-                      <input id="setHfToken" class="field-input" type="password" placeholder="Custom voice cloning token (leave blank to keep)"/>
-                      <button class="btn-secondary" type="button" onclick="clearKey('hf_token','keysTestMsg')">Clear</button>
+                      <input id="setHfToken" class="field-input" type="password"
+                        placeholder="Custom voice cloning token (leave blank to keep)" />
+                      <button class="btn-secondary" type="button" data-clear-key="hf_token"
+                        data-clear-msg="keysTestMsg">Clear</button>
+                    </div>
+                  </div>
+
+                  <div class="toggle-row">
+                    <div>
+                      <div class="toggle-name">Enable Onshape CAD Integration</div>
+                      <div class="toggle-hint">Opt in to expose Onshape document and STL export tools.</div>
+                    </div>
+                    <label class="switch"><input type="checkbox" id="setEnableOnshape" /><span class="slider"></span></label>
+                  </div>
+
+                  <div id="onshapeKeysWrap" class="field hidden">
+                    <div class="field-label-row">
+                      <label class="field-label" for="setOnshapeAccess">Onshape Credentials</label>
+                      <span id="onshapeKeyStatus" class="status-chip">Not configured</span>
+                    </div>
+                    <div class="input-stack">
+                      <input id="setOnshapeAccess" class="field-input" type="password"
+                        placeholder="Access key (leave blank to keep)" />
+                      <div class="input-row">
+                        <input id="setOnshapeSecret" class="field-input" type="password"
+                          placeholder="Secret key (leave blank to keep)" />
+                        <button class="btn-secondary" type="button" data-test-target="onshape"
+                          data-test-input="setOnshapeAccess" data-test-msg="keysTestMsg">Test</button>
+                        <button class="btn-secondary" type="button" data-clear-key="onshape"
+                          data-clear-msg="keysTestMsg">Clear</button>
+                      </div>
                     </div>
                   </div>
 
@@ -388,17 +488,27 @@
                 </div>
               </div>
 
-              <!-- Pane: Offline Voice -->
+              <!-- Pane: Voice & Audio -->
               <div class="set-pane" id="setPaneVoice">
-                <h2 class="section-title">Offline Voice</h2>
-                <p class="section-desc">CPU speech synthesis (Kyutai Pocket TTS) and local speech recognition (faster-whisper).</p>
+                <h2 class="section-title">Voice &amp; Audio</h2>
+                <p class="section-desc">Input microphone selection, CPU speech synthesis (Kyutai Pocket TTS), and local speech recognition.</p>
 
                 <div class="form-stack">
+                  <div class="field">
+                    <label class="field-label" for="setMicSelect">Input Microphone</label>
+                    <div class="input-row">
+                      <select id="setMicSelect" class="field-select">
+                        <option value="">System Default</option>
+                      </select>
+                      <button id="refreshMicsBtn" class="btn-secondary" type="button">Refresh</button>
+                    </div>
+                  </div>
                   <div class="field">
                     <label class="field-label" for="setOfflineVoice">Pocket TTS Voice</label>
                     <div class="input-row">
                       <select id="setOfflineVoice" class="field-select"></select>
-                      <button class="btn-secondary" type="button" onclick="testConn('offline_voice','setOfflineVoice','voiceTestMsg')">Test Voice</button>
+                      <button class="btn-secondary" type="button" data-test-target="offline_voice"
+                        data-test-input="setOfflineVoice" data-test-msg="voiceTestMsg">Test Voice</button>
                     </div>
                   </div>
                   <div class="field">
@@ -412,34 +522,88 @@
                   <div class="toggle-row">
                     <div>
                       <div class="toggle-name">Speak typed replies in Offline Mode</div>
-                      <div class="toggle-hint">Read responses aloud automatically when sending text commands offline.</div>
+                      <div class="toggle-hint">Read responses aloud automatically when sending text commands offline.
+                      </div>
                     </div>
-                    <label class="switch"><input type="checkbox" id="setSpeakTextReplies"/><span class="slider"></span></label>
+                    <label class="switch"><input type="checkbox" id="setSpeakTextReplies" /><span
+                        class="slider"></span></label>
                   </div>
                   <div id="voiceTestMsg" class="inline-msg"></div>
                 </div>
               </div>
 
-              <!-- Pane: Data & Reset -->
+              <!-- Pane: Gestures & Camera -->
+              <div class="set-pane" id="setPaneGestures">
+                <h2 class="section-title">Gestures &amp; Camera</h2>
+                <p class="section-desc">Local MediaPipe hand control for cursor movement, scrolling, and 3D CAD navigation.</p>
+
+                <div class="form-stack">
+                  <div class="toggle-row">
+                    <div>
+                      <div class="toggle-name">Enable Hand Gestures</div>
+                      <div class="toggle-hint">Off by default. Select your webcam before enabling.</div>
+                    </div>
+                    <label class="switch"><input type="checkbox" id="setGesturesEnabled" /><span class="slider"></span></label>
+                  </div>
+
+                  <div class="field">
+                    <label class="field-label" for="setGestureCamSelect">Webcam</label>
+                    <div class="input-row">
+                      <select id="setGestureCamSelect" class="field-select">
+                        <option value="">Auto-detect camera</option>
+                      </select>
+                      <button id="refreshCamerasBtn" class="btn-secondary" type="button">Refresh</button>
+                    </div>
+                    <div id="noCameraNotice" class="hint-banner hidden">No camera detected. Connect a webcam and click Refresh.</div>
+                  </div>
+
+                  <div class="field">
+                    <label class="field-label" for="setGestureSensitivity">Tracking Stability &amp; Sensitivity</label>
+                    <select id="setGestureSensitivity" class="field-select">
+                      <option value="strict">Strict (Maximum smoothing, 6-frame hold)</option>
+                      <option value="balanced">Balanced (Recommended, 5-frame hold)</option>
+                      <option value="fast">Fast (Lowest lag, 5-frame hold)</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Pane: Files & Data -->
               <div class="set-pane" id="setPaneData">
-                <h2 class="section-title">Data &amp; Reset</h2>
-                <p class="section-desc">Indexed folders, active subsystems, and local vault reset.</p>
+                <h2 class="section-title">Files &amp; Data</h2>
+                <p class="section-desc">Document search folders, active subsystems, and local vault reset.</p>
 
                 <div class="form-stack">
                   <div class="field">
-                    <label class="field-label" for="setDocRoot">Local Documents Search Folder</label>
-                    <input id="setDocRoot" class="field-input" type="text" placeholder="Documents folder path"/>
+                    <label class="field-label" for="docFolderInput">Document Search Folders</label>
+                    <div class="input-row">
+                      <input id="docFolderInput" class="field-input" type="text" placeholder="Add a folder path..." />
+                      <button id="addDocFolderBtn" class="btn-secondary" type="button">Add</button>
+                    </div>
+                    <div id="docFoldersList" class="folder-list"></div>
+                  </div>
+
+                  <div class="field">
+                    <label class="field-label" for="setDocRoot">Default Documents Root</label>
+                    <input id="setDocRoot" class="field-input" type="text" placeholder="Documents folder path" />
                   </div>
 
                   <div class="field">
                     <span class="field-label">Enabled Modules</span>
                     <div class="toggle-list">
-                      <div class="toggle-row"><span class="toggle-name">Doc Search</span><label class="switch"><input type="checkbox" id="plug_doc_search" onchange="markRestartNote()"/><span class="slider"></span></label></div>
-                      <div class="toggle-row"><span class="toggle-name">Procedure Cache</span><label class="switch"><input type="checkbox" id="plug_procedures" onchange="markRestartNote()"/><span class="slider"></span></label></div>
-                      <div class="toggle-row"><span class="toggle-name">Onshape CAD</span><label class="switch"><input type="checkbox" id="plug_cad_api" onchange="markRestartNote()"/><span class="slider"></span></label></div>
-                      <div class="toggle-row"><span class="toggle-name">MCP Servers</span><label class="switch"><input type="checkbox" id="plug_mcp_client" onchange="markRestartNote()"/><span class="slider"></span></label></div>
-                      <div class="toggle-row"><span class="toggle-name">Hand Gestures</span><label class="switch"><input type="checkbox" id="plug_gestures" onchange="markRestartNote()"/><span class="slider"></span></label></div>
-                      <div class="toggle-row"><span class="toggle-name">Wake-Word</span><label class="switch"><input type="checkbox" id="plug_wake_word" onchange="markRestartNote()"/><span class="slider"></span></label></div>
+                      <div class="toggle-row"><span class="toggle-name">Doc Search</span><label class="switch"><input
+                            type="checkbox" id="plug_doc_search" /><span class="slider"></span></label></div>
+                      <div class="toggle-row"><span class="toggle-name">Procedure Cache</span><label
+                          class="switch"><input type="checkbox" id="plug_procedures" /><span
+                            class="slider"></span></label></div>
+                      <div class="toggle-row"><span class="toggle-name">Onshape CAD</span><label class="switch"><input
+                            type="checkbox" id="plug_cad_api" /><span class="slider"></span></label></div>
+                      <div class="toggle-row"><span class="toggle-name">MCP Servers</span><label class="switch"><input
+                            type="checkbox" id="plug_mcp_client" /><span class="slider"></span></label></div>
+                      <div class="toggle-row"><span class="toggle-name">Hand Gestures</span><label class="switch"><input
+                            type="checkbox" id="plug_gestures" /><span class="slider"></span></label></div>
+                      <div class="toggle-row"><span class="toggle-name">Wake-Word</span><label class="switch"><input
+                            type="checkbox" id="plug_wake_word" /><span class="slider"></span></label></div>
                     </div>
                     <div id="restartNote" class="inline-msg warn"></div>
                   </div>
@@ -447,16 +611,17 @@
                   <div class="danger-zone">
                     <div>
                       <div class="danger-title">Factory Reset</div>
-                      <div class="danger-desc">Wipes all encrypted keys in vault.bin and resets settings back to first-run setup.</div>
+                      <div class="danger-desc">Wipes all encrypted keys in vault.bin and resets settings back to
+                        first-run setup.</div>
                     </div>
-                    <button id="factoryResetBtn" class="btn-danger" type="button" onclick="triggerFactoryReset()">Factory Reset</button>
+                    <button id="factoryResetBtn" class="btn-danger" type="button">Factory Reset</button>
                   </div>
                 </div>
               </div>
 
               <div class="settings-save-bar">
                 <div id="saveMsg" class="inline-msg"></div>
-                <button class="btn-primary" type="button" onclick="saveSettingsForm()">Save Changes</button>
+                <button id="saveSettingsBtn" class="btn-primary" type="button">Save Changes</button>
               </div>
             </div>
           </div>
@@ -468,20 +633,21 @@
         <div class="onboarding-card">
           <div class="onboarding-head">
             <h2 class="onboarding-title">Welcome to Jarvis</h2>
-            <p class="onboarding-sub">Choose how you want to run Jarvis on this Windows machine. You can switch modes anytime.</p>
+            <p class="onboarding-sub">Choose how you want to run Jarvis on this Windows machine. You can switch modes
+              anytime.</p>
           </div>
 
           <div class="form-stack">
             <div class="field">
               <label class="field-label" for="wizName">Your Name (optional)</label>
-              <input id="wizName" class="field-input" type="text" placeholder="How should Jarvis address you?"/>
+              <input id="wizName" class="field-input" type="text" placeholder="How should Jarvis address you?" />
             </div>
 
             <div class="field">
               <span class="field-label">Brain Mode</span>
               <div class="seg-group">
-                <button id="wizModeCloud" class="seg-btn active" type="button" onclick="setWizMode('cloud')">Cloud BYOK Gemini</button>
-                <button id="wizModeLocal" class="seg-btn" type="button" onclick="setWizMode('local')">100% Local Offline</button>
+                <button id="wizModeCloud" class="seg-btn active" type="button">Cloud BYOK Gemini</button>
+                <button id="wizModeLocal" class="seg-btn" type="button">100% Local Offline</button>
               </div>
             </div>
 
@@ -489,15 +655,18 @@
               <div class="field">
                 <label class="field-label" for="wizGeminiKey">Gemini API Key</label>
                 <div class="input-row">
-                  <input id="wizGeminiKey" class="field-input" type="password" placeholder="Paste Gemini API key..."/>
-                  <button class="btn-secondary" type="button" onclick="testConn('gemini','wizGeminiKey','wizTestMsg')">Test</button>
+                  <input id="wizGeminiKey" class="field-input" type="password" placeholder="Paste Gemini API key..." />
+                  <button class="btn-secondary" type="button" data-test-target="gemini" data-test-input="wizGeminiKey"
+                    data-test-msg="wizTestMsg">Test</button>
                 </div>
               </div>
               <div class="field">
                 <label class="field-label" for="wizGoogleOAuth">Google OAuth JSON (optional)</label>
                 <div class="input-row">
-                  <input id="wizGoogleOAuth" class="field-input" type="password" placeholder="Paste OAuth JSON or load file"/>
-                  <label class="btn-secondary file-btn">File<input type="file" accept=".json" hidden onchange="loadOAuthFile(this,'wizGoogleOAuth','wizTestMsg')"/></label>
+                  <input id="wizGoogleOAuth" class="field-input" type="password"
+                    placeholder="Paste OAuth JSON or load file" />
+                  <label class="btn-secondary file-btn">File<input class="oauth-file-input" type="file" accept=".json"
+                      hidden data-oauth-target="wizGoogleOAuth" data-oauth-msg="wizTestMsg" /></label>
                 </div>
               </div>
             </div>
@@ -507,7 +676,8 @@
                 <label class="field-label" for="wizOllamaSelect">Local Ollama Model</label>
                 <div class="input-row">
                   <select id="wizOllamaSelect" class="field-select"></select>
-                  <button class="btn-secondary" type="button" onclick="testConn('ollama','wizOllamaSelect','wizTestMsg')">Test</button>
+                  <button class="btn-secondary" type="button" data-test-target="ollama"
+                    data-test-input="wizOllamaSelect" data-test-msg="wizTestMsg">Test</button>
                 </div>
               </div>
             </div>
@@ -515,7 +685,7 @@
             <div id="wizTestMsg" class="inline-msg"></div>
 
             <div class="onboarding-actions">
-              <button class="btn-primary" type="button" onclick="finishSetup()">Continue to Jarvis</button>
+              <button id="finishSetupBtn" class="btn-primary" type="button">Continue to Jarvis</button>
             </div>
           </div>
         </div>
@@ -526,8 +696,12 @@
     <aside id="inspector" class="inspector hidden" aria-label="System inspector">
       <div class="inspector-head">
         <span class="inspector-title">Inspector</span>
-        <button class="icon-btn" type="button" title="Close Inspector (Ctrl+I)" onclick="toggleInspector(false)">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        <button id="closeInspectorBtn" class="icon-btn" type="button" title="Close Inspector (Ctrl+I)">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+            stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
         </button>
       </div>
 
@@ -540,7 +714,9 @@
               <span class="metric-name">CPU</span>
               <span id="cpuVal" class="metric-val">—</span>
             </div>
-            <div class="metric-bar"><div id="cpuBar" class="metric-fill"></div></div>
+            <div class="metric-bar">
+              <div id="cpuBar" class="metric-fill"></div>
+            </div>
           </div>
 
           <div class="metric-row">
@@ -549,7 +725,9 @@
               <span id="ramVal" class="metric-val">—</span>
             </div>
             <div id="ramSub" class="metric-sub">— / — GB</div>
-            <div class="metric-bar"><div id="ramBar" class="metric-fill"></div></div>
+            <div class="metric-bar">
+              <div id="ramBar" class="metric-fill"></div>
+            </div>
           </div>
 
           <div id="gpuCell" class="metric-row hidden">
@@ -558,7 +736,9 @@
               <span id="gpuVal" class="metric-val">—</span>
             </div>
             <div id="gpuSub" class="metric-sub">— °C</div>
-            <div class="metric-bar"><div id="gpuBar" class="metric-fill"></div></div>
+            <div class="metric-bar">
+              <div id="gpuBar" class="metric-fill"></div>
+            </div>
           </div>
 
           <div id="vramCell" class="metric-row hidden">
@@ -567,7 +747,9 @@
               <span id="vramVal" class="metric-val">—</span>
             </div>
             <div id="vramSub" class="metric-sub">— / — GB</div>
-            <div class="metric-bar"><div id="vramBar" class="metric-fill"></div></div>
+            <div class="metric-bar">
+              <div id="vramBar" class="metric-fill"></div>
+            </div>
           </div>
 
           <div class="metric-row">
@@ -576,25 +758,33 @@
               <span id="battVal" class="metric-val">—</span>
             </div>
             <div id="battSub" class="metric-sub"></div>
-            <div class="metric-bar"><div id="battBar" class="metric-fill"></div></div>
+            <div class="metric-bar">
+              <div id="battBar" class="metric-fill"></div>
+            </div>
           </div>
         </div>
 
         <div class="insp-section">
-          <div class="insp-header-row" onclick="toggleModules()">
+          <div id="modulesToggleRow" class="insp-header-row">
             <span class="insp-section-title">Subsystems (<span id="modCount">0</span>)</span>
             <span id="chevron" class="chevron open">▾</span>
           </div>
           <div id="modulesBody" class="modules-body open">
-            <div class="mod-row"><span class="mod-key">Wake-Word</span><span id="mWake" class="mod-val off">—</span></div>
-            <div class="mod-row"><span class="mod-key">Memory turns</span><span id="mTurns" class="mod-val off">—</span></div>
-            <div class="mod-row"><span class="mod-key">Ollama</span><span id="mOllama" class="mod-val off">—</span></div>
-            <div class="mod-row"><span class="mod-key">Onshape</span><span id="mOnshape" class="mod-val off">—</span></div>
-            <div class="mod-row"><span class="mod-key">Doc Search</span><span id="mDoc" class="mod-val on">Active</span></div>
-            <div class="mod-row"><span class="mod-key">MCP servers</span><span id="mMcp" class="mod-val off">—</span></div>
+            <div class="mod-row"><span class="mod-key">Wake-Word</span><span id="mWake" class="mod-val off">—</span>
+            </div>
+            <div class="mod-row"><span class="mod-key">Memory turns</span><span id="mTurns" class="mod-val off">—</span>
+            </div>
+            <div class="mod-row"><span class="mod-key">Ollama</span><span id="mOllama" class="mod-val off">—</span>
+            </div>
+            <div class="mod-row"><span class="mod-key">Onshape</span><span id="mOnshape" class="mod-val off">—</span>
+            </div>
+            <div class="mod-row"><span class="mod-key">Doc Search</span><span id="mDoc" class="mod-val on">Active</span>
+            </div>
+            <div class="mod-row"><span class="mod-key">MCP servers</span><span id="mMcp" class="mod-val off">—</span>
+            </div>
             <div class="mod-row">
               <span class="mod-key">Gestures</span>
-              <button id="mGesturesBtn" class="mod-toggle" type="button" onclick="action('toggle_gestures')">
+              <button id="mGesturesBtn" class="mod-toggle" type="button" data-jarvis-action="toggle_gestures">
                 <span id="mGestures" class="mod-val off">Off</span>
               </button>
             </div>
@@ -602,7 +792,7 @@
         </div>
 
         <div class="insp-section insp-logs-section">
-          <div class="insp-header-row" onclick="toggleDebugStream()">
+          <div id="debugStreamToggleRow" class="insp-header-row">
             <span class="insp-section-title">Activity Log</span>
             <span id="logChevron" class="chevron">▾</span>
           </div>
@@ -613,13 +803,15 @@
   </div>
 
   <!-- Lightweight Command Palette (Ctrl+K) -->
-  <div id="paletteBackdrop" class="palette-backdrop hidden" onclick="if(event.target===this)closeCommandPalette()">
+  <div id="paletteBackdrop" class="palette-backdrop hidden">
     <div class="palette" role="dialog" aria-modal="true" aria-label="Command palette">
-      <input id="paletteInput" class="palette-input" type="text" placeholder="Type a command or jump to view..." autocomplete="off"/>
+      <input id="paletteInput" class="palette-input" type="text" placeholder="Type a command or jump to view..."
+        autocomplete="off" />
       <div id="paletteList" class="palette-list"></div>
     </div>
   </div>
 
   <script src="/ui/app.js"></script>
 </body>
+
 </html>

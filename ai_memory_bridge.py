@@ -31,6 +31,14 @@ VALID_PROVIDERS = frozenset({"chatgpt", "claude", "gemini", "other"})
 _BRIDGE_SECRET_KEY = "bridge_token"
 _MAX_CHUNK_CHARS = 1200
 _MAX_TOTAL_SEARCH_CHARS = 1750  # Strictly < 1800 chars total for local 4B context safety
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB raw upload ceiling
+MAX_ZIP_UNCOMPRESSED_BYTES = 200 * 1024 * 1024  # 200 MB decompressed ceiling
+MAX_INGEST_MESSAGES = 100
+MAX_MESSAGE_BYTES = 32 * 1024  # 32 KB per message
+
+
+class PayloadTooLargeError(ValueError):
+    """Raised when an upload, archive, or ingest batch exceeds safety limits."""
 
 _DB_LOCK = threading.Lock()
 _TLS = threading.local()
@@ -301,6 +309,8 @@ def ingest_messages(
     clean_title = str(title or "").strip()[:240]
     clean_url = str(url or "").strip()[:512]
     msg_list = messages if isinstance(messages, list) else []
+    if len(msg_list) > MAX_INGEST_MESSAGES:
+        raise PayloadTooLargeError(f"Batch exceeds maximum of {MAX_INGEST_MESSAGES} messages.")
 
     normalized_msgs: List[Dict[str, str]] = []
     for item in msg_list:
@@ -315,6 +325,8 @@ def ingest_messages(
         content = str(raw_content or "").strip()
         if not content:
             continue
+        if len(content.encode("utf-8", errors="ignore")) > MAX_MESSAGE_BYTES:
+            raise PayloadTooLargeError(f"Single message exceeds {MAX_MESSAGE_BYTES // 1024} KB limit.")
         ts = _parse_timestamp(item.get("created_at") or item.get("timestamp"))
         normalized_msgs.append({"role": role, "content": content, "created_at": ts})
 
@@ -677,12 +689,30 @@ def _parse_markdown_or_text(filename: str, raw_bytes: bytes) -> Tuple[str, List[
     ]
 
 
+def _read_zip_entry_bounded(zf: zipfile.ZipFile, name: str, budget_remaining: int) -> bytes:
+    """Read a zip entry strictly in memory while enforcing cumulative byte budget."""
+    chunks: List[bytes] = []
+    read_bytes = 0
+    with zf.open(name, "r") as fp:
+        while True:
+            block = fp.read(65536)
+            if not block:
+                break
+            read_bytes += len(block)
+            if read_bytes > budget_remaining:
+                raise PayloadTooLargeError("Archive uncompressed size exceeds 200 MB limit.")
+            chunks.append(block)
+    return b"".join(chunks)
+
+
 def import_export_file(filename: str, raw_bytes: bytes) -> Dict[str, Any]:
     """Auto-detect and import ChatGPT/Claude/Gemini/Markdown archives into external AI memory."""
-    fname = str(filename or "export.json").strip()
+    fname = Path(str(filename or "export.json")).name.strip() or "export.json"
     ext = Path(fname).suffix.lower()
     if not raw_bytes:
         raise ValueError("Uploaded file is empty.")
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise PayloadTooLargeError("Uploaded file exceeds 50 MB limit.")
 
     parsed_batches: List[Tuple[str, List[Dict[str, Any]]]] = []
 
@@ -693,7 +723,13 @@ def import_export_file(filename: str, raw_bytes: bytes) -> Dict[str, Any]:
             raise ValueError(f"Invalid ZIP archive: {exc}") from exc
 
         with zf:
-            names = [n for n in zf.namelist() if not n.endswith("/")]
+            infos = [i for i in zf.infolist() if not i.is_dir()]
+            declared_total = sum(max(0, int(i.file_size)) for i in infos)
+            if declared_total > MAX_ZIP_UNCOMPRESSED_BYTES:
+                raise PayloadTooLargeError("Archive uncompressed size exceeds 200 MB limit.")
+
+            budget = MAX_ZIP_UNCOMPRESSED_BYTES
+            names = [i.filename for i in infos]
             json_names = [n for n in names if n.lower().endswith(".json")]
             # Prioritize conversations.json / MyActivity.json first
             json_names.sort(
@@ -706,20 +742,27 @@ def import_export_file(filename: str, raw_bytes: bytes) -> Dict[str, Any]:
                 base_lower = Path(jname).name.lower()
                 if base_lower in ("user.json", "shared_conversations.json", "message_feedback.json", "model_comparisons.json"):
                     continue
+                data = _read_zip_entry_bounded(zf, jname, budget)
+                budget -= len(data)
                 try:
-                    data = zf.read(jname)
                     prov, threads = _parse_json_export(data)
                     if threads:
                         parsed_batches.append((prov, threads))
+                except PayloadTooLargeError:
+                    raise
                 except Exception:
                     continue
 
             if not parsed_batches:
                 for mname in [n for n in names if Path(n).suffix.lower() in (".md", ".txt")]:
+                    data = _read_zip_entry_bounded(zf, mname, budget)
+                    budget -= len(data)
                     try:
-                        prov, threads = _parse_markdown_or_text(Path(mname).name, zf.read(mname))
+                        prov, threads = _parse_markdown_or_text(Path(mname).name, data)
                         if threads:
                             parsed_batches.append((prov, threads))
+                    except PayloadTooLargeError:
+                        raise
                     except Exception:
                         continue
     elif ext == ".json":

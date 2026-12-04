@@ -23,7 +23,7 @@ def _disable_chroma_in_bridge_tests(monkeypatch: pytest.MonkeyPatch) -> None:
 def _make_client(isolated_data_dir: Path) -> tuple[JarvisCore, TestClient]:
     j = JarvisCore(config_path=isolated_data_dir / "nonexistent_config.json")
     j.load_modules()
-    return j, TestClient(create_app(j))
+    return j, TestClient(create_app(j), headers={"X-Jarvis-Session-Token": j.hud_session_token})
 
 
 def test_bridge_token_lifecycle_and_ingest_auth(isolated_data_dir: Path) -> None:
@@ -252,15 +252,16 @@ def test_agent_recall_tool_conversion_and_recall(isolated_data_dir: Path) -> Non
 
 
 def test_bridge_ping_and_extension_manifest(isolated_data_dir: Path) -> None:
-    _, client = _make_client(isolated_data_dir)
+    j, client = _make_client(isolated_data_dir)
     tok = client.post("/api/memory/bridge-token").json()["token"]
+    ext_client = TestClient(create_app(j))
 
-    r_bad = client.get("/api/memory/bridge-ping", headers={"X-Jarvis-Bridge-Token": "invalid"})
+    r_bad = ext_client.get("/api/memory/ping", headers={"X-Jarvis-Bridge-Token": "invalid"})
     assert r_bad.status_code == 401
 
-    r_ok = client.get("/api/memory/bridge-ping", headers={"X-Jarvis-Bridge-Token": tok})
+    r_ok = ext_client.get("/api/memory/ping", headers={"X-Jarvis-Bridge-Token": tok})
     assert r_ok.status_code == 200
-    assert r_ok.json()["ok"] is True
+    assert r_ok.json() == {"ok": True}
 
     manifest_path = Path(__file__).resolve().parent.parent / "browser_extension" / "manifest.json"
     assert manifest_path.exists()
