@@ -30,8 +30,9 @@ _LOCK = threading.Lock()
 _REDACT_PATTERNS = (
     re.compile(r"AIza[A-Za-z0-9_-]{20,}"),
     re.compile(r"AQ\.[A-Za-z0-9._-]{20,}"),
-    re.compile(r"sk-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
     re.compile(r"hf_[A-Za-z0-9]{20,}"),
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-+=]{8,}"),
 )
 _HEADER_REDACT_RE = re.compile(
     r"(?i)((?:X-Jarvis-Bridge-Token|X-Jarvis-Session-Token|Authorization)\s*[:=]\s*(?:Bearer\s+)?)([^\s,;\"']+)"

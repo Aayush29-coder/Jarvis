@@ -32,7 +32,10 @@ _BRIDGE_SECRET_KEY = "bridge_token"
 _MAX_CHUNK_CHARS = 1200
 _MAX_TOTAL_SEARCH_CHARS = 1750  # Strictly < 1800 chars total for local 4B context safety
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB raw upload ceiling
+MAX_ZIP_ENTRIES = 500
+MAX_ZIP_ENTRY_BYTES = 50 * 1024 * 1024  # 50 MB per single uncompressed entry
 MAX_ZIP_UNCOMPRESSED_BYTES = 200 * 1024 * 1024  # 200 MB decompressed ceiling
+MAX_ZIP_RATIO = 100.0  # Reject >100:1 compression bombs
 MAX_INGEST_MESSAGES = 100
 MAX_MESSAGE_BYTES = 32 * 1024  # 32 KB per message
 
@@ -689,8 +692,30 @@ def _parse_markdown_or_text(filename: str, raw_bytes: bytes) -> Tuple[str, List[
     ]
 
 
+def _validate_zip_entry_info(info: zipfile.ZipInfo) -> None:
+    """Validate zip entry path and compression metrics strictly in memory."""
+    raw_name = str(info.filename or "")
+    norm = raw_name.replace("\\", "/")
+    if (
+        norm.startswith("/")
+        or re.match(r"^[A-Za-z]:", raw_name)
+        or ".." in norm.split("/")
+    ):
+        raise ValueError(f"Unsafe archive entry path rejected: {raw_name}")
+
+    uncomp = max(0, int(info.file_size))
+    comp = max(0, int(info.compress_size))
+    if uncomp > MAX_ZIP_ENTRY_BYTES:
+        raise PayloadTooLargeError("Single archive entry exceeds 50 MB uncompressed limit.")
+    if comp > 0 and (float(uncomp) / float(comp)) > MAX_ZIP_RATIO:
+        raise PayloadTooLargeError("Suspicious archive compression ratio exceeds 100:1 limit.")
+    if comp == 0 and uncomp > 1024:
+        raise PayloadTooLargeError("Suspicious zero-compressed archive entry rejected.")
+
+
 def _read_zip_entry_bounded(zf: zipfile.ZipFile, name: str, budget_remaining: int) -> bytes:
-    """Read a zip entry strictly in memory while enforcing cumulative byte budget."""
+    """Read a zip entry strictly in memory while enforcing per-entry and cumulative byte budgets."""
+    limit = min(int(budget_remaining), MAX_ZIP_ENTRY_BYTES)
     chunks: List[bytes] = []
     read_bytes = 0
     with zf.open(name, "r") as fp:
@@ -699,8 +724,8 @@ def _read_zip_entry_bounded(zf: zipfile.ZipFile, name: str, budget_remaining: in
             if not block:
                 break
             read_bytes += len(block)
-            if read_bytes > budget_remaining:
-                raise PayloadTooLargeError("Archive uncompressed size exceeds 200 MB limit.")
+            if read_bytes > limit:
+                raise PayloadTooLargeError("Archive uncompressed size exceeds safety limit.")
             chunks.append(block)
     return b"".join(chunks)
 
@@ -724,6 +749,10 @@ def import_export_file(filename: str, raw_bytes: bytes) -> Dict[str, Any]:
 
         with zf:
             infos = [i for i in zf.infolist() if not i.is_dir()]
+            if len(infos) > MAX_ZIP_ENTRIES:
+                raise PayloadTooLargeError(f"Archive exceeds maximum of {MAX_ZIP_ENTRIES} files.")
+            for info in infos:
+                _validate_zip_entry_info(info)
             declared_total = sum(max(0, int(i.file_size)) for i in infos)
             if declared_total > MAX_ZIP_UNCOMPRESSED_BYTES:
                 raise PayloadTooLargeError("Archive uncompressed size exceeds 200 MB limit.")

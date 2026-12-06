@@ -447,7 +447,10 @@ def _get_python_exe() -> str:
 def main() -> None:
     core_proc = None
     # Pop immediately so child/grandchild processes never inherit the HUD session token
-    session_token = os.environ.pop("JARVIS_HUD_TOKEN", "").strip()
+    session_token = (
+        os.environ.pop("JARVIS_SESSION_TOKEN", "").strip()
+        or os.environ.pop("JARVIS_HUD_TOKEN", "").strip()
+    )
     try:
         if not _probe_hud():
             if not session_token:
@@ -459,7 +462,7 @@ def main() -> None:
                 backend_cmd = [_get_python_exe(), "-u", str(APP_DIR / "main.py")]
                 backend_cwd = str(APP_DIR)
             backend_env = dict(os.environ)
-            backend_env["JARVIS_HUD_TOKEN"] = session_token
+            backend_env["JARVIS_SESSION_TOKEN"] = session_token
             core_proc = subprocess.Popen(
                 backend_cmd,
                 cwd=backend_cwd,

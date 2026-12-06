@@ -217,7 +217,7 @@ def create_app(jarvis) -> FastAPI:
         "script-src 'self'; "
         "style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data: blob:; "
-        "connect-src 'self' ws://127.0.0.1:* ws://localhost:*; "
+        "connect-src 'self' ws://127.0.0.1:* http://127.0.0.1:* ws://localhost:*; "
         "object-src 'none'; "
         "base-uri 'none'; "
         "frame-ancestors 'none'"
@@ -235,7 +235,7 @@ def create_app(jarvis) -> FastAPI:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[f"http://127.0.0.1:{port}", f"http://localhost:{port}"],
-        allow_origin_regex=r"^chrome-extension://[a-z]{32}$",
+        allow_origin_regex=r"^chrome-extension://[a-p]{32}$",
         allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
         allow_headers=["Content-Type", "X-Jarvis-Session-Token", "X-Jarvis-Bridge-Token"],
         allow_credentials=False,
@@ -277,9 +277,9 @@ def create_app(jarvis) -> FastAPI:
     async def serve_hud():
         return FileResponse(str(_HUD_HTML_PATH), media_type="text/html")
 
-    @app.get("/", response_class=HTMLResponse)
+    @app.get("/")
     async def index():
-        return HUD_HTML
+        return FileResponse(str(_HUD_HTML_PATH), media_type="text/html")
 
     @app.get("/status", dependencies=[Depends(verify_hud_session)])
     async def status() -> Dict[str, Any]:
