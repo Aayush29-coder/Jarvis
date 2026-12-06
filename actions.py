@@ -446,8 +446,21 @@ MOUSEEVENTF_HWHEEL = 0x1000
 MOUSEEVENTF_VIRTUALDESK = 0x4000
 MOUSEEVENTF_ABSOLUTE = 0x8000
 
+KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
+
+# Win32 Virtual-Key codes for desktop navigation & media control
+VK_LEFT = 0x25
+VK_RIGHT = 0x27
+VK_BROWSER_BACK = 0xA6
+VK_BROWSER_FORWARD = 0xA7
+VK_VOLUME_MUTE = 0xAD
+VK_VOLUME_DOWN = 0xAE
+VK_VOLUME_UP = 0xAF
+VK_MEDIA_NEXT_TRACK = 0xB0
+VK_MEDIA_PREV_TRACK = 0xB1
+VK_MEDIA_PLAY_PAUSE = 0xB3
 
 ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
 
@@ -508,10 +521,11 @@ def _px_to_virtual_abs(px: int, py: int) -> tuple[int, int]:
 
 
 def _hw_send_mouse(flags: int, px: int = 0, py: int = 0, mouse_data: int = 0):
-    abs_x, abs_y = 0, 0
     if flags & MOUSEEVENTF_ABSOLUTE:
         abs_x, abs_y = _px_to_virtual_abs(px, py)
         flags |= MOUSEEVENTF_VIRTUALDESK
+    else:
+        abs_x, abs_y = int(px), int(py)
     inp = _INPUT(
         type=INPUT_MOUSE,
         union=_INPUT_UNION(
@@ -530,6 +544,11 @@ def _hw_send_mouse(flags: int, px: int = 0, py: int = 0, mouse_data: int = 0):
 
 def _hw_mouse_move(px: int, py: int):
     _hw_send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, px, py)
+
+
+def _hw_mouse_move_rel(dx_px: int, dy_px: int):
+    """Send hardware Win32 relative mouse delta (zero absolute scaling issues)."""
+    _hw_send_mouse(MOUSEEVENTF_MOVE, int(dx_px), int(dy_px))
 
 
 def _hw_mouse_button(button: str, down: bool, px: Optional[int] = None, py: Optional[int] = None):
@@ -627,6 +646,44 @@ def _hw_type_unicode(text: str):
         time.sleep(0.002)
 
 
+_EXTENDED_VKS = {
+    VK_LEFT,
+    VK_RIGHT,
+    VK_BROWSER_BACK,
+    VK_BROWSER_FORWARD,
+    VK_VOLUME_MUTE,
+    VK_VOLUME_DOWN,
+    VK_VOLUME_UP,
+    VK_MEDIA_NEXT_TRACK,
+    VK_MEDIA_PREV_TRACK,
+    VK_MEDIA_PLAY_PAUSE,
+}
+
+
+def send_vk_tap(vk_code: int) -> None:
+    """Send a hardware Win32 virtual-key press+release via SendInput (works in fullscreen apps)."""
+    vk = int(vk_code) & 0xFFFF
+    try:
+        scan = int(ctypes.windll.user32.MapVirtualKeyW(vk, 0)) & 0xFFFF
+    except Exception:
+        scan = 0
+    ext = KEYEVENTF_EXTENDEDKEY if vk in _EXTENDED_VKS else 0
+    down_inp = _INPUT(
+        type=INPUT_KEYBOARD,
+        union=_INPUT_UNION(
+            ki=_KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=ext, time=0, dwExtraInfo=0)
+        ),
+    )
+    up_inp = _INPUT(
+        type=INPUT_KEYBOARD,
+        union=_INPUT_UNION(
+            ki=_KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=ext | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+        ),
+    )
+    arr = (_INPUT * 2)(down_inp, up_inp)
+    ctypes.windll.user32.SendInput(2, arr, ctypes.sizeof(_INPUT))
+
+
 # ==============================================================================
 # Sticky-Cached Low-Latency Vision Caller (Zero Hidden Thinking Tokens)
 # ==============================================================================
@@ -715,6 +772,14 @@ def _tokenize_query(query: str) -> List[str]:
 
 
 def _get_screen_size() -> tuple[int, int]:
+    try:
+        user32 = ctypes.windll.user32
+        w = int(user32.GetSystemMetrics(0))
+        h = int(user32.GetSystemMetrics(1))
+        if w > 0 and h > 0:
+            return w, h
+    except Exception:
+        pass
     with mss.mss() as sct:
         mon = sct.monitors[1]
         return int(mon["width"]), int(mon["height"])
@@ -1601,32 +1666,73 @@ def _push_gesture_telemetry(jarvis: Any) -> None:
         pass
 
 
-def _control_camera_gestures_impl(action: str = "status", jarvis: Any = None) -> str:
-    """Start, stop, or inspect local webcam hand-gesture mouse/CAD control."""
+def _control_camera_gestures_impl(
+    action: str = "status",
+    mode: str = "",
+    jarvis: Any = None,
+) -> str:
+    """Start, stop, switch mode, or inspect local webcam hand-gesture control."""
     import gestures
     from settings_store import load_settings, save_settings
 
     raw = (action or "status").strip().lower()
+    req_mode = (mode or "").strip().lower()
+    if raw in ("desktop", "media", "cad") and not req_mode:
+        req_mode = raw
+        raw = "mode"
+
     if raw in ("start", "open", "on", "enable", "launch", "begin"):
         norm_act = "start"
     elif raw in ("stop", "close", "off", "disable", "quit", "exit"):
         norm_act = "stop"
+    elif raw in ("mode", "set_mode", "switch", "switch_mode"):
+        norm_act = "mode"
     elif raw in ("status", "check", ""):
-        norm_act = "status"
+        norm_act = "mode" if req_mode else "status"
     else:
-        return f"Invalid action '{action}'. Use 'start', 'stop', or 'status'."
+        return f"Invalid action '{action}'. Use 'start', 'stop', 'mode', or 'status'."
 
     settings = load_settings()
+    onshape_ok = bool(settings.get("enable_onshape", False))
+    validated_mode: Optional[str] = None
+    if req_mode:
+        if req_mode == "cad" and not onshape_ok:
+            return "CAD gesture mode requires Onshape integration to be enabled in Settings."
+        if req_mode not in ("desktop", "media", "cad"):
+            return f"Invalid gesture mode '{mode}'. Use 'desktop' or 'media'."
+        validated_mode = req_mode
+
     gc = getattr(jarvis, "gesture_controller", None) if jarvis is not None else None
 
     if norm_act == "status":
         active = bool(gc is not None and getattr(gc, "active", False))
         cam_name = str(settings.get("gesture_camera_name") or "").strip() or "auto-detect"
         sens = str(settings.get("gesture_sensitivity") or "balanced")
+        cur_mode = str(
+            getattr(gc, "mode", "") if gc is not None else settings.get("gesture_mode") or "desktop"
+        ).strip().lower() or "desktop"
+        if cur_mode == "auto":
+            cur_mode = str(settings.get("gesture_mode") or "desktop")
         return (
             f"Camera hand gestures are {'ACTIVE' if active else 'OFF'} "
-            f"(camera={cam_name}, sensitivity={sens})."
+            f"(mode={cur_mode}, camera={cam_name}, sensitivity={sens})."
         )
+
+    if norm_act == "mode":
+        target_mode = validated_mode or str(settings.get("gesture_mode") or "desktop")
+        saved = save_settings({"gesture_mode": target_mode})
+        if jarvis is not None and isinstance(getattr(jarvis, "settings", None), dict):
+            jarvis.settings.update(saved)
+        if gc is not None:
+            if hasattr(gc, "set_mode"):
+                gc.set_mode(target_mode, persist=False, broadcast=True)
+            else:
+                gc.mode = target_mode
+        _push_gesture_telemetry(jarvis)
+        if jarvis is not None and hasattr(jarvis, "_broadcast_async"):
+            jarvis._broadcast_async({"type": "gesture_mode_changed", "mode": target_mode})
+        state_lbl = "active" if (gc is not None and getattr(gc, "active", False)) else "saved (off)"
+        return f"Gesture mode switched to '{target_mode}' ({state_lbl})."
 
     if norm_act == "stop":
         if gc is not None:
@@ -1659,11 +1765,21 @@ def _control_camera_gestures_impl(action: str = "status", jarvis: Any = None) ->
 
     saved_name = str(settings.get("gesture_camera_name") or "").strip()
     saved_idx = settings.get("gesture_camera_index")
-    selected_cam = gestures.resolve_gesture_camera(settings=settings)
+    selected_cam = gestures.resolve_gesture_camera(settings=settings, cameras=cams)
     if selected_cam is None:
+        if saved_name or saved_idx is not None:
+            save_settings({"gestures_enabled": False})
+            if jarvis is not None and isinstance(getattr(jarvis, "settings", None), dict):
+                jarvis.settings["gestures_enabled"] = False
+                if isinstance(jarvis.settings.get("enabled_plugins"), dict):
+                    jarvis.settings["enabled_plugins"]["gestures"] = False
+            _push_gesture_telemetry(jarvis)
+            cam_desc = saved_name or f"Camera {saved_idx}"
+            return f"Could not open '{cam_desc}'. Confirm the camera/app is streaming and not locked by another app."
         selected_cam = cams[0]
 
-    patch: Dict[str, Any] = {"gestures_enabled": True}
+    target_mode = validated_mode or str(settings.get("gesture_mode") or "desktop")
+    patch: Dict[str, Any] = {"gestures_enabled": True, "gesture_mode": target_mode}
     if not saved_name and saved_idx is None:
         patch["gesture_camera_name"] = str(selected_cam.get("name") or "")
         patch["gesture_camera_index"] = selected_cam.get("index")
@@ -1691,7 +1807,7 @@ def _control_camera_gestures_impl(action: str = "status", jarvis: Any = None) ->
 
     cam_src = selected_cam.get("name") or selected_cam.get("index")
     try:
-        res = gc.start(camera_source=cam_src)
+        res = gc.start(mode=target_mode, camera_source=cam_src)
     except Exception as exc:
         save_settings({"gestures_enabled": False})
         if jarvis is not None and isinstance(getattr(jarvis, "settings", None), dict):
@@ -1713,15 +1829,17 @@ def _control_camera_gestures_impl(action: str = "status", jarvis: Any = None) ->
         _push_gesture_telemetry(jarvis)
         return str(res.get("message") or "No camera detected on this PC.")
 
+    if validated_mode and hasattr(gc, "set_mode"):
+        gc.set_mode(target_mode, persist=False, broadcast=True)
     _push_gesture_telemetry(jarvis)
     cam_label = str((res or {}).get("camera_source") or selected_cam.get("name") or "camera")
     sens_label = str(saved.get("gesture_sensitivity") or "balanced")
-    return f"Camera hand gestures started using '{cam_label}' (sensitivity={sens_label})."
+    return f"Camera hand gestures started using '{cam_label}' (mode={target_mode}, sensitivity={sens_label})."
 
 
-def control_camera_gestures(action: str = "status") -> str:
-    """Start, stop, or check status of webcam hand gestures ('start', 'stop', or 'status')."""
-    return _control_camera_gestures_impl(action=action, jarvis=_ACTIVE_JARVIS)
+def control_camera_gestures(action: str = "status", mode: str = "") -> str:
+    """Start, stop, check status, or switch mode ('desktop', 'media', or 'cad') of webcam hand gestures."""
+    return _control_camera_gestures_impl(action=action, mode=mode, jarvis=_ACTIVE_JARVIS)
 
 
 def register_tools(jarvis) -> List:

@@ -560,11 +560,55 @@
                   <div class="field">
                     <label class="field-label" for="setGestureSensitivity">Tracking Stability &amp; Sensitivity</label>
                     <select id="setGestureSensitivity" class="field-select">
-                      <option value="strict">Strict (Maximum smoothing, 6-frame hold)</option>
+                      <option value="strict">Strict (Maximum smoothing, 7-frame hold)</option>
                       <option value="balanced">Balanced (Recommended, 5-frame hold)</option>
-                      <option value="fast">Fast (Lowest lag, 5-frame hold)</option>
+                      <option value="fast">Fast (Lowest lag, 3-frame hold)</option>
                     </select>
                   </div>
+
+                  <div class="field">
+                    <label class="field-label" for="setGestureMode">Default Mode</label>
+                    <select id="setGestureMode" class="field-select">
+                      <option value="desktop">Desktop (Cursor, Scroll &amp; Navigation)</option>
+                      <option value="media">Media (Zero-Cursor Remote Control)</option>
+                      <option value="cad" id="optGestureModeCad" hidden disabled>CAD (3D Viewport Control)</option>
+                    </select>
+                  </div>
+
+                  <div class="field">
+                    <label class="field-label" for="setGestureCursorMode">Cursor Control Mode</label>
+                    <select id="setGestureCursorMode" class="field-select">
+                      <option value="relative">Relative Trackpad (Default — Accel &amp; Clutch)</option>
+                      <option value="absolute">Absolute Screen Mapping (1:1 Frame Corners)</option>
+                    </select>
+                  </div>
+
+                  <div class="field">
+                    <label class="field-label" for="setGestureSeekStyle">Media Seek Action</label>
+                    <select id="setGestureSeekStyle" class="field-select">
+                      <option value="arrows">Video Seek ← / → (YouTube &amp; Players)</option>
+                      <option value="tracks">Music Track Prev / Next (Spotify &amp; System)</option>
+                    </select>
+                  </div>
+
+                  <details class="gesture-ref">
+                    <summary class="gesture-ref-summary">Gesture Reference</summary>
+                    <table class="gesture-ref-table">
+                      <thead>
+                        <tr><th>Pose / Pinch</th><th>Desktop Mode</th><th>Media Mode</th></tr>
+                      </thead>
+                      <tbody>
+                        <tr><td>Point Up / Relaxed</td><td>Move Cursor (Knuckle)</td><td>Seek Back / Prev Track (0.35s)</td></tr>
+                        <tr><td>Index + Thumb Pinch</td><td>Left Click / Hold 0.35s Drag</td><td>Disabled</td></tr>
+                        <tr><td>Middle + Thumb Pinch</td><td>Right Click</td><td>Disabled</td></tr>
+                        <tr><td>Victory (2 Fingers)</td><td>Vertical Scroll / Horiz Back &amp; Fwd</td><td>Seek Fwd / Next Track (0.35s)</td></tr>
+                        <tr><td>Open Palm (0.35s)</td><td>Safe Clutch (Freeze Cursor)</td><td>Play / Pause</td></tr>
+                        <tr><td>Closed Fist</td><td>Hold 0.85s: Cycle Mode</td><td>0.25–0.75s Mute · ≥0.85s Desktop</td></tr>
+                        <tr><td>Thumb Up / Down (0.3s)</td><td>Volume Up / Down (Repeat)</td><td>Volume Up / Down (Repeat)</td></tr>
+                        <tr><td>ILoveYou (0.5s)</td><td>Jarvis Listen / Stop Speaking</td><td>Jarvis Listen / Stop Speaking</td></tr>
+                      </tbody>
+                    </table>
+                  </details>
                 </div>
               </div>
 
@@ -784,9 +828,12 @@
             </div>
             <div class="mod-row">
               <span class="mod-key">Gestures</span>
-              <button id="mGesturesBtn" class="mod-toggle" type="button" data-jarvis-action="toggle_gestures">
-                <span id="mGestures" class="mod-val off">Off</span>
-              </button>
+              <span class="mod-actions">
+                <button id="mGestureModePill" class="mod-pill hidden" type="button" title="Switch Desktop / Media mode">Desktop</button>
+                <button id="mGesturesBtn" class="mod-toggle" type="button" data-jarvis-action="toggle_gestures">
+                  <span id="mGestures" class="mod-val off">Off</span>
+                </button>
+              </span>
             </div>
           </div>
         </div>

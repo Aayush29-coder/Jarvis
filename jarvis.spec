@@ -10,7 +10,9 @@ block_cipher = None
 datas = [("ui", "ui")]
 if os.path.exists("default_procedures.json"):
     datas.append(("default_procedures.json", "."))
-if os.path.exists("models"):
+if os.path.exists(os.path.join("models", "gesture_recognizer.task")):
+    datas.append(("models/gesture_recognizer.task", "models"))
+elif os.path.exists("models"):
     datas.append(("models", "models"))
 if os.path.exists("browser_extension"):
     datas.append(("browser_extension", "browser_extension"))

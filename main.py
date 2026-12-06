@@ -19,6 +19,18 @@ BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
+try:
+    import ctypes as _ctypes
+    try:
+        _ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            _ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+except Exception:
+    pass
+
 if sys.stdout is None or sys.stderr is None:
     from paths import LOG_DIR as _LOG_DIR
     _boot_log = open(_LOG_DIR / "jarvis_boot.log", "a", encoding="utf-8", buffering=1)
@@ -285,6 +297,7 @@ class JarvisCore:
         self.active_live_session: Any = None
         self.last_activity: float = time.monotonic()
         self.gesture_controller: Any = None
+        self.last_gesture_error: Optional[str] = None
 
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self.event_queue: asyncio.PriorityQueue = asyncio.PriorityQueue()
@@ -317,6 +330,39 @@ class JarvisCore:
             stt_model = str(self.settings.get("offline_stt_model") or "base.en")
             self._offline_stt = OfflineSTT(model_size=stt_model)
         return self._offline_stt
+
+    def is_speaking_now(self) -> bool:
+        """Return True if offline or live speech output is currently active."""
+        if getattr(self, "state", "") == "SPEAKING":
+            return True
+        if self._pocket_tts is not None and getattr(self._pocket_tts, "is_speaking", False):
+            return True
+        if hasattr(self, "offline_tts") and self.offline_tts is not None and self.offline_tts.is_busy():
+            return True
+        if hasattr(self, "speaker") and self.speaker is not None and self.speaker.is_busy():
+            return True
+        return False
+
+    def trigger_gesture_voice_or_barge_in(self) -> str:
+        """Stop speaking immediately if Jarvis is talking; otherwise start voice listening."""
+        if self.is_speaking_now():
+            self.stop_speaking()
+            if getattr(self, "live_active", False):
+                self.set_state("LISTENING")
+            else:
+                self.set_state("SETUP_REQUIRED" if getattr(self, "setup_required", False) else "ASLEEP")
+            self.log_and_broadcast("Gestures", "Voice gesture: stopped speaking (barge-in).")
+            return "stop_speaking"
+
+        if self.loop and self.loop.is_running():
+            self.loop.call_soon_threadsafe(
+                lambda: asyncio.create_task(self.emit(Priority.USER_WAKE, "MANUAL_WAKE", {}))
+            )
+        elif hasattr(self, "event_queue"):
+            self._event_seq += 1
+            self.event_queue.put_nowait((int(Priority.USER_WAKE), self._event_seq, "MANUAL_WAKE", {}))
+        self.log_and_broadcast("Gestures", "Voice gesture: triggered listening.")
+        return "start_listening"
 
     def stop_speaking(self) -> None:
         """Immediately abort active offline TTS playback (instant barge-in)."""
@@ -430,6 +476,7 @@ class JarvisCore:
             except Exception:
                 pass
 
+        self.last_gesture_error = None
         if not self.settings.get("gestures_enabled", False):
             gc = getattr(self, "gesture_controller", None)
             if gc is not None and getattr(gc, "active", False):
@@ -437,13 +484,63 @@ class JarvisCore:
                     gc.stop()
                 except Exception:
                     pass
-        elif getattr(self, "gesture_controller", None) is None:
-            try:
-                g_mod = importlib.import_module("gestures")
-                for fn in g_mod.register_tools(self):
-                    self.tool_registry[fn.__name__] = fn
-            except Exception:
-                pass
+        else:
+            if getattr(self, "gesture_controller", None) is None:
+                try:
+                    g_mod = importlib.import_module("gestures")
+                    for fn in g_mod.register_tools(self):
+                        self.tool_registry[fn.__name__] = fn
+                except Exception:
+                    pass
+            gc = getattr(self, "gesture_controller", None)
+            if gc is not None:
+                new_cam_name = str(self.settings.get("gesture_camera_name") or "").strip()
+                new_cam_idx = self.settings.get("gesture_camera_index")
+                if getattr(gc, "active", False):
+                    prev_name = str(
+                        getattr(gc, "_active_camera_name", "")
+                        or (gc.camera_source if isinstance(gc.camera_source, str) else "")
+                        or ""
+                    ).strip()
+                    prev_idx = getattr(gc, "_active_camera_index", None)
+                    cam_changed = (
+                        (bool(new_cam_name) and new_cam_name.lower() != prev_name.lower())
+                        or (not new_cam_name and new_cam_idx is not None and new_cam_idx != prev_idx)
+                    )
+                    if cam_changed:
+                        try:
+                            gc.stop()
+                        except Exception:
+                            pass
+                        gc.camera_source = new_cam_name if new_cam_name else new_cam_idx
+                        try:
+                            res = gc.start(
+                                mode=self.settings.get("gesture_mode"),
+                                camera_source=gc.camera_source,
+                            )
+                        except Exception as exc:
+                            res = {"error": str(exc)}
+                        if isinstance(res, dict) and (res.get("error") or res.get("status") == "disabled"):
+                            err_msg = str(res.get("error") or res.get("message") or "Could not open selected camera.")
+                            self.last_gesture_error = err_msg
+                            from settings_store import save_settings
+                            self.settings = save_settings({"gestures_enabled": False})
+                        try:
+                            from telemetry import get_telemetry_snapshot
+                            self._broadcast_async({"type": "telemetry", "data": get_telemetry_snapshot(self)})
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            gc._apply_runtime_settings()
+                        except Exception:
+                            pass
+                else:
+                    gc.camera_source = new_cam_name if new_cam_name else new_cam_idx
+                    try:
+                        gc._apply_runtime_settings()
+                    except Exception:
+                        pass
 
         if self.setup_required:
             self.set_state("SETUP_REQUIRED")
@@ -634,7 +731,7 @@ class JarvisCore:
                 "Use the available tools when needed to fulfill the user's request, then answer concisely. "
                 "ALWAYS call analyze_screen(question=...) (never browser DOM readers) when asked what is visually on screen or inside an image. "
                 "ALWAYS call list_open_taskbar_apps() (never guess from screenshots) when asked what apps or windows are open. "
-                "ALWAYS call control_camera_gestures(action='start'|'stop'|'status') when asked to open, start, enable, or stop camera hand gestures. "
+                "ALWAYS call control_camera_gestures(action='start'|'stop'|'status'|'mode', mode='desktop'|'media'|'cad') when asked to open, start, stop, or switch camera hand gesture modes. "
                 "ALWAYS call search_external_ai_memory(query=..., provider=...) when asked about past ChatGPT, Claude, or Gemini conversations."
             )
             agent_res = await asyncio.to_thread(
@@ -786,7 +883,7 @@ class JarvisCore:
             "4. NAMED BUTTONS & DROPDOWNS: Call click_ui_sequence or smart_click_ui immediately.\n"
             "5. TYPE / DICTATE IN SEARCH BOX: Call dictate_text(text=..., target_field='search', press_enter=True).\n"
             "6. COMPLEX CANVAS / UNLABELED VISUAL TASKS ONLY: Call execute_visual_task(goal=...) ONCE.\n"
-            "7. CAMERA / REMINDERS / WEB SEARCH / CALLS / HAND GESTURES: Call control_camera_gestures(action='start'|'stop'|'status'), look_at_camera, toggle_live_camera, set_reminder, manage_daily_plan, search_internet, or handle_incoming_call directly.\n"
+            "7. CAMERA / REMINDERS / WEB SEARCH / CALLS / HAND GESTURES: Call control_camera_gestures(action='start'|'stop'|'status'|'mode', mode='desktop'|'media'|'cad'), look_at_camera, toggle_live_camera, set_reminder, manage_daily_plan, search_internet, or handle_incoming_call directly.\n"
             "8. SLEEP COMMAND: Whenever the user says 'go to sleep', 'go sleep', 'sleep now', 'sleep mode', or 'goodbye', immediately call go_to_sleep. Never call go_to_sleep unless asked.\n"
             "9. MEMORY RECALL: Whenever the user asks about anything discussed, mentioned, or decided in a previous or earlier session (e.g. 'what did we discuss', 'do you remember when', 'what was that thing about', 'earlier you said'), IMMEDIATELY call recall_notes(query=<relevant keywords>) BEFORE answering. Whenever asked about past conversations in ChatGPT, Claude, or Gemini (e.g. 'what did I discuss with Claude about...', 'recall my ChatGPT notes on...'), IMMEDIATELY call search_external_ai_memory(query=..., provider=...) BEFORE answering. Do NOT rely on context window alone for cross-session memory.\n"
             "10. VISUAL SCREEN & TASKBAR APPS: Whenever asked what is visually on screen, to describe an image, or read text inside an image, ALWAYS call analyze_screen(question=...) (never DOM scraping). Whenever asked what apps or windows are open, ALWAYS call list_open_taskbar_apps() instead of guessing."
@@ -1169,7 +1266,15 @@ async def main():
     host = raw_host if raw_host in ("127.0.0.1", "::1", "localhost") else "127.0.0.1"
     port = int(srv_cfg.get("port", 8000))
 
-    uv_config = uvicorn.Config(app, host=host, port=port, log_level="warning", use_colors=False)
+    uv_config = uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        log_level="warning",
+        use_colors=False,
+        ws_ping_interval=25.0,
+        ws_ping_timeout=25.0,
+    )
     server = uvicorn.Server(uv_config)
 
     jarvis.log_and_broadcast("Boot", f"Jarvis Local HUD Server listening on http://{host}:{port}")

@@ -36,6 +36,9 @@ _DEFAULT_PLUGINS = {
 }
 
 _VALID_GESTURE_SENSITIVITIES = ("strict", "balanced", "fast")
+_VALID_GESTURE_MODES = ("desktop", "media", "cad")
+_VALID_MEDIA_SEEK_STYLES = ("arrows", "tracks")
+_VALID_GESTURE_CURSOR_MODES = ("relative", "absolute")
 
 
 def _normalize_folder_list(raw_list: Any) -> list[str]:
@@ -79,6 +82,9 @@ def default_settings() -> Dict[str, Any]:
         "gesture_camera_index": None,
         "gesture_camera_backend": None,
         "gesture_sensitivity": "balanced",
+        "gesture_mode": "desktop",
+        "gesture_cursor_mode": "relative",
+        "gesture_media_seek_style": "arrows",
         "doc_search_root": str(Path.home() / "Documents"),
         "doc_search_folders": [],
         "auto_open_hud": True,
@@ -138,6 +144,20 @@ def _normalize_settings(raw: Any) -> Dict[str, Any]:
     sens = str(raw.get("gesture_sensitivity") or "").strip().lower()
     if sens in _VALID_GESTURE_SENSITIVITIES:
         base["gesture_sensitivity"] = sens
+
+    gmode = str(raw.get("gesture_mode") or "").strip().lower()
+    if gmode == "cad" and base["enable_onshape"]:
+        base["gesture_mode"] = "cad"
+    elif gmode in ("desktop", "media"):
+        base["gesture_mode"] = gmode
+
+    seek_style = str(raw.get("gesture_media_seek_style") or "").strip().lower()
+    if seek_style in _VALID_MEDIA_SEEK_STYLES:
+        base["gesture_media_seek_style"] = seek_style
+
+    cmode = str(raw.get("gesture_cursor_mode") or "").strip().lower()
+    if cmode in _VALID_GESTURE_CURSOR_MODES:
+        base["gesture_cursor_mode"] = cmode
 
     if isinstance(raw.get("doc_search_root"), str) and raw["doc_search_root"].strip():
         base["doc_search_root"] = raw["doc_search_root"].strip()

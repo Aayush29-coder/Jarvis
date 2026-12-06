@@ -217,7 +217,11 @@ def get_telemetry_snapshot(jarvis: Any = None) -> Dict[str, Any]:
 
     gc = getattr(jarvis, "gesture_controller", None) if jarvis is not None else None
     gestures_active = bool(gc and getattr(gc, "active", False))
-    gesture_mode = str(getattr(gc, "mode", "off")) if gc else "off"
+    if gc is not None:
+        raw_gm = str(getattr(gc, "mode", "desktop") or "desktop").strip().lower()
+        gesture_mode = "desktop" if raw_gm in ("", "auto", "off") else raw_gm
+    else:
+        gesture_mode = "off"
 
     mcp_counts = _get_mcp_counts()
     turns_count = _get_memory_turn_count()

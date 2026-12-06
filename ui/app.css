@@ -1859,6 +1859,69 @@ select {
   background: var(--bg-hover);
 }
 
+.mod-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mod-pill {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 999px;
+  cursor: pointer;
+  line-height: 1.4;
+}
+
+.mod-pill:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.gesture-ref {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-elevated);
+  padding: 8px 12px;
+}
+
+.gesture-ref-summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.gesture-ref-summary:hover {
+  color: var(--text-primary);
+}
+
+.gesture-ref-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 8px;
+  font-size: 11.5px;
+}
+
+.gesture-ref-table th,
+.gesture-ref-table td {
+  text-align: left;
+  padding: 5px 6px;
+  border-top: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.gesture-ref-table th {
+  color: var(--text-muted);
+  font-weight: 600;
+  border-top: none;
+}
+
 .insp-logs-section {
   flex: 1;
   border-bottom: none;

@@ -62,7 +62,12 @@
         hdrs['X-Jarvis-Session-Token'] = tok;
       }
       nextOpts.headers = hdrs;
-      return fetch(url, nextOpts);
+      return fetch(url, nextOpts).then(function (resp) {
+        if (resp && !resp.ok && typeof addLogLine === 'function') {
+          addLogLine('HTTP', url + ' -> HTTP ' + resp.status);
+        }
+        return resp;
+      });
     });
   }
 
@@ -728,12 +733,19 @@
     qs('mMcp').className = 'mod-val ' + (mcpOn ? 'on' : 'off');
     if (mcpOn) active++;
 
-    var gestTxt = j.gestures_active
-      ? (j.gesture_mode && j.gesture_mode !== 'auto' && j.gesture_mode !== 'off' ? 'Active · ' + j.gesture_mode : 'Active')
-      : 'Off';
+    var gActive = Boolean(j.gestures_active);
+    var gmRaw = String(j.gesture_mode || 'desktop').toLowerCase();
+    var gmLbl = gmRaw === 'media' ? 'Media' : (gmRaw === 'cad' ? 'CAD' : 'Desktop');
+    var gestTxt = gActive ? ('Active · ' + gmLbl) : 'Off';
     qs('mGestures').textContent = gestTxt;
-    qs('mGestures').className = 'mod-val ' + (j.gestures_active ? 'on' : 'off');
-    if (j.gestures_active) active++;
+    qs('mGestures').className = 'mod-val ' + (gActive ? 'on' : 'off');
+    var mPill = qs('mGestureModePill');
+    if (mPill) {
+      mPill.classList.toggle('hidden', !gActive);
+      mPill.dataset.currentMode = gmRaw;
+      mPill.textContent = gmRaw === 'media' ? 'Switch Desktop' : 'Switch Media';
+    }
+    if (gActive) active++;
 
     qs('modCount').textContent = String(active);
 
@@ -1345,12 +1357,19 @@
     apiFetch('/api/hardware/microphones')
       .then(function (r) { return r.json(); })
       .then(function (res) {
-        if (!res || !res.ok) return;
+        if (!res || !res.ok) {
+          if (res && (res.error || res.detail)) {
+            addLogLine('Hardware', 'Microphones: ' + (res.error || res.detail));
+          }
+          return;
+        }
         detectedMicrophones = Array.isArray(res.microphones) ? res.microphones.slice() : [];
         var sel = overrideSelected !== undefined ? overrideSelected : (res.selected || '');
         populateMicSelect(detectedMicrophones, sel);
       })
-      .catch(function () {});
+      .catch(function (err) {
+        addLogLine('Hardware', 'Microphones request failed: ' + (err && err.message ? err.message : 'network error'));
+      });
   }
 
   function populateCameraSelect(cams, selectedName) {
@@ -1383,16 +1402,24 @@
     if (notice) notice.classList.toggle('hidden', detectedCameras.length > 0);
   }
 
-  function refreshHardwareCameras(overrideSelected) {
-    apiFetch('/api/hardware/cameras')
+  function refreshHardwareCameras(overrideSelected, forceRefresh) {
+    var url = forceRefresh ? '/api/hardware/cameras?refresh=1' : '/api/hardware/cameras';
+    apiFetch(url)
       .then(function (r) { return r.json(); })
       .then(function (res) {
-        if (!res || !res.ok) return;
+        if (!res || !res.ok) {
+          if (res && (res.error || res.detail)) {
+            addLogLine('Hardware', 'Cameras: ' + (res.error || res.detail));
+          }
+          return;
+        }
         var selObj = res.selected || {};
         var wantName = overrideSelected !== undefined ? overrideSelected : (selObj.name || '');
         populateCameraSelect(res.cameras || [], wantName);
       })
-      .catch(function () {});
+      .catch(function (err) {
+        addLogLine('Hardware', 'Cameras request failed: ' + (err && err.message ? err.message : 'network error'));
+      });
   }
 
   function renderDocFolders() {
@@ -1439,10 +1466,30 @@
     inp.value = '';
   }
 
+  function toggleGestureMode() {
+    var mPill = qs('mGestureModePill');
+    var cur = (mPill && mPill.dataset.currentMode) || 'desktop';
+    var nextMode = cur === 'media' ? 'desktop' : 'media';
+    return apiFetch('/api/gestures/mode', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: nextMode })
+    }).catch(function () {});
+  }
+
   function updateOnshapeVisibility() {
     var enabled = Boolean(qs('setEnableOnshape') && qs('setEnableOnshape').checked);
     var wrap = qs('onshapeKeysWrap');
     if (wrap) wrap.classList.toggle('hidden', !enabled);
+    var cadOpt = qs('optGestureModeCad');
+    if (cadOpt) {
+      cadOpt.hidden = !enabled;
+      cadOpt.disabled = !enabled;
+    }
+    var gModeSel = qs('setGestureMode');
+    if (!enabled && gModeSel && gModeSel.value === 'cad') {
+      gModeSel.value = 'desktop';
+    }
     var pCad = qs('plug_cad_api');
     if (pCad && pCad.checked !== enabled) {
       pCad.checked = enabled;
@@ -1543,14 +1590,24 @@
     populateMicSelect(detectedMicrophones, s.microphone_device_name || '');
 
     var gEnabled = Boolean(s.gestures_enabled);
-    if (qs('setGesturesEnabled')) qs('setGesturesEnabled').checked = gEnabled;
-    if (qs('setGestureSensitivity')) qs('setGestureSensitivity').value = s.gesture_sensitivity || 'balanced';
-    populateCameraSelect(detectedCameras, s.gesture_camera_name || '');
-
     var onshapeOn = Boolean(s.enable_onshape);
     if (qs('setEnableOnshape')) qs('setEnableOnshape').checked = onshapeOn;
     var wrap = qs('onshapeKeysWrap');
     if (wrap) wrap.classList.toggle('hidden', !onshapeOn);
+    var cadOpt = qs('optGestureModeCad');
+    if (cadOpt) {
+      cadOpt.hidden = !onshapeOn;
+      cadOpt.disabled = !onshapeOn;
+    }
+    if (qs('setGesturesEnabled')) qs('setGesturesEnabled').checked = gEnabled;
+    if (qs('setGestureSensitivity')) qs('setGestureSensitivity').value = s.gesture_sensitivity || 'balanced';
+    if (qs('setGestureMode')) {
+      var gm = String(s.gesture_mode || 'desktop').toLowerCase();
+      qs('setGestureMode').value = (gm === 'cad' && !onshapeOn) ? 'desktop' : (gm || 'desktop');
+    }
+    if (qs('setGestureCursorMode')) qs('setGestureCursorMode').value = s.gesture_cursor_mode || 'relative';
+    if (qs('setGestureSeekStyle')) qs('setGestureSeekStyle').value = s.gesture_media_seek_style || 'arrows';
+    populateCameraSelect(detectedCameras, s.gesture_camera_name || '');
 
     var gOk = Boolean(data && data.has_gemini_key);
     var goOk = Boolean(data && data.has_google_oauth);
@@ -1742,6 +1799,9 @@
       gesture_camera_index: matchedCam ? matchedCam.index : null,
       gesture_camera_backend: matchedCam ? matchedCam.backend : null,
       gesture_sensitivity: qs('setGestureSensitivity') ? (qs('setGestureSensitivity').value || 'balanced') : 'balanced',
+      gesture_mode: qs('setGestureMode') ? (qs('setGestureMode').value || 'desktop') : 'desktop',
+      gesture_cursor_mode: qs('setGestureCursorMode') ? (qs('setGestureCursorMode').value || 'relative') : 'relative',
+      gesture_media_seek_style: qs('setGestureSeekStyle') ? (qs('setGestureSeekStyle').value || 'arrows') : 'arrows',
       doc_search_root: qs('setDocRoot').value.trim(),
       doc_search_folders: docSearchFolders.slice(),
       enabled_plugins: collectPlugins(),
@@ -1768,11 +1828,15 @@
       .then(function (res) {
         if (res.ok) {
           applySettingsResponse(res);
-          setInlineMsg(
-            'saveMsg',
-            res.restart_required ? 'Saved (restart Jarvis to apply module changes).' : 'Settings saved.',
-            res.restart_required ? 'warn' : 'ok'
-          );
+          if (res.gesture_error) {
+            setInlineMsg('saveMsg', res.gesture_error, 'err');
+          } else {
+            setInlineMsg(
+              'saveMsg',
+              res.restart_required ? 'Saved (restart Jarvis to apply module changes).' : 'Settings saved.',
+              res.restart_required ? 'warn' : 'ok'
+            );
+          }
         } else {
           setInlineMsg('saveMsg', res.error || 'Failed to save settings.', 'err');
         }
@@ -1911,70 +1975,121 @@
   var bannerText = qs('bannerText');
   var ws = null;
   var backoff = 500;
-  var MAX_BACKOFF = 16000;
+  var MAX_BACKOFF = 5000;
   var reconnectTimer = null;
+  var wsPingTimer = null;
+  var wsAuthed = false;
+
+  function _clearWsPing() {
+    if (wsPingTimer) {
+      clearInterval(wsPingTimer);
+      wsPingTimer = null;
+    }
+  }
 
   function connect() {
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    _clearWsPing();
+    wsAuthed = false;
+
     if (ws) {
       ws.onclose = ws.onerror = null;
       try { ws.close(); } catch (e) {}
+      ws = null;
     }
-    var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(proto + '//' + location.host + '/ws/telemetry');
 
-    ws.onopen = function () {
-      if (_hudSessionToken) {
-        try {
-          ws.send(JSON.stringify({ type: 'auth', token: _hudSessionToken }));
-        } catch (e) {}
-      }
-      backoff = 500;
-      banner.classList.remove('visible');
-    };
+    resolveSessionToken().then(function (tok) {
+      var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      var sock = new WebSocket(proto + '//' + location.host + '/ws/telemetry');
+      ws = sock;
 
-    ws.onmessage = function (ev) {
-      try {
-        var msg = JSON.parse(ev.data);
-        if (msg.type === 'telemetry') {
-          applyTelemetry(msg.data);
-        } else if (msg.type === 'state') {
-          applyState(msg.state, msg.muted, currentOfflineMode);
-        } else if (msg.type === 'logs_init' && Array.isArray(msg.logs)) {
-          streamEl.innerHTML = '';
-          clearChatView();
-          msg.logs.slice(-60).forEach(function (line) {
-            processIncomingLog(line, true);
-          });
-        } else if (msg.type === 'log' && msg.line) {
-          processIncomingLog(msg.line, false);
-        } else if (msg.type === 'tool_event') {
-          addOrUpdateToolRow(msg.tool, msg.status, msg.duration_ms);
-        } else if (msg.type === 'local_reply' && msg.text) {
-          finalizeAssistantTurn('Local · Qwen', msg.text, false);
+      sock.onopen = function () {
+        if (tok) {
+          try {
+            sock.send(JSON.stringify({ type: 'auth', token: tok }));
+          } catch (e) {}
         }
-      } catch (e) {}
-    };
+        _clearWsPing();
+        wsPingTimer = setInterval(function () {
+          if (sock.readyState === 1 && wsAuthed) {
+            try {
+              sock.send(JSON.stringify({ type: 'ping' }));
+            } catch (e) {}
+          }
+        }, 20000);
+      };
 
-    ws.onerror = function () {
-      try { ws.close(); } catch (e) {}
-    };
+      sock.onmessage = function (ev) {
+        try {
+          var msg = JSON.parse(ev.data);
+          // Only clear reconnect backoff/banner once an authenticated frame arrives
+          if (!wsAuthed) {
+            wsAuthed = true;
+            backoff = 500;
+            banner.classList.remove('visible');
+          }
+          if (msg.type === 'pong') {
+            return;
+          } else if (msg.type === 'telemetry') {
+            applyTelemetry(msg.data);
+          } else if (msg.type === 'state') {
+            applyState(msg.state, msg.muted, currentOfflineMode);
+          } else if (msg.type === 'logs_init' && Array.isArray(msg.logs)) {
+            streamEl.innerHTML = '';
+            clearChatView();
+            msg.logs.slice(-60).forEach(function (line) {
+              processIncomingLog(line, true);
+            });
+          } else if (msg.type === 'log' && msg.line) {
+            processIncomingLog(msg.line, false);
+          } else if (msg.type === 'tool_event') {
+            addOrUpdateToolRow(msg.tool, msg.status, msg.duration_ms);
+          } else if (msg.type === 'local_reply' && msg.text) {
+            finalizeAssistantTurn('Local · Qwen', msg.text, false);
+          } else if (msg.type === 'gesture_mode_changed' && msg.mode) {
+            var newGm = String(msg.mode).toLowerCase();
+            var newLbl = newGm === 'media' ? 'Media' : (newGm === 'cad' ? 'CAD' : 'Desktop');
+            var mPillEv = qs('mGestureModePill');
+            if (mPillEv) {
+              mPillEv.dataset.currentMode = newGm;
+              mPillEv.textContent = newGm === 'media' ? 'Switch Desktop' : 'Switch Media';
+            }
+            if (qs('mGestures') && qs('mGestures').classList.contains('on')) {
+              qs('mGestures').textContent = 'Active · ' + newLbl;
+            }
+            if (qs('setGestureMode')) qs('setGestureMode').value = newGm;
+          }
+        } catch (e) {}
+      };
 
-    ws.onclose = function () {
-      banner.classList.add('visible');
-      bannerText.textContent = 'Backend offline — reconnecting in ' + (backoff / 1000).toFixed(1) + 's...';
-      if (!reconnectTimer) {
-        reconnectTimer = setTimeout(function () {
-          reconnectTimer = null;
-          backoff = Math.min(backoff * 1.6, MAX_BACKOFF);
-          connect();
-          loadSettingsState();
-        }, backoff);
-      }
-    };
+      sock.onerror = function () {
+        addLogLine('WebSocket', 'Connection error on /ws/telemetry');
+        try { sock.close(); } catch (e) {}
+      };
+
+      sock.onclose = function (ev) {
+        _clearWsPing();
+        wsAuthed = false;
+        var code = (ev && ev.code != null) ? ev.code : 1006;
+        var reason = (ev && ev.reason) ? (' ' + ev.reason) : '';
+        var waitSec = (backoff / 1000).toFixed(1);
+        addLogLine('WebSocket', 'Disconnected (code=' + code + reason + ') — retry in ' + waitSec + 's');
+        banner.classList.add('visible');
+        bannerText.textContent = 'Backend offline (WS ' + code + ') — reconnecting in ' + waitSec + 's...';
+        if (!reconnectTimer) {
+          var delay = backoff;
+          backoff = Math.min(backoff * 2, MAX_BACKOFF);
+          reconnectTimer = setTimeout(function () {
+            reconnectTimer = null;
+            connect();
+            loadSettingsState();
+          }, delay);
+        }
+      };
+    });
   }
 
   // ── CSP-Safe DOM Event Bindings ──────────────────────────────
@@ -2099,7 +2214,7 @@
     });
     onClick(qs('refreshCamerasBtn'), function () {
       var cur = qs('setGestureCamSelect') ? qs('setGestureCamSelect').value : undefined;
-      refreshHardwareCameras(cur);
+      refreshHardwareCameras(cur, true);
     });
     onClick(qs('addDocFolderBtn'), addDocFolder);
     var dfInp = qs('docFolderInput');
@@ -2125,6 +2240,7 @@
     onClick(qs('wizModeCloud'), function () { setWizMode('cloud'); });
     onClick(qs('wizModeLocal'), function () { setWizMode('local'); });
     onClick(qs('finishSetupBtn'), finishSetup);
+    onClick(qs('mGestureModePill'), toggleGestureMode);
     onClick(qs('modulesToggleRow'), toggleModules);
     onClick(qs('debugStreamToggleRow'), toggleDebugStream);
   }
@@ -2147,10 +2263,11 @@
     window.addEventListener('pywebviewready', function () {
       resolveSessionToken().then(function () {
         _bootStarted = true;
+        backoff = 500;
         connect();
         loadSettingsState();
       });
     }, { once: true });
-    setTimeout(bootHud, 500);
+    setTimeout(bootHud, 1800);
   }
 })();

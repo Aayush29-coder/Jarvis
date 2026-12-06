@@ -317,6 +317,51 @@ def create_app(jarvis) -> FastAPI:
         return gc.stop()
       return gc.start()
 
+    class GestureModePayload(BaseModel):
+        mode: str
+
+    @app.post("/api/gestures/mode", dependencies=[Depends(verify_hud_session)])
+    async def set_gesture_mode_route(payload: GestureModePayload):
+        from fastapi.responses import JSONResponse
+        from settings_store import load_settings, save_settings
+
+        req_mode = str(payload.mode or "").strip().lower()
+        settings = load_settings()
+        onshape_ok = bool(settings.get("enable_onshape", False))
+        if req_mode == "cad" and not onshape_ok:
+            return JSONResponse(
+                {"ok": False, "error": "CAD gesture mode requires Onshape integration enabled in Settings."},
+                status_code=400,
+            )
+        if req_mode not in ("desktop", "media", "cad"):
+            return JSONResponse(
+                {"ok": False, "error": f"Invalid gesture mode '{req_mode}'. Use 'desktop' or 'media'."},
+                status_code=400,
+            )
+
+        saved = save_settings({"gesture_mode": req_mode})
+        if isinstance(getattr(jarvis, "settings", None), dict):
+            jarvis.settings.update(saved)
+
+        gc = getattr(jarvis, "gesture_controller", None)
+        active = False
+        if gc is not None:
+            if hasattr(gc, "set_mode"):
+                gc.set_mode(req_mode, persist=False, broadcast=True)
+            else:
+                gc.mode = req_mode
+            active = bool(getattr(gc, "active", False))
+        elif hasattr(jarvis, "_broadcast_async"):
+            jarvis._broadcast_async({"type": "gesture_mode_changed", "mode": req_mode})
+
+        if hasattr(jarvis, "_broadcast_async"):
+            try:
+                snap = await asyncio.to_thread(get_telemetry_snapshot, jarvis)
+                jarvis._broadcast_async({"type": "telemetry", "data": snap})
+            except Exception:
+                pass
+        return {"ok": True, "mode": req_mode, "active": active}
+
     @app.post("/mute", dependencies=[Depends(verify_hud_session)])
     async def set_mute(payload: Optional[MutePayload] = None):
         if payload is None or payload.muted is None:
@@ -411,7 +456,27 @@ def create_app(jarvis) -> FastAPI:
                 if not load_settings().get("gestures_enabled", False):
                     return {"ok": False, "error": "Hand Gestures are off. Enable them in Settings -> Gestures & Camera."}
                 return {"ok": False, "error": "Gesture module not loaded"}
-            res = gc.stop() if gc.active else gc.start()
+            if gc.active:
+                res = gc.stop()
+            else:
+                res = await asyncio.to_thread(gc.start)
+                if isinstance(res, dict) and (res.get("error") or res.get("status") == "disabled"):
+                    from settings_store import save_settings
+                    save_settings({"gestures_enabled": False})
+                    if isinstance(getattr(jarvis, "settings", None), dict):
+                        jarvis.settings["gestures_enabled"] = False
+                    if hasattr(jarvis, "_broadcast_async"):
+                        try:
+                            snap = await asyncio.to_thread(get_telemetry_snapshot, jarvis)
+                            jarvis._broadcast_async({"type": "telemetry", "data": snap})
+                        except Exception:
+                            pass
+                    return {
+                        "ok": False,
+                        "action": act,
+                        "error": str(res.get("error") or res.get("message") or "Could not start camera."),
+                        "result": res,
+                    }
             return {"ok": True, "action": act, "result": res}
         if act == "wake_or_sleep":
             if getattr(jarvis, "offline_mode", False):
@@ -434,23 +499,50 @@ def create_app(jarvis) -> FastAPI:
         return {"ok": False, "error": f"Unknown HUD action: {act}"}
 
     @app.get("/api/hardware/cameras", dependencies=[Depends(verify_hud_session)])
-    async def api_hardware_cameras():
+    async def api_hardware_cameras(refresh: int = 0):
         from gestures import list_available_cameras, resolve_gesture_camera
         from settings_store import load_settings
 
         settings = load_settings()
-        cams = await asyncio.to_thread(list_available_cameras)
-        resolved = await asyncio.to_thread(resolve_gesture_camera, settings=settings)
-        return {
-            "ok": True,
-            "cameras": cams,
-            "selected": {
-                "name": settings.get("gesture_camera_name", ""),
-                "index": settings.get("gesture_camera_index"),
-                "backend": settings.get("gesture_camera_backend"),
-            },
-            "resolved": resolved,
-        }
+        force = bool(refresh)
+
+        def _query():
+            cams = list_available_cameras(force_refresh=force)
+            resolved = resolve_gesture_camera(settings=settings, cameras=cams)
+            return cams, resolved
+
+        try:
+            cams, resolved = await asyncio.wait_for(asyncio.to_thread(_query), timeout=4.0)
+            return {
+                "ok": True,
+                "cameras": cams,
+                "selected": {
+                    "name": settings.get("gesture_camera_name", ""),
+                    "index": settings.get("gesture_camera_index"),
+                    "backend": settings.get("gesture_camera_backend"),
+                },
+                "resolved": resolved,
+            }
+        except asyncio.TimeoutError:
+            return {
+                "ok": False,
+                "cameras": [],
+                "selected": {
+                    "name": settings.get("gesture_camera_name", ""),
+                    "index": settings.get("gesture_camera_index"),
+                    "backend": settings.get("gesture_camera_backend"),
+                },
+                "resolved": None,
+                "error": "Camera enumeration timed out after 4s.",
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "cameras": [],
+                "selected": {},
+                "resolved": None,
+                "error": str(exc),
+            }
 
     @app.get("/api/hardware/microphones", dependencies=[Depends(verify_hud_session)])
     async def api_hardware_microphones():
@@ -458,12 +550,27 @@ def create_app(jarvis) -> FastAPI:
         from voice_offline import list_input_microphones
 
         settings = load_settings()
-        mics = await asyncio.to_thread(list_input_microphones)
-        return {
-            "ok": True,
-            "microphones": mics,
-            "selected": settings.get("microphone_device_name", ""),
-        }
+        try:
+            mics = await asyncio.wait_for(asyncio.to_thread(list_input_microphones), timeout=4.0)
+            return {
+                "ok": True,
+                "microphones": mics,
+                "selected": settings.get("microphone_device_name", ""),
+            }
+        except asyncio.TimeoutError:
+            return {
+                "ok": False,
+                "microphones": [],
+                "selected": settings.get("microphone_device_name", ""),
+                "error": "Microphone enumeration timed out after 4s.",
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "microphones": [],
+                "selected": settings.get("microphone_device_name", ""),
+                "error": str(exc),
+            }
 
     @app.get("/api/ollama/models", dependencies=[Depends(verify_hud_session)])
     async def api_ollama_models():
@@ -471,7 +578,15 @@ def create_app(jarvis) -> FastAPI:
         from settings_store import load_settings
 
         settings = load_settings()
-        res = await asyncio.to_thread(list_ollama_models, timeout=2.0, config=getattr(jarvis, "config", None))
+        try:
+            res = await asyncio.wait_for(
+                asyncio.to_thread(list_ollama_models, timeout=2.0, config=getattr(jarvis, "config", None)),
+                timeout=4.0,
+            )
+        except asyncio.TimeoutError:
+            res = {"ok": False, "installed": False, "models": [], "model_names": [], "error": "Ollama check timed out."}
+        except Exception as exc:
+            res = {"ok": False, "installed": False, "models": [], "model_names": [], "error": str(exc)}
         return {
             **res,
             "selected": settings.get("local_model") or settings.get("ollama_model") or "qwen3.5:4b",
@@ -484,9 +599,13 @@ def create_app(jarvis) -> FastAPI:
         from settings_store import load_settings, needs_first_run_setup
 
         settings = load_settings()
-        ollama_info = await asyncio.to_thread(
-            list_ollama_models, timeout=0.8, config=getattr(jarvis, "config", None)
-        )
+        try:
+            ollama_info = await asyncio.wait_for(
+                asyncio.to_thread(list_ollama_models, timeout=0.8, config=getattr(jarvis, "config", None)),
+                timeout=2.5,
+            )
+        except Exception:
+            ollama_info = {"installed": False, "models": [], "model_names": []}
         installed_models = list(ollama_info.get("model_names") or [])
 
         offline_voices = ["alba", "marius", "javert", "jean", "fantine", "cosette", "eponine", "azelma"]
@@ -579,6 +698,9 @@ def create_app(jarvis) -> FastAPI:
                 "gesture_camera_index",
                 "gesture_camera_backend",
                 "gesture_sensitivity",
+                "gesture_mode",
+                "gesture_cursor_mode",
+                "gesture_media_seek_style",
                 "doc_search_root",
                 "doc_search_folders",
                 "auto_open_hud",
@@ -593,12 +715,16 @@ def create_app(jarvis) -> FastAPI:
                 or saved.get("doc_search_root") != prev.get("doc_search_root")
                 or saved.get("doc_search_folders") != prev.get("doc_search_folders")
             )
+            gesture_error = None
             if hasattr(jarvis, "reload_runtime_settings"):
-                jarvis.reload_runtime_settings()
+                await asyncio.to_thread(jarvis.reload_runtime_settings)
+                saved = load_settings()
+                gesture_error = getattr(jarvis, "last_gesture_error", None)
 
             return {
                 "ok": True,
                 "restart_required": restart_required,
+                "gesture_error": gesture_error,
                 "needs_setup": needs_first_run_setup(),
                 "settings": saved,
                 "has_gemini_key": has_secret("gemini_api_key"),
@@ -973,9 +1099,26 @@ def create_app(jarvis) -> FastAPI:
         try:
             await ws.send_json({"type": "logs_init", "logs": list(jarvis.recent_logs)})
             while True:
-                snap = await asyncio.to_thread(get_telemetry_snapshot, jarvis)
-                await ws.send_json({"type": "telemetry", "data": snap})
-                await asyncio.sleep(1.0)
+                try:
+                    snap = await asyncio.wait_for(
+                        asyncio.to_thread(get_telemetry_snapshot, jarvis),
+                        timeout=2.5,
+                    )
+                    await ws.send_json({"type": "telemetry", "data": snap})
+                except asyncio.TimeoutError:
+                    pass
+
+                # Drain client keepalive pings during the 1s cadence without stalling sends
+                try:
+                    raw_msg = await asyncio.wait_for(ws.receive_text(), timeout=1.0)
+                    try:
+                        parsed = json.loads(raw_msg)
+                        if isinstance(parsed, dict) and parsed.get("type") == "ping":
+                            await ws.send_json({"type": "pong"})
+                    except Exception:
+                        pass
+                except asyncio.TimeoutError:
+                    pass
         except WebSocketDisconnect:
             pass
         except Exception:
