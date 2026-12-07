@@ -1,23 +1,16 @@
-import asyncio
-from collections import deque
-from datetime import datetime
-from enum import IntEnum
-import importlib
-import inspect
-import json
+import multiprocessing
 import os
 from pathlib import Path
-import queue
-import re
-import secrets
 import sys
-import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Set, get_args, get_origin
+import traceback
 
 BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
+
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
 
 try:
     import ctypes as _ctypes
@@ -30,6 +23,36 @@ try:
             pass
 except Exception:
     pass
+
+if __name__ == "__main__" and "--hud" in sys.argv and "--backend" not in sys.argv:
+    try:
+        import hud
+        hud.main()
+    except Exception:
+        try:
+            from paths import DATA_DIR
+            from secrets_manager import redact_secrets
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            with open(DATA_DIR / "hud_error.log", "a", encoding="utf-8") as f:
+                f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] HUD fatal crash:\n")
+                f.write(redact_secrets(traceback.format_exc()))
+        except Exception:
+            pass
+        sys.exit(1)
+    sys.exit(0)
+
+import asyncio
+from collections import deque
+from datetime import datetime
+from enum import IntEnum
+import importlib
+import inspect
+import json
+import queue
+import re
+import secrets
+import threading
+from typing import Any, Callable, Dict, List, Optional, Set, get_args, get_origin
 
 if sys.stdout is None or sys.stderr is None:
     from paths import LOG_DIR as _LOG_DIR
@@ -1255,6 +1278,114 @@ def get_hud_launch_cmd() -> List[str]:
     return [sys.executable, str(APP_DIR / "hud.py")]
 
 
+def build_uvicorn_config(app, host: str, port: int) -> uvicorn.Config:
+    """Build headless Uvicorn config safe for frozen pythonw/console=False executables."""
+    return uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        log_level="warning",
+        log_config=None,
+        use_colors=False,
+        timeout_graceful_shutdown=2.0,
+        ws_ping_interval=25.0,
+        ws_ping_timeout=25.0,
+    )
+
+
+def request_graceful_shutdown(
+    jarvis: Any,
+    server: Any,
+    *,
+    exit_watchdog_sec: float = 5.0,
+    force_exit_fn: Callable[[int], Any] = os._exit,
+) -> threading.Timer:
+    """Ask Uvicorn + Jarvis background subsystems to stop and arm a 5s hard-exit watchdog."""
+    try:
+        jarvis.log_and_broadcast("Boot", "HUD closed — shutting down Jarvis backend...")
+    except Exception:
+        pass
+
+    if server is not None:
+        server.should_exit = True
+
+    sleep_ev = getattr(jarvis, "sleep_event", None)
+    if sleep_ev is not None:
+        try:
+            loop = getattr(jarvis, "loop", None)
+            if loop is not None and loop.is_running():
+                loop.call_soon_threadsafe(sleep_ev.set)
+            else:
+                sleep_ev.set()
+        except Exception:
+            pass
+
+    try:
+        jarvis.stop_speaking()
+    except Exception:
+        pass
+
+    speaker = getattr(jarvis, "speaker", None)
+    if speaker is not None and hasattr(speaker, "_stop"):
+        try:
+            speaker._stop.set()
+            speaker.flush()
+        except Exception:
+            pass
+
+    gc = getattr(jarvis, "gesture_controller", None)
+    if gc is not None and hasattr(gc, "stop"):
+        try:
+            gc.stop()
+        except Exception:
+            pass
+
+    def _watchdog_exit() -> None:
+        force_exit_fn(0)
+
+    timer = threading.Timer(float(exit_watchdog_sec), _watchdog_exit)
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+async def watch_hud_process(
+    proc: Any,
+    on_exit: Callable[[], Any],
+    *,
+    poll_interval: float = 0.3,
+    is_frozen: Optional[bool] = None,
+) -> bool:
+    """In frozen builds, trigger backend shutdown as soon as the spawned HUD exits."""
+    frozen = getattr(sys, "frozen", False) if is_frozen is None else bool(is_frozen)
+    if not frozen or proc is None:
+        return False
+
+    while True:
+        if proc.poll() is not None:
+            on_exit()
+            return True
+        await asyncio.sleep(float(poll_interval))
+
+
+def should_auto_open_hud(
+    settings: Dict[str, Any],
+    config: Dict[str, Any],
+    srv_cfg: Dict[str, Any],
+    argv: Optional[List[str]] = None,
+) -> bool:
+    """Never spawn a duplicate HUD when started explicitly as a headless --backend child."""
+    args = sys.argv if argv is None else argv
+    if "--backend" in args:
+        return False
+    return bool(
+        settings.get(
+            "auto_open_hud",
+            srv_cfg.get("auto_open_hud", config.get("auto_open_hud", True)),
+        )
+    )
+
+
 async def main():
     jarvis = JarvisCore()
     jarvis.loop = asyncio.get_running_loop()
@@ -1272,23 +1403,12 @@ async def main():
     host = "127.0.0.1" if raw_host not in ("127.0.0.1", "localhost") else raw_host
     port = int(srv_cfg.get("port", 8000))
 
-    uv_config = uvicorn.Config(
-        app,
-        host=host,
-        port=port,
-        log_level="warning",
-        use_colors=False,
-        ws_ping_interval=25.0,
-        ws_ping_timeout=25.0,
-    )
+    uv_config = build_uvicorn_config(app, host=host, port=port)
     server = uvicorn.Server(uv_config)
 
     jarvis.log_and_broadcast("Boot", f"Jarvis Local HUD Server listening on http://{host}:{port}")
 
-    auto_open_hud = jarvis.settings.get(
-        "auto_open_hud",
-        srv_cfg.get("auto_open_hud", jarvis.config.get("auto_open_hud", True)),
-    )
+    auto_open_hud = should_auto_open_hud(jarvis.settings, jarvis.config, srv_cfg)
     if auto_open_hud:
         existing_hud = getattr(jarvis, "hud_proc", None)
         if existing_hud is None or existing_hud.poll() is not None:
@@ -1297,6 +1417,7 @@ async def main():
             hud_cwd = str(Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else APP_DIR)
             hud_env = dict(os.environ)
             hud_env["JARVIS_SESSION_TOKEN"] = jarvis.hud_session_token
+            hud_env["JARVIS_BACKEND_MANAGED"] = "1"
             jarvis.hud_proc = subprocess.Popen(
                 get_hud_launch_cmd(),
                 cwd=hud_cwd,
@@ -1311,6 +1432,16 @@ async def main():
     ]
     if jarvis.settings.get("enabled_plugins", {}).get("wake_word", True):
         background_tasks.append(asyncio.create_task(start_audio_gate(jarvis)))
+    if getattr(sys, "frozen", False) and getattr(jarvis, "hud_proc", None) is not None:
+        background_tasks.append(
+            asyncio.create_task(
+                watch_hud_process(
+                    jarvis.hud_proc,
+                    lambda: request_graceful_shutdown(jarvis, server),
+                    poll_interval=0.3,
+                )
+            )
+        )
 
     try:
         await server.serve()
@@ -1321,27 +1452,6 @@ async def main():
 
 
 if __name__ == "__main__":
-    import multiprocessing
-    import traceback
-
-    multiprocessing.freeze_support()
-
-    if "--hud" in sys.argv:
-        try:
-            import hud
-            hud.main()
-        except Exception:
-            try:
-                from paths import DATA_DIR
-                from secrets_manager import redact_secrets
-                DATA_DIR.mkdir(parents=True, exist_ok=True)
-                with open(DATA_DIR / "crash.log", "a", encoding="utf-8") as f:
-                    f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] HUD fatal crash:\n")
-                    f.write(redact_secrets(traceback.format_exc()))
-            except Exception:
-                pass
-        sys.exit(0)
-
     try:
         asyncio.run(main())
     except Exception:

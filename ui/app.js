@@ -34,9 +34,17 @@
   var _hudSessionToken = '';
   var _tokenPromise = null;
 
+  function _hasPywebviewTokenBridge() {
+    return Boolean(
+      window.pywebview &&
+      window.pywebview.api &&
+      typeof window.pywebview.api.get_session_token === 'function'
+    );
+  }
+
   function resolveSessionToken() {
     if (_hudSessionToken) return Promise.resolve(_hudSessionToken);
-    if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.get_session_token === 'function') {
+    if (_hasPywebviewTokenBridge()) {
       if (!_tokenPromise) {
         _tokenPromise = Promise.resolve(window.pywebview.api.get_session_token())
           .then(function (tok) {
@@ -51,7 +59,38 @@
       }
       return _tokenPromise;
     }
-    return Promise.resolve(_hudSessionToken);
+    if (!_tokenPromise) {
+      _tokenPromise = new Promise(function (resolve) {
+        var settled = false;
+        var pollTimer = null;
+        var maxTimer = null;
+        function finish() {
+          if (settled) return;
+          settled = true;
+          if (pollTimer) clearInterval(pollTimer);
+          if (maxTimer) clearTimeout(maxTimer);
+          window.removeEventListener('pywebviewready', onReady);
+          _tokenPromise = null;
+          if (_hasPywebviewTokenBridge()) {
+            Promise.resolve(window.pywebview.api.get_session_token())
+              .then(function (tok) {
+                _hudSessionToken = String(tok || '').trim();
+                resolve(_hudSessionToken);
+              })
+              .catch(function () { resolve(_hudSessionToken); });
+          } else {
+            resolve(_hudSessionToken);
+          }
+        }
+        function onReady() { finish(); }
+        window.addEventListener('pywebviewready', onReady, { once: true });
+        pollTimer = setInterval(function () {
+          if (_hasPywebviewTokenBridge()) finish();
+        }, 50);
+        maxTimer = setTimeout(finish, 15000);
+      });
+    }
+    return _tokenPromise;
   }
 
   function apiFetch(url, opts) {
@@ -1651,11 +1690,37 @@
     }
   }
 
+  var STARTUP_GRACE_MS = 15000;
+  var _startupStartMs = Date.now();
+  var _hasConnectedOnce = false;
+  var _settingsLoadedOnce = false;
+  var _settingsRetryTimer = null;
+
+  function isInStartupGrace() {
+    return !_hasConnectedOnce && (Date.now() - _startupStartMs) < STARTUP_GRACE_MS;
+  }
+
   function loadSettingsState() {
-    apiFetch('/api/settings')
-      .then(function (r) { return r.json(); })
-      .then(applySettingsResponse)
-      .catch(function () {});
+    if (_settingsRetryTimer) {
+      clearTimeout(_settingsRetryTimer);
+      _settingsRetryTimer = null;
+    }
+    return apiFetch('/api/settings')
+      .then(function (r) {
+        if (!r || !r.ok) {
+          throw new Error('HTTP ' + (r ? r.status : 'error'));
+        }
+        return r.json();
+      })
+      .then(function (data) {
+        _settingsLoadedOnce = true;
+        applySettingsResponse(data);
+      })
+      .catch(function () {
+        if (!_settingsLoadedOnce && (Date.now() - _startupStartMs) < STARTUP_GRACE_MS) {
+          _settingsRetryTimer = setTimeout(loadSettingsState, 500);
+        }
+      });
   }
 
   function clearKey(kind, msgId) {
@@ -2028,6 +2093,7 @@
           // Only clear reconnect backoff/banner once an authenticated frame arrives
           if (!wsAuthed) {
             wsAuthed = true;
+            _hasConnectedOnce = true;
             backoff = 500;
             banner.classList.remove('visible');
           }
@@ -2066,26 +2132,37 @@
       };
 
       sock.onerror = function () {
-        addLogLine('WebSocket', 'Connection error on /ws/telemetry');
+        if (!isInStartupGrace()) {
+          addLogLine('WebSocket', 'Connection error on /ws/telemetry');
+        }
         try { sock.close(); } catch (e) {}
       };
 
       sock.onclose = function (ev) {
         _clearWsPing();
         wsAuthed = false;
+        var inGrace = isInStartupGrace();
         var code = (ev && ev.code != null) ? ev.code : 1006;
         var reason = (ev && ev.reason) ? (' ' + ev.reason) : '';
         var waitSec = (backoff / 1000).toFixed(1);
-        addLogLine('WebSocket', 'Disconnected (code=' + code + reason + ') — retry in ' + waitSec + 's');
-        banner.classList.add('visible');
-        bannerText.textContent = 'Backend offline (WS ' + code + ') — reconnecting in ' + waitSec + 's...';
+        if (inGrace) {
+          banner.classList.remove('visible');
+        } else {
+          addLogLine('WebSocket', 'Disconnected (code=' + code + reason + ') — retry in ' + waitSec + 's');
+          banner.classList.add('visible');
+          bannerText.textContent = 'Backend offline (WS ' + code + ') — reconnecting in ' + waitSec + 's...';
+        }
         if (!reconnectTimer) {
-          var delay = backoff;
-          backoff = Math.min(backoff * 2, MAX_BACKOFF);
+          var delay = inGrace ? 500 : backoff;
+          if (!inGrace) {
+            backoff = Math.min(backoff * 2, MAX_BACKOFF);
+          }
           reconnectTimer = setTimeout(function () {
             reconnectTimer = null;
             connect();
-            loadSettingsState();
+            if (!_settingsLoadedOnce || !inGrace) {
+              loadSettingsState();
+            }
           }, delay);
         }
       };
@@ -2257,17 +2334,5 @@
     });
   }
 
-  if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.get_session_token === 'function') {
-    bootHud();
-  } else {
-    window.addEventListener('pywebviewready', function () {
-      resolveSessionToken().then(function () {
-        _bootStarted = true;
-        backoff = 500;
-        connect();
-        loadSettingsState();
-      });
-    }, { once: true });
-    setTimeout(bootHud, 1800);
-  }
+  resolveSessionToken().then(bootHud);
 })();

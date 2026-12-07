@@ -6,33 +6,40 @@ and persists window geometry in DATA_DIR / "window_state.json".
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 from ctypes import wintypes
 import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import subprocess
 import sys
 import threading
 import time
 import traceback
 from typing import Any, Dict, List, Optional
-import urllib.request
 
 import webview
 
 from paths import APP_DIR, DATA_DIR, LOG_DIR
 
 if sys.stdout is None or sys.stderr is None:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
     _hud_log = open(LOG_DIR / "hud_boot.log", "a", encoding="utf-8", buffering=1)
     if sys.stdout is None:
         sys.stdout = _hud_log
     if sys.stderr is None:
         sys.stderr = _hud_log
 
+SERVER_HOST = "127.0.0.1"
+SERVER_PORT = 8000
+SERVER_ROOT_URL = f"http://{SERVER_HOST}:{SERVER_PORT}/"
 SERVER_HUD_URL = "http://127.0.0.1:8000/hud"
 CREATE_NO_WINDOW = 0x08000000
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+JobObjectExtendedLimitInformation = 9
 
 DEFAULT_WIDTH = 1280
 DEFAULT_HEIGHT = 800
@@ -45,32 +52,29 @@ COMPACT_MIN_HEIGHT = 500
 
 _STATE_LOCK = threading.Lock()
 
-# Minimal offline splash shown while auto-launching the backend
+# Minimal offline splash shown while the backend boots (Python drives window.load_url once TCP opens)
 _OFFLINE_HTML = """<!DOCTYPE html>
 <html>
 <head><meta charset="UTF-8"/>
 <style>
-  body{margin:0;height:100vh;background:#131417;color:#8B929E;
+  body{margin:0;height:100vh;padding:24px;box-sizing:border-box;background:#131417;color:#8B929E;
   font-family:"Segoe UI Variable Text","Segoe UI",Inter,system-ui,sans-serif;
-  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;}
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;}
   .dot{width:8px;height:8px;border-radius:50%;background:#5E6AD2;
   animation:blink 1.2s ease infinite alternate;}
+  .dot.error{background:#F87171;animation:none;}
   @keyframes blink{from{opacity:.35}to{opacity:1}}
   .title{font-size:14px;font-weight:600;color:#ECEEF2;letter-spacing:-0.01em;}
   .sub{font-size:12px;color:#8B929E;}
+  .err{display:none;max-width:560px;margin-top:6px;padding:10px 12px;border-radius:8px;
+  border:1px solid rgba(248,113,113,.35);background:rgba(248,113,113,.08);color:#FCA5A5;
+  font-size:12px;line-height:1.45;word-break:break-word;}
 </style></head>
 <body>
-  <div class="dot"></div>
+  <div class="dot" id="dot"></div>
   <div class="title">Jarvis</div>
-  <div class="sub" id="msg">Starting local service...</div>
-  <script>
-    var t=0;
-    function poll(){
-      fetch('/hud').then(function(r){if(r.ok)location.replace('/hud');else retry()}).catch(retry);
-    }
-    function retry(){t=Math.min(t+200,2000);setTimeout(poll,t);}
-    poll();
-  </script>
+  <div class="sub" id="msg">Starting Jarvis...</div>
+  <div class="err" id="err"></div>
 </body></html>"""
 
 
@@ -430,12 +434,196 @@ class HudApi:
             pass
 
 
-def _probe_hud(timeout: float = 0.6) -> bool:
+def _resolve_data_dir() -> Path:
+    override = os.environ.get("JARVIS_DATA_DIR", "").strip()
+    if override:
+        return Path(override)
+    import paths
+    return Path(paths.DATA_DIR)
+
+
+def _log_hud_error(tb_text: str, label: str = "HUD error") -> None:
+    """Append redacted traceback to DATA_DIR / 'hud_error.log' (and 'crash.log')."""
     try:
-        with urllib.request.urlopen(SERVER_HUD_URL, timeout=timeout) as r:
-            return r.status == 200
+        from secrets_manager import redact_secrets
+
+        redacted = redact_secrets(tb_text)
     except Exception:
+        redacted = tb_text
+    try:
+        data_dir = _resolve_data_dir()
+        data_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        entry = f"\n[{stamp}] {label}:\n{redacted}"
+        if not entry.endswith("\n"):
+            entry += "\n"
+        for fname in ("hud_error.log", "crash.log"):
+            with open(data_dir / fname, "a", encoding="utf-8") as f:
+                f.write(entry)
+    except Exception:
+        pass
+
+
+def _show_splash_error(win: Any, message: str) -> None:
+    """Display an explicit startup failure on the splash screen instead of hanging."""
+    if win is None:
+        return
+    try:
+        msg_json = json.dumps(str(message))
+        js = (
+            "(function(){"
+            "var d=document.getElementById('dot');"
+            "if(d){d.className='dot error';}"
+            "var m=document.getElementById('msg');"
+            "if(m){m.textContent='Startup failed';}"
+            "var e=document.getElementById('err');"
+            f"if(e){{e.textContent={msg_json};e.style.display='block';}}"
+            "})();"
+        )
+        win.evaluate_js(js)
+    except Exception:
+        pass
+
+
+def _probe_tcp_port(host: str = SERVER_HOST, port: int = SERVER_PORT, timeout: float = 0.2) -> bool:
+    """Fast non-blocking TCP accept check against the local backend port."""
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
         return False
+
+
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
+        ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
+        ("LimitFlags", wintypes.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", wintypes.DWORD),
+        ("SchedulingClass", wintypes.DWORD),
+    ]
+
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+def _create_kill_on_close_job() -> Optional[int]:
+    """Create a Win32 Job Object that kills all assigned child processes when closed."""
+    if sys.platform != "win32":
+        return None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        h_job = kernel32.CreateJobObjectW(None, None)
+        if not h_job:
+            return None
+
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = kernel32.SetInformationJobObject(
+            h_job,
+            JobObjectExtendedLimitInformation,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok:
+            kernel32.CloseHandle(h_job)
+            return None
+        return int(h_job)
+    except Exception as exc:
+        _log_hud_error(f"Win32 Job Object creation failed: {exc}\n", label="Job Object warning")
+        return None
+
+
+def _assign_process_to_job(job_handle: Optional[int], proc: subprocess.Popen) -> bool:
+    """Attach a spawned Popen process handle to the Win32 Kill-On-Close Job Object."""
+    if sys.platform != "win32" or not job_handle or proc is None:
+        return False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        proc_handle = getattr(proc, "_handle", None)
+        if not proc_handle:
+            return False
+        return bool(kernel32.AssignProcessToJobObject(wintypes.HANDLE(job_handle), wintypes.HANDLE(int(proc_handle))))
+    except Exception as exc:
+        _log_hud_error(f"Win32 Job Object assignment failed: {exc}\n", label="Job Object warning")
+        return False
+
+
+def _wait_for_backend_ready(
+    proc: Optional[subprocess.Popen],
+    host: str = SERVER_HOST,
+    port: int = SERVER_PORT,
+    timeout_sec: float = 15.0,
+    poll_interval: float = 0.1,
+) -> bool:
+    """Poll 127.0.0.1:<port> via raw TCP socket up to timeout_sec, aborting early if child exits."""
+    deadline = time.monotonic() + float(timeout_sec)
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return _probe_tcp_port(host=host, port=port, timeout=0.08)
+        if _probe_tcp_port(host=host, port=port, timeout=0.2):
+            return True
+        time.sleep(float(poll_interval))
+    return _probe_tcp_port(host=host, port=port, timeout=0.2)
+
+
+def _terminate_proc_and_job(proc: Optional[subprocess.Popen], job_handle: Optional[int]) -> None:
+    """Explicitly terminate/kill child backend process and close Win32 Job Object handle."""
+    if proc is not None:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    if sys.platform == "win32" and job_handle:
+        try:
+            ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(job_handle))
+        except Exception:
+            pass
 
 
 def _get_python_exe() -> str:
@@ -444,36 +632,108 @@ def _get_python_exe() -> str:
     return str(py) if py.exists() else str(exe)
 
 
+def _build_backend_launch_spec() -> tuple[List[str], str]:
+    """Return command and working directory for launching the headless Jarvis backend."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--backend"], str(Path(sys.executable).resolve().parent)
+    return [_get_python_exe(), "-u", str(APP_DIR / "main.py"), "--backend"], str(APP_DIR)
+
+
+def _run_startup_worker(
+    win: Any,
+    session_token: str,
+    *,
+    backend_managed: bool = False,
+    set_proc_cb: Optional[Any] = None,
+    host: str = SERVER_HOST,
+    port: int = SERVER_PORT,
+    timeout_sec: float = 15.0,
+    poll_interval: float = 0.1,
+) -> bool:
+    """Spawn backend if needed, wait on local TCP port, and transition splash via win.load_url."""
+    proc: Optional[subprocess.Popen] = None
+    try:
+        if not _probe_tcp_port(host=host, port=port, timeout=0.2):
+            if not backend_managed:
+                backend_cmd, backend_cwd = _build_backend_launch_spec()
+                backend_env = dict(os.environ)
+                if session_token:
+                    backend_env["JARVIS_SESSION_TOKEN"] = session_token
+                job_handle = _create_kill_on_close_job()
+                proc = subprocess.Popen(
+                    backend_cmd,
+                    cwd=backend_cwd,
+                    env=backend_env,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                _assign_process_to_job(job_handle, proc)
+                if set_proc_cb is not None:
+                    set_proc_cb(proc, job_handle)
+
+            ready = _wait_for_backend_ready(
+                proc,
+                host=host,
+                port=port,
+                timeout_sec=timeout_sec,
+                poll_interval=poll_interval,
+            )
+            if not ready:
+                if proc is not None and proc.poll() is not None:
+                    msg = f"Jarvis backend exited early (code {proc.returncode}). See hud_error.log."
+                else:
+                    msg = f"Timed out waiting for Jarvis backend on {host}:{port}. See hud_error.log."
+                _log_hud_error(msg + "\n", label="HUD startup timeout")
+                _show_splash_error(win, msg)
+                return False
+
+        if win is not None:
+            win.load_url(f"http://{host}:{int(port)}/")
+        return True
+    except Exception as exc:
+        _log_hud_error(traceback.format_exc(), label="HUD startup worker crash")
+        _show_splash_error(win, f"Startup failed: {exc}")
+        return False
+
+
 def main() -> None:
-    core_proc = None
-    # Pop immediately so child/grandchild processes never inherit the HUD session token
+    core_proc: Optional[subprocess.Popen] = None
+    job_handle: Optional[int] = None
+    cleaned_up = False
+    cleanup_lock = threading.Lock()
+
+    def _register_backend(proc: Optional[subprocess.Popen], jh: Optional[int]) -> None:
+        nonlocal core_proc, job_handle, cleaned_up
+        with cleanup_lock:
+            if cleaned_up:
+                _terminate_proc_and_job(proc, jh)
+                return
+            core_proc = proc
+            job_handle = jh
+
+    def _cleanup_backend() -> None:
+        nonlocal cleaned_up, core_proc, job_handle
+        with cleanup_lock:
+            if cleaned_up:
+                return
+            cleaned_up = True
+            proc = core_proc
+            jh = job_handle
+            core_proc = None
+            job_handle = None
+        _terminate_proc_and_job(proc, jh)
+
+    atexit.register(_cleanup_backend)
+
+    # Pop immediately so child/grandchild processes never inherit HUD startup env vars
     session_token = (
         os.environ.pop("JARVIS_SESSION_TOKEN", "").strip()
         or os.environ.pop("JARVIS_HUD_TOKEN", "").strip()
     )
+    backend_managed = os.environ.pop("JARVIS_BACKEND_MANAGED", "").strip() == "1"
     try:
-        if not _probe_hud():
-            if not session_token:
-                session_token = secrets.token_urlsafe(32)
-            if getattr(sys, "frozen", False):
-                backend_cmd = [sys.executable]
-                backend_cwd = str(Path(sys.executable).resolve().parent)
-            else:
-                backend_cmd = [_get_python_exe(), "-u", str(APP_DIR / "main.py")]
-                backend_cwd = str(APP_DIR)
-            backend_env = dict(os.environ)
-            backend_env["JARVIS_SESSION_TOKEN"] = session_token
-            core_proc = subprocess.Popen(
-                backend_cmd,
-                cwd=backend_cwd,
-                env=backend_env,
-                creationflags=CREATE_NO_WINDOW,
-            )
-            deadline = time.monotonic() + 10.0
-            while time.monotonic() < deadline:
-                if _probe_hud():
-                    break
-                time.sleep(0.25)
+        already_ready = _probe_tcp_port(timeout=0.2)
+        if not already_ready and not session_token:
+            session_token = secrets.token_urlsafe(32)
 
         screens = list(webview.screens) if webview.screens else []
         geom = load_window_state(screens=screens)
@@ -495,8 +755,8 @@ def main() -> None:
             "js_api": api,
         }
 
-        if _probe_hud():
-            win = webview.create_window(url=SERVER_HUD_URL, **common_kwargs)
+        if already_ready:
+            win = webview.create_window(url=SERVER_ROOT_URL, **common_kwargs)
         else:
             win = webview.create_window(html=_OFFLINE_HTML, **common_kwargs)
 
@@ -509,19 +769,23 @@ def main() -> None:
             win.events.minimized += api.on_minimized
             win.events.restored += api.on_restored
             win.events.closing += api.flush_state
+            win.events.closed += _cleanup_backend
 
-        webview.start()
+        if already_ready or win is None:
+            webview.start()
+        else:
+            webview.start(
+                func=lambda: _run_startup_worker(
+                    win,
+                    session_token,
+                    backend_managed=backend_managed,
+                    set_proc_cb=_register_backend,
+                )
+            )
     except Exception:
-        from secrets_manager import redact_secrets
-
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        tb = redact_secrets(traceback.format_exc())
-        for fname in ("hud_error.log", "crash.log"):
-            with open(DATA_DIR / fname, "a", encoding="utf-8") as f:
-                f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] HUD crash:\n{tb}")
+        _log_hud_error(traceback.format_exc(), label="HUD crash")
     finally:
-        if core_proc and core_proc.poll() is None:
-            core_proc.terminate()
+        _cleanup_backend()
 
 
 if __name__ == "__main__":

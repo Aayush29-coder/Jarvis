@@ -121,3 +121,127 @@ def test_window_state_persistence_and_offscreen_clamping(isolated_data_dir: Path
     assert restored["height"] == 620
     assert 0 <= restored["x"] <= 1920 - 920
     assert 0 <= restored["y"] <= 1080 - 620
+
+
+def test_hud_win32_job_object_cleanup_and_tcp_readiness() -> None:
+    import ctypes
+    from ctypes import wintypes
+    import socket
+    import subprocess
+    import sys
+    import time
+
+    # 1) Win32 Job Object with KILL_ON_JOB_CLOSE terminates child automatically when job handle closes
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        creationflags=hud.CREATE_NO_WINDOW,
+    )
+    try:
+        jh = hud._create_kill_on_close_job()
+        assert jh is not None
+        assert hud._assign_process_to_job(jh, proc) is True
+        # Closing the Job Object handle alone kills the assigned process even without terminate()
+        ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(jh))
+        proc.wait(timeout=3.0)
+        assert proc.poll() is not None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+    # 2) _wait_for_backend_ready aborts early when process exits and succeeds when TCP socket opens
+    class _ExitedProc:
+        def poll(self):
+            return 1
+
+    t0 = time.monotonic()
+    assert hud._wait_for_backend_ready(_ExitedProc(), port=59999, timeout_sec=5.0, poll_interval=0.1) is False
+    assert (time.monotonic() - t0) < 0.5
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    try:
+        free_port = srv.getsockname()[1]
+        assert hud._wait_for_backend_ready(None, host="127.0.0.1", port=free_port, timeout_sec=2.0, poll_interval=0.05) is True
+    finally:
+        srv.close()
+
+
+def test_hud_job_object_struct_size_and_exception_safety(
+    isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ctypes
+
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        assert ctypes.sizeof(hud._JOBOBJECT_EXTENDED_LIMIT_INFORMATION) == 144
+
+    # Win32 API failure must never abort startup
+    class _BrokenKernel32:
+        def __getattr__(self, _name: str):
+            raise OSError("simulated Win32 failure")
+
+    monkeypatch.setattr(hud.ctypes, "windll", type("_W", (), {"kernel32": _BrokenKernel32()})())
+    assert hud._create_kill_on_close_job() is None
+    assert hud._assign_process_to_job(1234, None) is False  # type: ignore[arg-type]
+
+
+def test_hud_splash_worker_loads_url_and_handles_errors(
+    isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+
+    class _FakeWin:
+        def __init__(self) -> None:
+            self.loaded_urls: list[str] = []
+            self.js_calls: list[str] = []
+
+        def load_url(self, url: str) -> None:
+            self.loaded_urls.append(url)
+
+        def evaluate_js(self, script: str) -> None:
+            self.js_calls.append(script)
+
+    # 1) TCP open -> calls win.load_url("http://127.0.0.1:<port>/") without broken /hud fetch
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    try:
+        free_port = srv.getsockname()[1]
+        win_ok = _FakeWin()
+        assert hud._run_startup_worker(win_ok, "tok", backend_managed=True, host="127.0.0.1", port=free_port) is True
+        assert win_ok.loaded_urls == [f"http://127.0.0.1:{free_port}/"]
+    finally:
+        srv.close()
+
+    assert "fetch('/hud')" not in hud._OFFLINE_HTML
+
+    # 2) Unexpected exception -> redacted hud_error.log + visible splash DOM error
+    def _boom(*_a, **_kw):
+        raise RuntimeError("secret_token=AIzaSyTestSecretKey1234567890boom")
+
+    monkeypatch.setattr(hud, "_probe_tcp_port", _boom)
+    win_err = _FakeWin()
+    assert hud._run_startup_worker(win_err, "tok", host="127.0.0.1", port=59998) is False
+    assert win_err.js_calls and "Startup failed:" in win_err.js_calls[-1]
+    err_log = isolated_data_dir / "hud_error.log"
+    assert err_log.exists()
+    content = err_log.read_text(encoding="utf-8")
+    assert "RuntimeError" in content
+    assert "AIzaSyTestSecretKey1234567890boom" not in content
+
+
+def test_backend_dispatch_and_uvicorn_log_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import main as main_mod
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    cmd, _cwd = hud._build_backend_launch_spec()
+    assert "--backend" in cmd
+
+    assert main_mod.should_auto_open_hud({"auto_open_hud": True}, {}, {}, argv=["Jarvis.exe", "--backend"]) is False
+    assert main_mod.should_auto_open_hud({"auto_open_hud": True}, {}, {}, argv=["Jarvis.exe"]) is True
+
+    cfg = main_mod.build_uvicorn_config(object(), host="127.0.0.1", port=8000)
+    assert cfg.log_config is None
+    assert cfg.use_colors is False
+
