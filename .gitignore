@@ -1,34 +1,51 @@
-﻿# Python & Virtual Environment
-.venv/
-__pycache__/
-*.py[cod]
-.pytest_cache/
+﻿# Python packaging metadata
+*.egg-info/
+.eggs/
 
-# Build & Release Binaries (upload .exe to GitHub Releases instead)
-build/
-dist/
-release/*.exe
-release/*.msi
+# Local runtime and migration files
+.memory_migrated
+vault.bin
+vault.bin.*
 
-# Personal Data, Databases & Secrets
+# Credentials and local configuration
 .env
 .env.*
-*.db
-*.sqlite
-*.sqlite3
-*.log
-settings.json
-user_profile.json
-memory.json
-chroma/
-memory_db/
-user_data/
-logs/
+credentials.json
+token.json
+mcp_servers.json
 
-# SQLite WAL/SHM, Build Logs, Local Macros & Release Binaries
-*.db-*
-*.sqlite-*
-*.sqlite3-*
+# Local databases and memory stores
+*.db
+.sqlite
+*.db-shm
+*.db-wal
+chroma_db/
+memory_db/
+data/
+data_test/
+
+# Browser profiles and exports
+chrome_profile/
+exports/
+
+# Logs
+*.log
 build_log.txt
-macros.json
+
+# Temporary editor files
+*.swp
+*.swo
+*~
+
+# Python cache
+_pycache_/
+.pytest_cache/
+*.py[cod]
+
+# Build outputs
+build/
+dist/
 release/
+
+# Local user macros
+macros.json
