@@ -3,10 +3,10 @@
 from pathlib import Path
 from fastapi.testclient import TestClient
 
-import secrets_manager as sm
-import settings_store as ss
+import jarvis.security.secrets_manager as sm
+import jarvis.core.settings_store as ss
 from main import JarvisCore
-from server import create_app
+from jarvis.core.server import create_app
 
 
 def _make_test_client(isolated_data_dir: Path) -> tuple[JarvisCore, TestClient]:

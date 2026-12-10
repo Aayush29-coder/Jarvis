@@ -192,7 +192,7 @@ def register_tools(jarvis) -> List:
 
     def send_email(to_email: str, subject: str, body: str) -> Dict[str, Any]:
         """Sends an email via Gmail SMTP using credentials stored in the DPAPI vault."""
-        from secrets_manager import get_secret
+        from jarvis.security.secrets_manager import get_secret
 
         user_email = str(gmail_cfg.get("email", "")).strip()
         app_pw = get_secret("gmail_app_password").strip()
@@ -214,7 +214,7 @@ def register_tools(jarvis) -> List:
 
     def read_recent_emails(limit: int = 5, unread_only: bool = True) -> Dict[str, Any]:
         """Fetches recent emails from Gmail IMAP using credentials stored in the DPAPI vault."""
-        from secrets_manager import get_secret
+        from jarvis.security.secrets_manager import get_secret
 
         user_email = str(gmail_cfg.get("email", "")).strip()
         app_pw = get_secret("gmail_app_password").strip()

@@ -16,12 +16,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import psutil
-from comms import fetch_wpn_notifications
+from jarvis.tools.comms import fetch_wpn_notifications
 
 # ---------------------------------------------------------------------------
-# Paths  (resolved via paths.py — no hardcoded drive paths here)
+# Paths  (resolved via jarvis.core.paths — no hardcoded drive paths here)
 # ---------------------------------------------------------------------------
-from paths import (  # noqa: E402
+from jarvis.core.paths import (  # noqa: E402
     APP_DIR,
     CHROMA_DIR as _CHROMA_DIR,
     DATA_DIR,
@@ -510,7 +510,7 @@ def consolidate_session_memory(jarvis, mem_path: Path, session_id: str):
                 use_offline = True
 
         if use_offline:
-            from local_llm import is_ollama_available, local_chat
+            from jarvis.core.local_llm import is_ollama_available, local_chat
             if not is_ollama_available(config=getattr(jarvis, "config", None)):
                 return
             res = local_chat(
@@ -716,7 +716,7 @@ def forget_memory(query: str) -> Dict[str, Any]:
 
 
 def register_tools(jarvis) -> List:
-    from paths import MEMORY_JSON as _default_mem
+    from jarvis.core.paths import MEMORY_JSON as _default_mem
     mem_path = Path(jarvis.config.get("paths", {}).get("memory_file") or str(_default_mem))
     wpn_path = jarvis.config.get("watchdog", {}).get(
         "wpn_db_path",

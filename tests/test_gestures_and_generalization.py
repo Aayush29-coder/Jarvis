@@ -11,13 +11,13 @@ from typing import List
 from fastapi.testclient import TestClient
 import pytest
 
-import gestures
-import local_llm
+from jarvis.vision import gestures
+from jarvis.core import local_llm
 from main import JarvisCore
-from server import create_app
-import settings_store as ss
-import telemetry
-import voice_offline
+from jarvis.core.server import create_app
+import jarvis.core.settings_store as ss
+from jarvis.core import telemetry
+from jarvis.voice import voice_offline
 
 
 def _rot_pt(ox: float, oy: float, lx: float, ly: float, rad: float, lz: float = 0.0) -> SimpleNamespace:
@@ -279,7 +279,7 @@ def test_control_camera_gestures_cloud_local_and_lifecycle(
     isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from ollama._utils import convert_function_to_tool
-    import actions
+    from jarvis.tools import actions
 
     # 1) Primitive signature converts cleanly for Ollama & Gemini
     schema = convert_function_to_tool(actions.control_camera_gestures)
@@ -374,7 +374,7 @@ def test_camera_cache_dshow_priority_timeout_and_ws_ping(
     isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import asyncio
-    import server as srv
+    import jarvis.core.server as srv
 
     calls: list[int] = []
 
@@ -568,15 +568,15 @@ def test_one_euro_filter_3d_metric_pinch_monotonic_ts_and_packaging(
     with pytest.raises(FileNotFoundError, match="gesture_recognizer.task"):
         gestures._get_gesture_model_bytes()
 
-    spec_text = (Path(__file__).resolve().parent.parent / "jarvis.spec").read_text(encoding="utf-8")
+    spec_text = (Path(__file__).resolve().parent.parent / "packaging" / "jarvis.spec").read_text(encoding="utf-8")
     assert "models/gesture_recognizer.task" in spec_text
     assert '"mediapipe"' in spec_text
 
 
 def test_gesture_click_cursor_stability_and_teleport_guard(monkeypatch, isolated_data_dir):
     """Click stabilization guarantees: no move flags on click, knuckle anchor, pre-pinch/post-click freeze, and 1-frame teleport rejection."""
-    import actions
-    import gestures
+    from jarvis.tools import actions
+    from jarvis.vision import gestures
 
     # 1) _hw_mouse_button without coordinates emits strictly pure button flags (zero move/absolute flags, dx=dy=0)
     sent_mouse: list[tuple[int, int, int, int]] = []
@@ -816,9 +816,9 @@ def test_desktop_media_modes_victory_fist_voice_and_api(
     """Verify Media zero-cursor, Closed_Fist dual hold, Victory axis lock & nav, ILoveYou voice/barge-in, and API/tool schema."""
     from fastapi.testclient import TestClient
     from ollama._utils import convert_function_to_tool
-    import actions
-    import gestures
-    from server import create_app
+    from jarvis.tools import actions
+    from jarvis.vision import gestures
+    from jarvis.core.server import create_app
 
     # 1) Ollama tool conversion succeeds cleanly for extended control_camera_gestures(action, mode="")
     assert convert_function_to_tool(actions.control_camera_gestures) is not None
@@ -976,9 +976,9 @@ def test_virtual_camera_msmf_priority_and_no_silent_fallback(
 ) -> None:
     """Virtual cameras (e.g. DroidCam Video) try MSMF first, never force MJPG, reopen native on read failure, and never fall back to laptop cam."""
     from fastapi.testclient import TestClient
-    import actions
-    import gestures
-    from server import create_app
+    from jarvis.tools import actions
+    from jarvis.vision import gestures
+    from jarvis.core.server import create_app
 
     # Exact Windows cv2_enumerate_cameras layout where c.backend == 0 and index encodes backend
     def fake_enum(backend: int):
@@ -1144,8 +1144,8 @@ def test_relative_trackpad_accel_clutch_edge_clamp_and_dpi(
     isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify default relative trackpad mode, velocity curve across 16:10 width, Open_Palm recenter, edge clamp, and zero-move clicks."""
-    import actions
-    import gestures
+    from jarvis.tools import actions
+    from jarvis.vision import gestures
 
     # Default setting is relative
     assert ss.default_settings()["gesture_cursor_mode"] == "relative"

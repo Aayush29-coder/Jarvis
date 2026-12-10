@@ -25,7 +25,7 @@ import threading
 from typing import Any, Dict, List, Optional, Tuple
 import zipfile
 
-import paths
+from jarvis.core import paths
 
 VALID_PROVIDERS = frozenset({"chatgpt", "claude", "gemini", "other"})
 _BRIDGE_SECRET_KEY = "bridge_token"
@@ -149,7 +149,7 @@ def _get_chroma_collection():
     if _EXT_COLLECTION is not None:
         return _EXT_COLLECTION
     try:
-        from memory import get_chroma_client
+        from jarvis.memory.memory import get_chroma_client
 
         client, ef, lock = get_chroma_client()
         with lock:
@@ -178,7 +178,7 @@ def _get_chroma_collection():
 
 def get_or_create_bridge_token() -> str:
     """Return existing DPAPI bridge token, creating and storing one if absent."""
-    from secrets_manager import get_secret, set_secret
+    from jarvis.security.secrets_manager import get_secret, set_secret
 
     existing = get_secret(_BRIDGE_SECRET_KEY, "").strip()
     if existing:
@@ -190,7 +190,7 @@ def get_or_create_bridge_token() -> str:
 
 def rotate_bridge_token() -> str:
     """Generate and persist a fresh bridge token in the DPAPI vault."""
-    from secrets_manager import set_secret
+    from jarvis.security.secrets_manager import set_secret
 
     token = secrets.token_urlsafe(24)
     set_secret(_BRIDGE_SECRET_KEY, token)
@@ -199,7 +199,7 @@ def rotate_bridge_token() -> str:
 
 def verify_bridge_token(token: str) -> bool:
     """Constant-time verification against DPAPI-stored bridge token."""
-    from secrets_manager import get_secret
+    from jarvis.security.secrets_manager import get_secret
 
     stored = get_secret(_BRIDGE_SECRET_KEY, "").strip()
     cand = str(token or "").strip()
@@ -414,7 +414,7 @@ def ingest_messages(
             chunks = _build_exchange_chunks(prov, thread_db_id, ext_tid, eff_title, newly_inserted_msgs)
             if chunks:
                 try:
-                    from memory import _chroma_lock
+                    from jarvis.memory.memory import _chroma_lock
 
                     with _chroma_lock:
                         col.upsert(
@@ -958,7 +958,7 @@ def search_external_memory(
     col = _get_chroma_collection() if q else None
     if col is not None:
         try:
-            from memory import _chroma_lock
+            from jarvis.memory.memory import _chroma_lock
 
             query_kwargs: Dict[str, Any] = {
                 "query_texts": [q],
@@ -1122,7 +1122,7 @@ def delete_external_thread(thread_db_id: int) -> Dict[str, Any]:
     col = _get_chroma_collection()
     if col is not None:
         try:
-            from memory import _chroma_lock
+            from jarvis.memory.memory import _chroma_lock
 
             with _chroma_lock:
                 col.delete(where={"thread_db_id": tid})

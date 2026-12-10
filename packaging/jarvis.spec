@@ -5,17 +5,19 @@ import importlib.util
 import os
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
 
+ROOT_DIR = os.path.abspath(os.path.join(SPECPATH, ".."))
+
 block_cipher = None
 
-datas = [("ui", "ui")]
-if os.path.exists("default_procedures.json"):
-    datas.append(("default_procedures.json", "."))
-if os.path.exists(os.path.join("models", "gesture_recognizer.task")):
-    datas.append(("models/gesture_recognizer.task", "models"))
-elif os.path.exists("models"):
-    datas.append(("models", "models"))
-if os.path.exists("browser_extension"):
-    datas.append(("browser_extension", "browser_extension"))
+datas = [(os.path.join(ROOT_DIR, "ui"), "ui")]
+if os.path.exists(os.path.join(ROOT_DIR, "config", "default_procedures.json")):
+    datas.append((os.path.join(ROOT_DIR, "config", "default_procedures.json"), "config"))
+if os.path.exists(os.path.join(ROOT_DIR, "models/gesture_recognizer.task")):
+    datas.append((os.path.join(ROOT_DIR, "models/gesture_recognizer.task"), "models"))
+elif os.path.exists(os.path.join(ROOT_DIR, "models")):
+    datas.append((os.path.join(ROOT_DIR, "models"), "models"))
+if os.path.exists(os.path.join(ROOT_DIR, "browser_extension")):
+    datas.append((os.path.join(ROOT_DIR, "browser_extension"), "browser_extension"))
 
 binaries = []
 hiddenimports = [
@@ -74,7 +76,7 @@ for data_pkg in ("sentencepiece",):
     except Exception:
         pass
 
-for extra_pkg in ("uvicorn", "mcp", "google.genai"):
+for extra_pkg in ("uvicorn", "mcp", "google.genai", "jarvis"):
     try:
         if importlib.util.find_spec(extra_pkg) is not None:
             hiddenimports += collect_submodules(extra_pkg)
@@ -84,8 +86,8 @@ for extra_pkg in ("uvicorn", "mcp", "google.genai"):
 debug_console = os.environ.get("JARVIS_DEBUG_CONSOLE", "0") == "1"
 
 a = Analysis(
-    ["main.py"],
-    pathex=[],
+    [os.path.join(ROOT_DIR, "main.py")],
+    pathex=[ROOT_DIR],
     binaries=binaries,
     datas=datas,
     hiddenimports=list(dict.fromkeys(hiddenimports)),

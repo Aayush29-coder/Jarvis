@@ -16,7 +16,7 @@ try:
 except Exception:
     cv2_enumerate_cameras = None  # type: ignore
 
-from actions import (
+from jarvis.tools.actions import (
     MOUSEEVENTF_WHEEL,
     VK_BROWSER_BACK,
     VK_BROWSER_FORWARD,
@@ -36,7 +36,7 @@ from actions import (
     _hw_send_mouse,
     send_vk_tap,
 )
-from paths import APP_DIR
+from jarvis.core.paths import APP_DIR
 
 MODEL_DIR = APP_DIR / "models"
 GESTURE_MODEL_PATH = MODEL_DIR / "gesture_recognizer.task"
@@ -662,8 +662,8 @@ def _camera_dedupe_key(name: str, path: str) -> str:
 def _log_camera_error(context: str) -> None:
     import traceback
     try:
-        from paths import DATA_DIR
-        from secrets_manager import redact_secrets
+        from jarvis.core.paths import DATA_DIR
+        from jarvis.security.secrets_manager import redact_secrets
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         tb = redact_secrets(traceback.format_exc())
         with open(DATA_DIR / "crash.log", "a", encoding="utf-8") as f:
@@ -870,7 +870,7 @@ def resolve_gesture_camera(
     cfg = settings
     if cfg is None:
         try:
-            from settings_store import load_settings
+            from jarvis.core.settings_store import load_settings
             cfg = load_settings()
         except Exception:
             cfg = {}
@@ -1056,7 +1056,7 @@ def open_gesture_camera_checked(
             cfg = settings
             if cfg is None:
                 try:
-                    from settings_store import load_settings
+                    from jarvis.core.settings_store import load_settings
                     cfg = load_settings()
                 except Exception:
                     cfg = {}
@@ -1202,7 +1202,7 @@ class HandGestureController:
         seek_style = "arrows"
         onshape_on = False
         try:
-            from settings_store import load_settings
+            from jarvis.core.settings_store import load_settings
             s = load_settings()
             onshape_on = bool(s.get("enable_onshape", False))
             cand = str(s.get("gesture_sensitivity") or "balanced").strip().lower()
@@ -1335,7 +1335,7 @@ class HandGestureController:
 
         if persist:
             try:
-                from settings_store import save_settings
+                from jarvis.core.settings_store import save_settings
                 saved = save_settings({"gesture_mode": target})
                 if self.jarvis is not None and isinstance(getattr(self.jarvis, "settings", None), dict):
                     self.jarvis.settings.update(saved)
@@ -1348,7 +1348,7 @@ class HandGestureController:
             if hasattr(self.jarvis, "_broadcast_async"):
                 self.jarvis._broadcast_async({"type": "gesture_mode_changed", "mode": target})
                 try:
-                    from telemetry import get_telemetry_snapshot
+                    from jarvis.core.telemetry import get_telemetry_snapshot
                     snap = get_telemetry_snapshot(self.jarvis)
                     self.jarvis._broadcast_async({"type": "telemetry", "data": snap})
                 except Exception:
@@ -1823,7 +1823,7 @@ class HandGestureController:
             requested_src = self.camera_source
             if requested_src is None or str(requested_src).strip() == "":
                 try:
-                    from settings_store import load_settings
+                    from jarvis.core.settings_store import load_settings
                     requested_src = str(load_settings().get("gesture_camera_name") or "").strip() or None
                 except Exception:
                     requested_src = None

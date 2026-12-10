@@ -9,9 +9,9 @@ from fastapi.testclient import TestClient
 from ollama._utils import convert_function_to_tool
 import pytest
 
-import ai_memory_bridge as amb
+import jarvis.memory.ai_memory_bridge as amb
 from main import JarvisCore
-from server import create_app
+from jarvis.core.server import create_app
 
 
 @pytest.fixture(autouse=True)

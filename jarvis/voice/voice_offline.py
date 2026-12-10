@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 
-from paths import DATA_DIR
+from jarvis.core.paths import DATA_DIR
 
 BUILTIN_VOICES = ("alba", "marius", "javert", "jean", "fantine", "cosette", "eponine", "azelma")
 
@@ -125,7 +125,7 @@ def resolve_input_microphone(device_name: Optional[str] = None) -> Optional[int]
     target = device_name
     if target is None:
         try:
-            from settings_store import load_settings
+            from jarvis.core.settings_store import load_settings
             target = str(load_settings().get("microphone_device_name") or "").strip()
         except Exception:
             target = ""
@@ -357,7 +357,7 @@ class OfflineTTS:
             prev_hf = os.environ.get("HF_TOKEN")
             injected = False
             try:
-                from secrets_manager import get_secret
+                from jarvis.security.secrets_manager import get_secret
                 hf_tok = get_secret("hf_token").strip()
                 if hf_tok:
                     os.environ["HF_TOKEN"] = hf_tok
@@ -441,7 +441,7 @@ class OfflineTTS:
                             if arr.size:
                                 stream.write(arr)
             except Exception as exc:
-                from secrets_manager import redact_secrets
+                from jarvis.security.secrets_manager import redact_secrets
 
                 safe_exc = redact_secrets(str(exc))
                 try:

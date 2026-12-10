@@ -26,12 +26,12 @@ except Exception:
 
 if __name__ == "__main__" and "--hud" in sys.argv and "--backend" not in sys.argv:
     try:
-        import hud
+        from jarvis.desktop import hud
         hud.main()
     except Exception:
         try:
-            from paths import DATA_DIR
-            from secrets_manager import redact_secrets
+            from jarvis.core.paths import DATA_DIR
+            from jarvis.security.secrets_manager import redact_secrets
             DATA_DIR.mkdir(parents=True, exist_ok=True)
             with open(DATA_DIR / "hud_error.log", "a", encoding="utf-8") as f:
                 f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] HUD fatal crash:\n")
@@ -55,7 +55,7 @@ import threading
 from typing import Any, Callable, Dict, List, Optional, Set, get_args, get_origin
 
 if sys.stdout is None or sys.stderr is None:
-    from paths import LOG_DIR as _LOG_DIR
+    from jarvis.core.paths import LOG_DIR as _LOG_DIR
     _boot_log = open(_LOG_DIR / "jarvis_boot.log", "a", encoding="utf-8", buffering=1)
     if sys.stdout is None:
         sys.stdout = _boot_log
@@ -297,8 +297,8 @@ class OfflineTTSPlayer:
 
 class JarvisCore:
     def __init__(self, config_path: Path = BASE_DIR / "config.json"):
-        from secrets_manager import get_secret
-        from settings_store import load_settings, needs_first_run_setup
+        from jarvis.security.secrets_manager import get_secret
+        from jarvis.core.settings_store import load_settings, needs_first_run_setup
 
         self._config_path = config_path
         if config_path.exists():
@@ -347,13 +347,13 @@ class JarvisCore:
 
     def _get_offline_tts(self):
         if self._pocket_tts is None:
-            from voice_offline import OfflineTTS
+            from jarvis.voice.voice_offline import OfflineTTS
             self._pocket_tts = OfflineTTS()
         return self._pocket_tts
 
     def _get_offline_stt(self):
         if self._offline_stt is None:
-            from voice_offline import OfflineSTT
+            from jarvis.voice.voice_offline import OfflineSTT
             stt_model = str(self.settings.get("offline_stt_model") or "base.en")
             self._offline_stt = OfflineSTT(model_size=stt_model)
         return self._offline_stt
@@ -483,8 +483,8 @@ class JarvisCore:
 
     def reload_runtime_settings(self) -> Dict[str, Any]:
         """Reload settings_store + DPAPI vault secrets and hot-apply runtime flags/client."""
-        from secrets_manager import get_secret
-        from settings_store import load_settings, needs_first_run_setup
+        from jarvis.security.secrets_manager import get_secret
+        from jarvis.core.settings_store import load_settings, needs_first_run_setup
 
         self.settings = load_settings()
         self.setup_required = needs_first_run_setup()
@@ -497,7 +497,7 @@ class JarvisCore:
                 self.tool_registry.pop(_onshape_tool, None)
         elif "list_onshape_documents" not in self.tool_registry:
             try:
-                cad_mod = importlib.import_module("cad_api")
+                cad_mod = importlib.import_module("jarvis.tools.cad_api")
                 for fn in cad_mod.register_tools(self):
                     self.tool_registry[fn.__name__] = fn
             except Exception:
@@ -514,7 +514,7 @@ class JarvisCore:
         else:
             if getattr(self, "gesture_controller", None) is None:
                 try:
-                    g_mod = importlib.import_module("gestures")
+                    g_mod = importlib.import_module("jarvis.vision.gestures")
                     for fn in g_mod.register_tools(self):
                         self.tool_registry[fn.__name__] = fn
                 except Exception:
@@ -550,10 +550,10 @@ class JarvisCore:
                         if isinstance(res, dict) and (res.get("error") or res.get("status") == "disabled"):
                             err_msg = str(res.get("error") or res.get("message") or "Could not open selected camera.")
                             self.last_gesture_error = err_msg
-                            from settings_store import save_settings
+                            from jarvis.core.settings_store import save_settings
                             self.settings = save_settings({"gestures_enabled": False})
                         try:
-                            from telemetry import get_telemetry_snapshot
+                            from jarvis.core.telemetry import get_telemetry_snapshot
                             self._broadcast_async({"type": "telemetry", "data": get_telemetry_snapshot(self)})
                         except Exception:
                             pass
@@ -591,7 +591,20 @@ class JarvisCore:
         gestures_enabled = bool(self.settings.get("gestures_enabled", False))
         optional_keys = {"gestures", "cad_api", "mcp_client", "procedures", "doc_search"}
 
-        for mod_name in ("actions", "comms", "memory", "camera", "gestures", "local_llm", "cad_api", "mcp_client", "procedures", "doc_search"):
+        _module_map = {
+            "actions": "jarvis.tools.actions",
+            "comms": "jarvis.tools.comms",
+            "memory": "jarvis.memory.memory",
+            "camera": "jarvis.vision.camera",
+            "gestures": "jarvis.vision.gestures",
+            "local_llm": "jarvis.core.local_llm",
+            "cad_api": "jarvis.tools.cad_api",
+            "mcp_client": "jarvis.core.mcp_client",
+            "procedures": "jarvis.memory.procedures",
+            "doc_search": "jarvis.tools.doc_search",
+        }
+
+        for mod_name, mod_import_path in _module_map.items():
             if mod_name == "cad_api" and not enable_onshape:
                 self.log_and_broadcast("Boot", "Onshape CAD disabled in settings (skipped).")
                 continue
@@ -602,7 +615,7 @@ class JarvisCore:
                 self.log_and_broadcast("Boot", f"Plugin '{mod_name}' disabled in settings (skipped).")
                 continue
             try:
-                mod = importlib.import_module(mod_name)
+                mod = importlib.import_module(mod_import_path)
                 tools = mod.register_tools(self)
                 for fn in tools:
                     self.tool_registry[fn.__name__] = fn
@@ -667,7 +680,7 @@ class JarvisCore:
             have_onshape = all(n in self.tool_registry for n in onshape_names)
             if not have_onshape:
                 try:
-                    cad_mod = importlib.import_module("cad_api")
+                    cad_mod = importlib.import_module("jarvis.tools.cad_api")
                     for fn in cad_mod.register_tools(self):
                         if callable(fn):
                             self.tool_registry[fn.__name__] = fn
@@ -682,7 +695,7 @@ class JarvisCore:
                 offline_map.pop(n, None)
         # Optional doc_search.py tools if module is present
         try:
-            doc_mod = importlib.import_module("doc_search")
+            doc_mod = importlib.import_module("jarvis.tools.doc_search")
             if hasattr(doc_mod, "register_tools"):
                 for fn in doc_mod.register_tools(self):
                     if callable(fn):
@@ -725,8 +738,8 @@ class JarvisCore:
         voice_mode: bool = False,
     ) -> Optional[str]:
         import traceback
-        from local_llm import run_local_agent
-        from paths import DATA_DIR
+        from jarvis.core.local_llm import run_local_agent
+        from jarvis.core.paths import DATA_DIR
 
         self.stop_speaking()
         why = f" ({reason})" if reason else ""
@@ -776,7 +789,7 @@ class JarvisCore:
             if tools_used and all(t.get("status") == "ok" for t in tools_used):
                 def _bg_record():
                     try:
-                        from procedures import record_successful_trace
+                        from jarvis.memory.procedures import record_successful_trace
                         record_successful_trace(prompt, tools_used)
                     except Exception:
                         pass
@@ -790,7 +803,7 @@ class JarvisCore:
             return reply
         except Exception as exc:
             try:
-                from secrets_manager import redact_secrets
+                from jarvis.security.secrets_manager import redact_secrets
                 DATA_DIR.mkdir(parents=True, exist_ok=True)
                 safe_msg = redact_secrets(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Offline agent error: {exc}\n{traceback.format_exc()}")
                 with open(DATA_DIR / "hud_error.log", "a", encoding="utf-8") as f:
@@ -807,7 +820,7 @@ class JarvisCore:
             elif "not found" in low or "404" in low:
                 friendly = "Local model not found in Ollama — check your model in Settings."
             else:
-                from secrets_manager import redact_secrets
+                from jarvis.security.secrets_manager import redact_secrets
                 friendly = redact_secrets(f"Local Ollama error: {exc}")
             self.log_and_broadcast("LocalFallback", friendly)
             if speak:
@@ -878,13 +891,13 @@ class JarvisCore:
             self.set_state("ASLEEP")
             return
 
-        from memory import append_session_turn, consolidate_session_memory, load_user_context_prompt
+        from jarvis.memory.memory import append_session_turn, consolidate_session_memory, load_user_context_prompt
 
         models_cfg = self.config.get("models", {})
         live_model = models_cfg.get("live", "gemini-3.8-live")
         audio_cfg = self.config.get("audio", {})
         idle_timeout = float(audio_cfg.get("silence_timeout_sec", 25))
-        from paths import MEMORY_JSON as _default_mem
+        from jarvis.core.paths import MEMORY_JSON as _default_mem
         mem_path = Path(self.config.get("paths", {}).get("memory_file") or str(_default_mem))
         user_memory_block = load_user_context_prompt(mem_path)
         now_stamp = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p (24h: %H:%M)")
@@ -1065,7 +1078,7 @@ class JarvisCore:
                                         _utxt = user_text
                                         def _bg_rec_live():
                                             try:
-                                                from procedures import record_successful_trace
+                                                from jarvis.memory.procedures import record_successful_trace
                                                 record_successful_trace(_utxt, _steps_snap)
                                             except Exception:
                                                 pass
@@ -1179,7 +1192,7 @@ class JarvisCore:
             self.log_and_broadcast("LiveLoop", "Jarvis is ASLEEP (0 token draw). Waiting for wake trigger...")
             # Background: extract facts from this session and store in SQLite + ChromaDB
             try:
-                from memory import consolidate_session_memory
+                from jarvis.memory.memory import consolidate_session_memory
                 threading.Thread(
                     target=consolidate_session_memory,
                     args=(self, mem_path, session_id),
@@ -1191,7 +1204,7 @@ class JarvisCore:
 
     async def _try_tier0_procedure(self, prompt: str, speak: Optional[bool] = None) -> Optional[Dict[str, Any]]:
         try:
-            from procedures import try_execute_procedure
+            from jarvis.memory.procedures import try_execute_procedure
         except Exception:
             return None
 
@@ -1274,8 +1287,8 @@ def get_hud_launch_cmd() -> List[str]:
     """Return the subprocess command to launch the HUD window in dev or frozen mode."""
     if getattr(sys, "frozen", False):
         return [sys.executable, "--hud"]
-    from paths import APP_DIR
-    return [sys.executable, str(APP_DIR / "hud.py")]
+    from jarvis.core.paths import APP_DIR
+    return [sys.executable, str(APP_DIR / "jarvis" / "desktop" / "hud.py")]
 
 
 def build_uvicorn_config(app, host: str, port: int) -> uvicorn.Config:
@@ -1391,10 +1404,10 @@ async def main():
     jarvis.loop = asyncio.get_running_loop()
     jarvis.load_modules()
 
-    from audio_gate import start_audio_gate
-    from camera import camera_stream_loop
-    from server import create_app
-    from watchdog import start_watchdog
+    from jarvis.voice.audio_gate import start_audio_gate
+    from jarvis.vision.camera import camera_stream_loop
+    from jarvis.core.server import create_app
+    from jarvis.core.watchdog import start_watchdog
 
     app = create_app(jarvis)
 
@@ -1413,7 +1426,7 @@ async def main():
         existing_hud = getattr(jarvis, "hud_proc", None)
         if existing_hud is None or existing_hud.poll() is not None:
             import subprocess
-            from paths import APP_DIR
+            from jarvis.core.paths import APP_DIR
             hud_cwd = str(Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else APP_DIR)
             hud_env = dict(os.environ)
             hud_env["JARVIS_SESSION_TOKEN"] = jarvis.hud_session_token
@@ -1456,8 +1469,8 @@ if __name__ == "__main__":
         asyncio.run(main())
     except Exception:
         try:
-            from paths import DATA_DIR
-            from secrets_manager import redact_secrets
+            from jarvis.core.paths import DATA_DIR
+            from jarvis.security.secrets_manager import redact_secrets
             DATA_DIR.mkdir(parents=True, exist_ok=True)
             with open(DATA_DIR / "crash.log", "a", encoding="utf-8") as f:
                 f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Main fatal crash:\n")

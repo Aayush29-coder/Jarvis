@@ -12,10 +12,10 @@ from fastapi.testclient import TestClient
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
-import ai_memory_bridge as amb
+import jarvis.memory.ai_memory_bridge as amb
 from main import JarvisCore
-import secrets_manager as sm
-from server import create_app
+import jarvis.security.secrets_manager as sm
+from jarvis.core.server import create_app
 
 
 _ROOT = Path(__file__).resolve().parent.parent
@@ -243,7 +243,7 @@ def test_upload_size_zip_bomb_and_ingest_caps(
 
     # 2) Raw upload ceiling HTTP 413
     monkeypatch.setattr(amb, "MAX_UPLOAD_BYTES", 128)
-    monkeypatch.setattr("server.MAX_UPLOAD_BYTES", 128, raising=False)
+    monkeypatch.setattr("jarvis.core.server.MAX_UPLOAD_BYTES", 128, raising=False)
     r_big = hud_client.post(
         "/api/memory/import",
         files={"file": ("big.json", b"x" * 256, "application/json")},
@@ -321,7 +321,7 @@ def test_prompt_injection_boundary_and_secret_redaction(isolated_data_dir: Path)
 
 
 def test_pyinstaller_spec_blocks_sensitive_files() -> None:
-    spec_text = (_ROOT / "jarvis.spec").read_text(encoding="utf-8")
+    spec_text = (_ROOT / "packaging" / "jarvis.spec").read_text(encoding="utf-8")
     m = re.search(
         r"(_SENSITIVE_BASENAMES\s*=.*?)(?=\na\.datas\s*=)",
         spec_text,
@@ -344,4 +344,4 @@ def test_pyinstaller_spec_blocks_sensitive_files() -> None:
 
     # Bundled read-only application assets MUST pass
     assert is_blocked(("ui/hud.html", "app/ui/hud.html", "DATA")) is False
-    assert is_blocked(("default_procedures.json", "app/default_procedures.json", "DATA")) is False
+    assert is_blocked(("config/default_procedures.json", "app/config/default_procedures.json", "DATA")) is False

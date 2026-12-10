@@ -23,7 +23,12 @@ from typing import Any, Dict, List, Optional
 
 import webview
 
-from paths import APP_DIR, DATA_DIR, LOG_DIR
+if not getattr(sys, "frozen", False):
+    _PROJECT_ROOT = Path(__file__).resolve().parents[2]
+    if str(_PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(_PROJECT_ROOT))
+
+from jarvis.core.paths import APP_DIR, DATA_DIR, LOG_DIR
 
 if sys.stdout is None or sys.stderr is None:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -438,14 +443,14 @@ def _resolve_data_dir() -> Path:
     override = os.environ.get("JARVIS_DATA_DIR", "").strip()
     if override:
         return Path(override)
-    import paths
+    from jarvis.core import paths
     return Path(paths.DATA_DIR)
 
 
 def _log_hud_error(tb_text: str, label: str = "HUD error") -> None:
     """Append redacted traceback to DATA_DIR / 'hud_error.log' (and 'crash.log')."""
     try:
-        from secrets_manager import redact_secrets
+        from jarvis.security.secrets_manager import redact_secrets
 
         redacted = redact_secrets(tb_text)
     except Exception:

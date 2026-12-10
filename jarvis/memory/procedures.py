@@ -20,7 +20,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
-from paths import APP_DIR, DATA_DIR, DB_PATH
+from jarvis.core.paths import APP_DIR, DATA_DIR, DB_PATH, DEFAULT_PROCEDURES_JSON
 
 SAFE_CACHEABLE_TOOLS = frozenset({
     "open_app_or_url",
@@ -51,7 +51,7 @@ SAFE_CACHEABLE_TOOLS = frozenset({
     "control_camera_gestures",
 })
 
-_STARTER_PATH = APP_DIR / "default_procedures.json"
+_STARTER_PATH = DEFAULT_PROCEDURES_JSON
 _DB_LOCK = threading.Lock()
 _TLS = threading.local()
 _PROC_COLLECTION = None
@@ -73,7 +73,7 @@ def _get_proc_collection():
     if _PROC_COLLECTION is not None:
         return _PROC_COLLECTION
     try:
-        from memory import get_chroma_client
+        from jarvis.memory.memory import get_chroma_client
         client, ef, lock = get_chroma_client()
         with lock:
             if _PROC_COLLECTION is None:
@@ -160,7 +160,7 @@ def _seed_starter_pack(conn: sqlite3.Connection) -> None:
         )
         if col is not None:
             try:
-                from memory import _chroma_lock
+                from jarvis.memory.memory import _chroma_lock
                 with _chroma_lock:
                     col.upsert(ids=[pid], documents=[intent], metadatas=[{"status": "active"}])
             except Exception:
@@ -371,7 +371,7 @@ def record_successful_trace(user_text: str, executed_steps: List[Dict[str, Any]]
     col = _get_proc_collection()
     if col is not None:
         try:
-            from memory import _chroma_lock
+            from jarvis.memory.memory import _chroma_lock
             with _chroma_lock:
                 col.upsert(
                     ids=[proc_id],
@@ -525,7 +525,7 @@ def try_execute_procedure(
     # 2. Semantic pass via ChromaDB
     if matched_row is None and col is not None:
         try:
-            from memory import _chroma_lock
+            from jarvis.memory.memory import _chroma_lock
             with _chroma_lock:
                 qres = col.query(query_texts=[clean_text], n_results=3)
             ids = (qres.get("ids") or [[]])[0]
@@ -673,7 +673,7 @@ def delete_procedure(procedure_id_or_query: str, exact_id: bool = False) -> Dict
     col = _get_proc_collection()
     if col is not None:
         try:
-            from memory import _chroma_lock
+            from jarvis.memory.memory import _chroma_lock
             with _chroma_lock:
                 col.delete(ids=ids)
         except Exception:

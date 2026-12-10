@@ -8,9 +8,9 @@ import types
 import numpy as np
 import pytest
 
-import local_llm
-import procedures
-import voice_offline
+from jarvis.core import local_llm
+from jarvis.memory import procedures
+from jarvis.voice import voice_offline
 from main import JarvisCore
 
 

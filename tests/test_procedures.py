@@ -4,7 +4,7 @@ from pathlib import Path
 import time
 import pytest
 
-import procedures
+from jarvis.memory import procedures
 
 
 @pytest.fixture(autouse=True)

@@ -33,3 +33,7 @@ logs/
 chrome_profile/
 .memory_migrated
 scratch/
+
+# Local AI IDE config
+.agents/
+skills-lock.json

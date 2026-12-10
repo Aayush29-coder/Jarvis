@@ -8,9 +8,9 @@ from typing import Dict, Tuple
 import psutil
 import pyttsx3
 
-from comms import fetch_wpn_notifications
+from jarvis.tools.comms import fetch_wpn_notifications
 from main import JarvisCore, Priority
-from memory import check_due_reminders
+from jarvis.memory.memory import check_due_reminders
 
 DEDUP_TTL_SEC = 600.0
 
@@ -59,7 +59,7 @@ async def start_watchdog(jarvis: JarvisCore):
         "wpn_db_path",
         r"%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db",
     )
-    from paths import MEMORY_JSON as _default_mem
+    from jarvis.core.paths import MEMORY_JSON as _default_mem
     mem_path = Path(jarvis.config.get("paths", {}).get("memory_file") or str(_default_mem))
 
     announcer = OfflineVoiceAnnouncer()

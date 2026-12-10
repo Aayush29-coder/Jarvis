@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from main import Priority
-import paths
+from jarvis.core import paths
 
 
 HUD_HTML = """<!DOCTYPE html>
@@ -202,7 +202,7 @@ class MutePayload(BaseModel):
 
 
 def create_app(jarvis) -> FastAPI:
-    from telemetry import get_telemetry_snapshot
+    from jarvis.core.telemetry import get_telemetry_snapshot
 
     if not getattr(jarvis, "hud_session_token", ""):
         jarvis.hud_session_token = secrets.token_urlsafe(32)
@@ -323,7 +323,7 @@ def create_app(jarvis) -> FastAPI:
     @app.post("/api/gestures/mode", dependencies=[Depends(verify_hud_session)])
     async def set_gesture_mode_route(payload: GestureModePayload):
         from fastapi.responses import JSONResponse
-        from settings_store import load_settings, save_settings
+        from jarvis.core.settings_store import load_settings, save_settings
 
         req_mode = str(payload.mode or "").strip().lower()
         settings = load_settings()
@@ -437,7 +437,7 @@ def create_app(jarvis) -> FastAPI:
         if act == "toggle_offline_mode":
             jarvis.offline_mode = not jarvis.offline_mode
             try:
-                from settings_store import save_settings
+                from jarvis.core.settings_store import save_settings
                 saved = save_settings({"default_mode": "local" if jarvis.offline_mode else "cloud"})
                 if hasattr(jarvis, "settings") and isinstance(jarvis.settings, dict):
                     jarvis.settings["default_mode"] = saved["default_mode"]
@@ -452,7 +452,7 @@ def create_app(jarvis) -> FastAPI:
         if act == "toggle_gestures":
             gc = getattr(jarvis, "gesture_controller", None)
             if gc is None:
-                from settings_store import load_settings
+                from jarvis.core.settings_store import load_settings
                 if not load_settings().get("gestures_enabled", False):
                     return {"ok": False, "error": "Hand Gestures are off. Enable them in Settings -> Gestures & Camera."}
                 return {"ok": False, "error": "Gesture module not loaded"}
@@ -461,7 +461,7 @@ def create_app(jarvis) -> FastAPI:
             else:
                 res = await asyncio.to_thread(gc.start)
                 if isinstance(res, dict) and (res.get("error") or res.get("status") == "disabled"):
-                    from settings_store import save_settings
+                    from jarvis.core.settings_store import save_settings
                     save_settings({"gestures_enabled": False})
                     if isinstance(getattr(jarvis, "settings", None), dict):
                         jarvis.settings["gestures_enabled"] = False
@@ -500,8 +500,8 @@ def create_app(jarvis) -> FastAPI:
 
     @app.get("/api/hardware/cameras", dependencies=[Depends(verify_hud_session)])
     async def api_hardware_cameras(refresh: int = 0):
-        from gestures import list_available_cameras, resolve_gesture_camera
-        from settings_store import load_settings
+        from jarvis.vision.gestures import list_available_cameras, resolve_gesture_camera
+        from jarvis.core.settings_store import load_settings
 
         settings = load_settings()
         force = bool(refresh)
@@ -546,8 +546,8 @@ def create_app(jarvis) -> FastAPI:
 
     @app.get("/api/hardware/microphones", dependencies=[Depends(verify_hud_session)])
     async def api_hardware_microphones():
-        from settings_store import load_settings
-        from voice_offline import list_input_microphones
+        from jarvis.core.settings_store import load_settings
+        from jarvis.voice.voice_offline import list_input_microphones
 
         settings = load_settings()
         try:
@@ -574,8 +574,8 @@ def create_app(jarvis) -> FastAPI:
 
     @app.get("/api/ollama/models", dependencies=[Depends(verify_hud_session)])
     async def api_ollama_models():
-        from local_llm import list_ollama_models
-        from settings_store import load_settings
+        from jarvis.core.local_llm import list_ollama_models
+        from jarvis.core.settings_store import load_settings
 
         settings = load_settings()
         try:
@@ -594,9 +594,9 @@ def create_app(jarvis) -> FastAPI:
 
     @app.get("/api/settings", dependencies=[Depends(verify_hud_session)])
     async def get_settings():
-        from local_llm import list_ollama_models
-        from secrets_manager import has_secret
-        from settings_store import load_settings, needs_first_run_setup
+        from jarvis.core.local_llm import list_ollama_models
+        from jarvis.security.secrets_manager import has_secret
+        from jarvis.core.settings_store import load_settings, needs_first_run_setup
 
         settings = load_settings()
         try:
@@ -610,7 +610,7 @@ def create_app(jarvis) -> FastAPI:
 
         offline_voices = ["alba", "marius", "javert", "jean", "fantine", "cosette", "eponine", "azelma"]
         try:
-            from voice_offline import list_available_voices
+            from jarvis.voice.voice_offline import list_available_voices
             offline_voices = list_available_voices()
         except Exception:
             pass
@@ -633,9 +633,9 @@ def create_app(jarvis) -> FastAPI:
     async def update_settings(payload: Dict[str, Any]):
         import traceback
         from fastapi.responses import JSONResponse
-        from paths import DATA_DIR
-        from secrets_manager import delete_secret, has_secret, set_json_secret, set_secret
-        from settings_store import load_settings, needs_first_run_setup, save_settings
+        from jarvis.core.paths import DATA_DIR
+        from jarvis.security.secrets_manager import delete_secret, has_secret, set_json_secret, set_secret
+        from jarvis.core.settings_store import load_settings, needs_first_run_setup, save_settings
 
         try:
             prev = load_settings()
@@ -734,7 +734,7 @@ def create_app(jarvis) -> FastAPI:
                 "has_hf_token": has_secret("hf_token"),
             }
         except Exception as exc:
-            from secrets_manager import redact_secrets
+            from jarvis.security.secrets_manager import redact_secrets
 
             safe_err = redact_secrets(str(exc))
             try:
@@ -748,8 +748,8 @@ def create_app(jarvis) -> FastAPI:
 
     @app.post("/api/settings/factory_reset", dependencies=[Depends(verify_hud_session)])
     async def factory_reset():
-        from secrets_manager import wipe_all_secrets
-        from settings_store import needs_first_run_setup, reset_settings
+        from jarvis.security.secrets_manager import wipe_all_secrets
+        from jarvis.core.settings_store import needs_first_run_setup, reset_settings
 
         wipe_all_secrets()
         fresh = reset_settings()
@@ -761,7 +761,7 @@ def create_app(jarvis) -> FastAPI:
     @app.post("/api/settings/test", dependencies=[Depends(verify_hud_session)])
     async def test_settings_connection(payload: Dict[str, Any]):
         target = str(payload.get("target") or "").strip().lower()
-        from secrets_manager import get_secret
+        from jarvis.security.secrets_manager import get_secret
 
         if target == "gemini":
             cand_key = str(payload.get("gemini_api_key") or "").strip() or get_secret("gemini_api_key").strip()
@@ -788,7 +788,7 @@ def create_app(jarvis) -> FastAPI:
             model_name = str(payload.get("ollama_model") or "").strip()
             try:
                 import ollama
-                from local_llm import _load_ollama_settings, is_ollama_available
+                from jarvis.core.local_llm import _load_ollama_settings, is_ollama_available
                 cfg_s = _load_ollama_settings(getattr(jarvis, "config", None))
                 host = cfg_s["host"]
                 target_model = model_name or cfg_s["model"]
@@ -828,13 +828,13 @@ def create_app(jarvis) -> FastAPI:
             import time
             voice = str(payload.get("offline_tts_voice") or "").strip()
             if not voice:
-                from settings_store import load_settings
+                from jarvis.core.settings_store import load_settings
                 voice = str(load_settings().get("offline_tts_voice") or "alba")
             try:
                 t0 = time.perf_counter()
                 tts = jarvis._get_offline_tts() if hasattr(jarvis, "_get_offline_tts") else None
                 if tts is None:
-                    from voice_offline import OfflineTTS
+                    from jarvis.voice.voice_offline import OfflineTTS
                     tts = OfflineTTS()
                 await asyncio.to_thread(tts.speak, "Hi there, I'm Jarvis. My offline voice is ready.", voice)
                 dt_ms = int((time.perf_counter() - t0) * 1000)
@@ -846,14 +846,14 @@ def create_app(jarvis) -> FastAPI:
 
     @app.get("/api/procedures", dependencies=[Depends(verify_hud_session)])
     async def api_list_procedures():
-        from procedures import list_saved_procedures
+        from jarvis.memory.procedures import list_saved_procedures
         res = await asyncio.to_thread(list_saved_procedures)
         return {"ok": True, **res}
 
     @app.delete("/api/procedures/{proc_id}", dependencies=[Depends(verify_hud_session)])
     async def api_delete_procedure(proc_id: str):
         from fastapi.responses import JSONResponse
-        from procedures import delete_procedure
+        from jarvis.memory.procedures import delete_procedure
         res = await asyncio.to_thread(delete_procedure, proc_id, True)
         if not res.get("ok"):
             return JSONResponse(res, status_code=404)
@@ -924,7 +924,7 @@ def create_app(jarvis) -> FastAPI:
     async def api_memory_stats():
         stats = await asyncio.to_thread(_collect_memory_stats_sync)
         try:
-            from ai_memory_bridge import get_bridge_stats
+            from jarvis.memory.ai_memory_bridge import get_bridge_stats
 
             ext_stats = await asyncio.to_thread(get_bridge_stats)
             stats["external_threads"] = ext_stats["total_threads"]
@@ -944,8 +944,8 @@ def create_app(jarvis) -> FastAPI:
 
     @app.post("/api/memory/ingest")
     async def api_memory_ingest(request: Request, payload: Dict[str, Any] = Body(...)):
-        from ai_memory_bridge import PayloadTooLargeError, ingest_messages, verify_bridge_token
-        from secrets_manager import redact_secrets
+        from jarvis.memory.ai_memory_bridge import PayloadTooLargeError, ingest_messages, verify_bridge_token
+        from jarvis.security.secrets_manager import redact_secrets
 
         token = request.headers.get("x-jarvis-bridge-token", "")
         if not verify_bridge_token(token):
@@ -975,7 +975,7 @@ def create_app(jarvis) -> FastAPI:
 
     @app.get("/api/memory/ping")
     async def api_memory_ping(request: Request):
-        from ai_memory_bridge import verify_bridge_token
+        from jarvis.memory.ai_memory_bridge import verify_bridge_token
 
         token = request.headers.get("x-jarvis-bridge-token", "")
         if not verify_bridge_token(token):
@@ -986,7 +986,7 @@ def create_app(jarvis) -> FastAPI:
     async def api_memory_bridge_status(request: Request):
         if not _is_local_request(request):
             return JSONResponse({"ok": False, "error": "Localhost access only."}, status_code=403)
-        from ai_memory_bridge import get_bridge_stats, get_or_create_bridge_token
+        from jarvis.memory.ai_memory_bridge import get_bridge_stats, get_or_create_bridge_token
 
         tok = await asyncio.to_thread(get_or_create_bridge_token)
         stats = await asyncio.to_thread(get_bridge_stats)
@@ -1006,7 +1006,7 @@ def create_app(jarvis) -> FastAPI:
     async def api_memory_bridge_token(request: Request, payload: Optional[Dict[str, Any]] = Body(default=None)):
         if not _is_local_request(request):
             return JSONResponse({"ok": False, "error": "Localhost access only."}, status_code=403)
-        from ai_memory_bridge import get_or_create_bridge_token, rotate_bridge_token
+        from jarvis.memory.ai_memory_bridge import get_or_create_bridge_token, rotate_bridge_token
 
         rotate = bool(isinstance(payload, dict) and payload.get("rotate"))
         token = await asyncio.to_thread(rotate_bridge_token if rotate else get_or_create_bridge_token)
@@ -1014,8 +1014,8 @@ def create_app(jarvis) -> FastAPI:
 
     @app.post("/api/memory/import", dependencies=[Depends(verify_hud_session)])
     async def api_memory_import(file: UploadFile = File(...)):
-        from ai_memory_bridge import MAX_UPLOAD_BYTES, PayloadTooLargeError, import_export_file
-        from secrets_manager import redact_secrets
+        from jarvis.memory.ai_memory_bridge import MAX_UPLOAD_BYTES, PayloadTooLargeError, import_export_file
+        from jarvis.security.secrets_manager import redact_secrets
 
         try:
             raw_bytes = await file.read(MAX_UPLOAD_BYTES + 1)
@@ -1037,7 +1037,7 @@ def create_app(jarvis) -> FastAPI:
 
     @app.get("/api/memory/search", dependencies=[Depends(verify_hud_session)])
     async def api_memory_search(q: str = "", provider: str = "", limit: int = 20):
-        from ai_memory_bridge import search_external_memory
+        from jarvis.memory.ai_memory_bridge import search_external_memory
 
         try:
             results = await asyncio.to_thread(
@@ -1053,7 +1053,7 @@ def create_app(jarvis) -> FastAPI:
 
     @app.get("/api/memory/threads", dependencies=[Depends(verify_hud_session)])
     async def api_memory_threads(provider: str = "", limit: int = 30):
-        from ai_memory_bridge import list_external_threads
+        from jarvis.memory.ai_memory_bridge import list_external_threads
 
         try:
             threads = await asyncio.to_thread(list_external_threads, provider=provider, limit=limit)
@@ -1063,7 +1063,7 @@ def create_app(jarvis) -> FastAPI:
 
     @app.delete("/api/memory/threads/{thread_id}", dependencies=[Depends(verify_hud_session)])
     async def api_memory_delete_thread(thread_id: int):
-        from ai_memory_bridge import delete_external_thread
+        from jarvis.memory.ai_memory_bridge import delete_external_thread
 
         res = await asyncio.to_thread(delete_external_thread, thread_id)
         if not res.get("ok"):

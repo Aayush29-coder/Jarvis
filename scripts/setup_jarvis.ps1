@@ -1,5 +1,5 @@
 $ErrorActionPreference = "Stop"
-$JarvisDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$JarvisDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $JarvisDir
 
 Write-Host "[1/3] Installing Python dependencies..." -ForegroundColor Cyan

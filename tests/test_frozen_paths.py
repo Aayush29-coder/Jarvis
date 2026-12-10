@@ -6,7 +6,7 @@ import sys
 import pytest
 
 import main
-import paths
+from jarvis.core import paths
 
 
 def test_paths_app_dir_resolves_meipass_when_frozen(
@@ -44,12 +44,14 @@ def test_main_hud_dispatch_preserves_session_token_before_pop() -> None:
     script = (
         "import os, runpy, sys, types\n"
         "captured = {}\n"
-        "fake_hud = types.ModuleType('hud')\n"
+        "fake_hud = types.ModuleType('jarvis.desktop.hud')\n"
         "def _fake_hud_main():\n"
         "    captured['token'] = os.environ.get('JARVIS_SESSION_TOKEN', '')\n"
         "    captured['uvicorn_loaded'] = 'uvicorn' in sys.modules\n"
         "fake_hud.main = _fake_hud_main\n"
-        "sys.modules['hud'] = fake_hud\n"
+        "import jarvis, jarvis.desktop\n"
+        "jarvis.desktop.hud = fake_hud\n"
+        "sys.modules['jarvis.desktop.hud'] = fake_hud\n"
         "sys.argv = ['Jarvis.exe', '--hud']\n"
         "exit_code = None\n"
         "try:\n"

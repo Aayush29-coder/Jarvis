@@ -19,7 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, Union
 import ollama
 import requests
 
-from paths import APP_DIR
+from jarvis.core.paths import APP_DIR
 
 DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
 DEFAULT_LOCAL_MODEL = "qwen3.5:4b"
@@ -57,7 +57,7 @@ def _load_ollama_settings(config: Optional[Dict[str, Any]] = None) -> Dict[str, 
 
     settings_model = ""
     try:
-        from settings_store import load_settings
+        from jarvis.core.settings_store import load_settings
         st = load_settings()
         settings_model = str(st.get("local_model") or st.get("ollama_model") or "").strip()
     except Exception:
@@ -238,7 +238,7 @@ def local_vision_chat(
 
     profile = {"num_ctx": 4096, "vision_num_predict": 220, "keep_alive": settings["keep_alive"]}
     try:
-        from telemetry import get_local_power_profile
+        from jarvis.core.telemetry import get_local_power_profile
         profile = get_local_power_profile()
     except Exception:
         pass
@@ -462,7 +462,7 @@ def run_local_agent(
     for _ in range(max(1, int(max_steps))):
         profile = {"num_ctx": 8192, "agent_num_predict": 320, "keep_alive": target_keep_alive}
         try:
-            from telemetry import get_local_power_profile
+            from jarvis.core.telemetry import get_local_power_profile
             profile = get_local_power_profile()
         except Exception:
             pass
@@ -557,7 +557,7 @@ def run_local_agent(
 
             if status == "ok" and fname in DIRECT_RETURN_TOOLS:
                 try:
-                    from procedures import format_tool_reply
+                    from jarvis.memory.procedures import format_tool_reply
                     direct_reply = format_tool_reply(fname, result)
                 except Exception:
                     direct_reply = str(result)

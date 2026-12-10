@@ -15,7 +15,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import psutil
 
-from paths import DATA_DIR, DB_PATH
+from jarvis.core.paths import DATA_DIR, DB_PATH
 
 try:
     import pynvml  # type: ignore
@@ -87,7 +87,7 @@ def _get_ollama_status(config: Optional[Dict[str, Any]] = None) -> bool:
     if now - _OLLAMA_CACHE["ts"] < 3.0:
         return bool(_OLLAMA_CACHE["val"])
     try:
-        from local_llm import is_ollama_available
+        from jarvis.core.local_llm import is_ollama_available
         avail = bool(is_ollama_available(timeout=0.5, config=config))
     except Exception:
         avail = False
@@ -110,7 +110,7 @@ def _get_mcp_counts() -> Dict[str, int]:
         except Exception:
             pass
     try:
-        import mcp_client
+        import jarvis.core.mcp_client as mcp_client
         mgr = getattr(mcp_client, "_DEFAULT_MANAGER", None)
         if mgr is not None:
             connected = len(getattr(mgr, "_sessions", {}))
@@ -203,7 +203,7 @@ def get_telemetry_snapshot(jarvis: Any = None) -> Dict[str, Any]:
 
     local_model_name = "qwen3.5:4b"
     try:
-        from local_llm import _load_ollama_settings
+        from jarvis.core.local_llm import _load_ollama_settings
         local_model_name = _load_ollama_settings(cfg)["model"]
     except Exception:
         pass
@@ -228,7 +228,7 @@ def get_telemetry_snapshot(jarvis: Any = None) -> Dict[str, Any]:
 
     has_onshape = False
     try:
-        from secrets_manager import get_secret
+        from jarvis.security.secrets_manager import get_secret
         has_onshape = bool(get_secret("onshape.access_key"))
     except Exception:
         pass

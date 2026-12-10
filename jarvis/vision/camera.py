@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional
 import cv2
 from google.genai import types
 
-from actions import _call_vision_resilient
+from jarvis.tools.actions import _call_vision_resilient
 
 _CAMERA_LOCK = threading.Lock()
 
@@ -24,7 +24,7 @@ def _encode_frame_jpeg(frame, max_width: int = 800, quality: int = 80) -> bytes:
 
 def _open_webcam(explicit_source=None) -> Optional[cv2.VideoCapture]:
     try:
-        from gestures import resolve_gesture_camera
+        from jarvis.vision.gestures import resolve_gesture_camera
         cam_info = resolve_gesture_camera(explicit_source=explicit_source)
     except Exception:
         cam_info = None

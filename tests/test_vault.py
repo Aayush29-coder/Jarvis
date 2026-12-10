@@ -2,7 +2,7 @@
 
 from pathlib import Path
 import pytest
-import secrets_manager as sm
+import jarvis.security.secrets_manager as sm
 
 
 def test_vault_roundtrip_and_no_plaintext(isolated_data_dir: Path) -> None:

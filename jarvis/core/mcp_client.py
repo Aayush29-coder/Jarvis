@@ -21,7 +21,7 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
-from paths import DATA_DIR
+from jarvis.core.paths import DATA_DIR
 
 CREATE_NO_WINDOW = 0x08000000
 MCP_SERVERS_PATH: Path = DATA_DIR / "mcp_servers.json"

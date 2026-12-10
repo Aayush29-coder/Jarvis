@@ -67,10 +67,11 @@ _OCR_ENGINE: Optional[RapidOCR] = None
 _FASTEST_VISION_MODEL: Optional[str] = None
 _START_MENU_CACHE: Optional[Dict[str, Path]] = None
 _VISUAL_TASK_LOCK = threading.Lock()
-MACROS_PATH = Path("macros.json")  # resolved to DATA_DIR in register_tools via paths.py
+from jarvis.core.paths import CHROME_PROFILE_DIR, MACROS_JSON
 
+MACROS_PATH = MACROS_JSON
 _CDP_PORT = 9222
-_CDP_PROFILE_DIR = Path("chrome_profile")  # resolved to DATA_DIR in register_tools via paths.py
+_CDP_PROFILE_DIR = CHROME_PROFILE_DIR
 
 BROWSER_EXES = {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe", "vivaldi.exe", "arc.exe"}
 STOP_WORDS = {"my", "the", "a", "an", "file", "folder", "document", "find", "open", "please", "for", "me"}
@@ -827,7 +828,7 @@ def analyze_screen(
     )
     cfg = getattr(jarvis, "config", None) if jarvis is not None else None
 
-    from telemetry import get_local_power_profile
+    from jarvis.core.telemetry import get_local_power_profile
     profile = get_local_power_profile()
 
     try:
@@ -857,7 +858,7 @@ def analyze_screen(
                 quality=int(profile["vision_jpeg_quality"]),
             )
 
-    from local_llm import local_vision_chat
+    from jarvis.core.local_llm import local_vision_chat
     return local_vision_chat(
         prompt=question,
         image_bytes=img_bytes,
@@ -1659,7 +1660,7 @@ def _push_gesture_telemetry(jarvis: Any) -> None:
     if jarvis is None or not hasattr(jarvis, "_broadcast_async"):
         return
     try:
-        from telemetry import get_telemetry_snapshot
+        from jarvis.core.telemetry import get_telemetry_snapshot
         snap = get_telemetry_snapshot(jarvis)
         jarvis._broadcast_async({"type": "telemetry", "data": snap})
     except Exception:
@@ -1672,8 +1673,8 @@ def _control_camera_gestures_impl(
     jarvis: Any = None,
 ) -> str:
     """Start, stop, switch mode, or inspect local webcam hand-gesture control."""
-    import gestures
-    from settings_store import load_settings, save_settings
+    import jarvis.vision.gestures as gestures
+    from jarvis.core.settings_store import load_settings, save_settings
 
     raw = (action or "status").strip().lower()
     req_mode = (mode or "").strip().lower()
@@ -1846,7 +1847,7 @@ def register_tools(jarvis) -> List:
     """Registers Tier 0 CDP browser control, sub-second UI controls, cached app launcher, and optimized visual agent."""
     global MACROS_PATH, _CDP_PROFILE_DIR, _CDP_PORT, _ACTIVE_JARVIS
     _ACTIVE_JARVIS = jarvis
-    from paths import MACROS_JSON as _default_macros, CHROME_PROFILE_DIR as _default_profile
+    from jarvis.core.paths import MACROS_JSON as _default_macros, CHROME_PROFILE_DIR as _default_profile
     MACROS_PATH = Path(jarvis.config.get("paths", {}).get("macros_file") or str(_default_macros))
     _CDP_PROFILE_DIR = _default_profile
     _CDP_PORT = int(jarvis.config.get("cdp_port", 9222))
@@ -2167,7 +2168,7 @@ def register_tools(jarvis) -> List:
 
         if not matches:
             try:
-                from settings_store import load_settings
+                from jarvis.core.settings_store import load_settings
                 folder_strs = load_settings().get("doc_search_folders") or []
             except Exception:
                 folder_strs = []
@@ -3066,7 +3067,7 @@ def register_tools(jarvis) -> List:
 
     def search_external_ai_memory(query: str = "", provider: str = "") -> str:
         """Searches synced ChatGPT, Claude, Gemini, and imported external AI conversations. Leave provider empty to search ALL providers (ChatGPT, Claude, Gemini) in a single call. Call this tool ONCE with a short keyword query or empty string for the latest chats—do NOT call it separately for each provider."""
-        from ai_memory_bridge import search_external_memory
+        from jarvis.memory.ai_memory_bridge import search_external_memory
 
         q = (query or "").strip()
         raw_p = (provider or "").strip().lower()

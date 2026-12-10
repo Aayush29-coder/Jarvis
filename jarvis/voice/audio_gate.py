@@ -8,7 +8,7 @@ import numpy as np
 import sounddevice as sd
 
 from main import JarvisCore, Priority
-from voice_offline import resolve_input_microphone
+from jarvis.voice.voice_offline import resolve_input_microphone
 
 
 def _init_wake_model(wake_word: str):

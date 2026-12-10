@@ -1,16 +1,16 @@
 """
-paths.py — Centralised path resolution for Jarvis.
+jarvis/core/paths.py — Centralised path resolution for Jarvis.
 
 Rules
 -----
 * Never hardcode drive letters or personal user info in source code.
-* Import APP_DIR, DATA_DIR, and helpers from here everywhere else.
+* Import BASE_DIR, RESOURCE_DIR, APP_DIR, DATA_DIR, and helpers from here everywhere else.
 
 Resolution logic
 ----------------
-APP_DIR  - Directory that holds bundled assets / models:
+BASE_DIR / RESOURCE_DIR / APP_DIR - Directory that holds bundled assets / models / ui / config:
            • If running as a PyInstaller frozen exe  → sys._MEIPASS
-           • Otherwise                               → directory containing this file
+           • Otherwise                               → project root (walking up from jarvis/core/paths.py)
 DATA_DIR - Mutable runtime data (databases, logs, exports):
            • JARVIS_DATA_DIR env var if set
            • Otherwise %LOCALAPPDATA%\\Jarvis
@@ -21,13 +21,16 @@ import sys
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
-# APP_DIR – read-only bundled assets (models, static files, etc.)
+# BASE_DIR / RESOURCE_DIR / APP_DIR – read-only bundled assets (ui, models, config, etc.)
 # ---------------------------------------------------------------------------
 if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-    # Running inside a PyInstaller one-file bundle
-    APP_DIR: Path = Path(sys._MEIPASS)
+    # Running inside a PyInstaller bundle
+    BASE_DIR: Path = Path(sys._MEIPASS)
 else:
-    APP_DIR: Path = Path(__file__).resolve().parent
+    BASE_DIR: Path = Path(__file__).resolve().parents[2]
+
+RESOURCE_DIR: Path = BASE_DIR
+APP_DIR: Path = RESOURCE_DIR
 
 # ---------------------------------------------------------------------------
 # DATA_DIR – writable runtime data (db, logs, exports, json backups)
@@ -51,11 +54,14 @@ MEMORY_JSON: Path = DATA_DIR / "memory.json"
 MACROS_JSON: Path = DATA_DIR / "macros.json"
 CHROME_PROFILE_DIR: Path = DATA_DIR / "chrome_profile"
 LOG_DIR: Path = DATA_DIR / "logs"
+DEFAULT_PROCEDURES_JSON: Path = RESOURCE_DIR / "config" / "default_procedures.json"
 
 # Ensure log directory exists too
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 __all__ = [
+    "BASE_DIR",
+    "RESOURCE_DIR",
     "APP_DIR",
     "DATA_DIR",
     "DB_PATH",
@@ -64,4 +70,5 @@ __all__ = [
     "MACROS_JSON",
     "CHROME_PROFILE_DIR",
     "LOG_DIR",
+    "DEFAULT_PROCEDURES_JSON",
 ]

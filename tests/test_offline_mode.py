@@ -5,10 +5,10 @@ from fastapi.testclient import TestClient
 from ollama._utils import convert_function_to_tool
 import pytest
 
-import actions
-import local_llm
+from jarvis.tools import actions
+from jarvis.core import local_llm
 from main import JarvisCore
-from server import create_app
+from jarvis.core.server import create_app
 
 
 def test_all_offline_tools_convert_cleanly(isolated_data_dir: Path) -> None:
@@ -76,7 +76,7 @@ def test_list_open_taskbar_apps_returns_string() -> None:
 def test_battery_power_profile_scaling(monkeypatch: pytest.MonkeyPatch) -> None:
     import types
     import psutil
-    import telemetry
+    from jarvis.core import telemetry
 
     # Unplugged laptop -> battery eco profile
     monkeypatch.setattr(

@@ -4,11 +4,10 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 import pytest
 
-import hud
-import memory
-import procedures
+from jarvis.desktop import hud
+from jarvis.memory import memory, procedures
 from main import JarvisCore
-from server import create_app
+from jarvis.core.server import create_app
 
 
 @pytest.fixture(autouse=True)

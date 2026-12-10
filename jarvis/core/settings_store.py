@@ -13,7 +13,7 @@ from pathlib import Path
 import threading
 from typing import Any, Dict
 
-from paths import DATA_DIR
+from jarvis.core.paths import DATA_DIR
 
 _LOCK = threading.Lock()
 
@@ -266,7 +266,7 @@ def needs_first_run_setup() -> bool:
     if settings.get("default_mode") == "local":
         return False
     try:
-        from secrets_manager import has_secret
+        from jarvis.security.secrets_manager import has_secret
         if has_secret("gemini_api_key"):
             return False
     except Exception:

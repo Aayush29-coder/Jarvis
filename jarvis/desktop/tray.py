@@ -13,10 +13,13 @@ from PIL import Image, ImageDraw
 import psutil
 import pystray
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parents[2]
+if not getattr(sys, "frozen", False) and str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
 MAIN_SCRIPT = BASE_DIR / "main.py"
-HUD_SCRIPT = BASE_DIR / "hud.py"
-DOT_SCRIPT = BASE_DIR / "status_dot.py"
+HUD_SCRIPT = BASE_DIR / "jarvis" / "desktop" / "hud.py"
+DOT_SCRIPT = BASE_DIR / "jarvis" / "desktop" / "status_dot.py"
 BOOT_LOG = BASE_DIR / "jarvis_boot.log"
 SERVER_URL = "http://127.0.0.1:8000"
 CREATE_NO_WINDOW = 0x08000000
@@ -253,7 +256,12 @@ class JarvisTrayApp:
         self.icon.run()
 
 
-if __name__ == "__main__":
+def main() -> None:
+    """Entry point for running the JARVIS system tray controller."""
     if not _acquire_single_instance_mutex():
         sys.exit(0)
     JarvisTrayApp().run()
+
+
+if __name__ == "__main__":
+    main()

@@ -15,8 +15,8 @@ from urllib.parse import urlparse
 import requests
 from requests.auth import HTTPBasicAuth
 
-from paths import DATA_DIR
-from secrets_manager import get_secret
+from jarvis.core.paths import DATA_DIR
+from jarvis.security.secrets_manager import get_secret
 
 ONSHAPE_API_BASE = "https://cad.onshape.com/api"
 

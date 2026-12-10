@@ -21,7 +21,7 @@ def isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("JARVIS_DATA_DIR", str(data_dir))
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
 
-    import paths
+    from jarvis.core import paths
 
     monkeypatch.setattr(paths, "DATA_DIR", data_dir)
     monkeypatch.setattr(paths, "DB_PATH", data_dir / "jarvis_memory.db")
@@ -36,18 +36,18 @@ def isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     )
 
     # Patch settings_store & secrets_manager cached constants
-    import settings_store
+    from jarvis.core import settings_store
 
     monkeypatch.setattr(settings_store, "DATA_DIR", data_dir, raising=False)
     monkeypatch.setattr(settings_store, "SETTINGS_PATH", data_dir / "settings.json")
 
-    import secrets_manager
+    from jarvis.security import secrets_manager
 
     monkeypatch.setattr(secrets_manager, "DATA_DIR", data_dir, raising=False)
 
     # Reset memory.py DB/Chroma state if already imported
-    if "memory" in sys.modules:
-        import memory
+    if "jarvis.memory.memory" in sys.modules:
+        from jarvis.memory import memory
 
         old_conn = getattr(memory._tls, "conn", None)
         if old_conn is not None:
@@ -66,8 +66,8 @@ def isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         monkeypatch.setattr(memory, "_chroma_collection", None)
 
     # Reset procedures.py DB/Chroma state if already imported
-    if "procedures" in sys.modules:
-        import procedures
+    if "jarvis.memory.procedures" in sys.modules:
+        from jarvis.memory import procedures
 
         old_pconn = getattr(procedures._TLS, "conn", None)
         if old_pconn is not None:
@@ -81,14 +81,14 @@ def isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         monkeypatch.setattr(procedures, "_PROC_COLLECTION", None)
         monkeypatch.setattr(procedures, "_INITIALIZED", False)
 
-    if "mcp_client" in sys.modules:
-        import mcp_client
+    if "jarvis.core.mcp_client" in sys.modules:
+        from jarvis.core import mcp_client
 
         monkeypatch.setattr(mcp_client, "DATA_DIR", data_dir)
         monkeypatch.setattr(mcp_client, "MCP_SERVERS_PATH", data_dir / "mcp_servers.json")
 
-    if "ai_memory_bridge" in sys.modules:
-        import ai_memory_bridge
+    if "jarvis.memory.ai_memory_bridge" in sys.modules:
+        from jarvis.memory import ai_memory_bridge
 
         old_ext = getattr(ai_memory_bridge._TLS, "conn", None)
         if old_ext is not None:
@@ -103,7 +103,11 @@ def isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     yield data_dir
 
     # Clean up thread-local SQLite handles before tmp_path teardown on Windows
-    for mod_name, tls_attr in (("memory", "_tls"), ("procedures", "_TLS"), ("ai_memory_bridge", "_TLS")):
+    for mod_name, tls_attr in (
+        ("jarvis.memory.memory", "_tls"),
+        ("jarvis.memory.procedures", "_TLS"),
+        ("jarvis.memory.ai_memory_bridge", "_TLS"),
+    ):
         if mod_name in sys.modules:
             mod = sys.modules[mod_name]
             tls_obj = getattr(mod, tls_attr, None)

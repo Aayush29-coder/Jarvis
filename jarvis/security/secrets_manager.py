@@ -20,7 +20,7 @@ import sys
 import threading
 from typing import Any, Dict, Optional
 
-from paths import DATA_DIR
+from jarvis.core.paths import DATA_DIR
 
 CRYPTPROTECT_UI_FORBIDDEN = 0x01
 CRYPTPROTECT_LOCAL_MACHINE = 0x04  # Explicitly NEVER set: vault is strictly current-user scope
