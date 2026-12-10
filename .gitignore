@@ -1,51 +1,35 @@
-﻿# Python packaging metadata
-*.egg-info/
-.eggs/
-
-# Local runtime and migration files
-.memory_migrated
-vault.bin
-vault.bin.*
-
-# Credentials and local configuration
-.env
-.env.*
-credentials.json
-token.json
-mcp_servers.json
-
-# Local databases and memory stores
-*.db
-.sqlite
-*.db-shm
-*.db-wal
-chroma_db/
-memory_db/
-data/
-data_test/
-
-# Browser profiles and exports
-chrome_profile/
-exports/
-
-# Logs
-*.log
-build_log.txt
-
-# Temporary editor files
-*.swp
-*.swo
-*~
-
-# Python cache
-_pycache_/
-.pytest_cache/
+# Python & Virtual Environment
+.venv/
+venv/
+__pycache__/
 *.py[cod]
+.pytest_cache/
+*.egg-info/
 
-# Build outputs
+# Build & Release Binaries
 build/
 dist/
 release/
+build_log.txt
 
-# Local user macros
+# Personal Data, Chrome Profile, Databases & Secrets
+.env
+.env.*
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.log
+settings.json
+user_profile.json
+memory.json
 macros.json
+chroma/
+memory_db/
+user_data/
+logs/
+chrome_profile/
+.memory_migrated
+scratch/
