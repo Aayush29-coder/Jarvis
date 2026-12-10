@@ -23,14 +23,14 @@ def test_record_parameterization_sanitization_and_safety_gates(isolated_data_dir
         is None
     )
 
-    # Soft error output must be refused
+    # Soft error output must be refused even for cacheable read-only tools
     assert (
         procedures.record_successful_trace(
-            "click button",
+            "inspect browser page",
             [
                 {
-                    "tool": "browser_dom_action",
-                    "args": {"action": "click"},
+                    "tool": "browser_inspect_page",
+                    "args": {"filter_query": ""},
                     "status": "ok",
                     "output": {"status": "cdp_not_connected"},
                 }
@@ -52,6 +52,76 @@ def test_record_parameterization_sanitization_and_safety_gates(isolated_data_dir
     assert pid is not None
     procs = {p["id"]: p for p in procedures.list_saved_procedures()["procedures"]}
     assert "{{query}}" in procs[pid]["intent_template"]
+
+
+def test_safe_cacheable_tools_excludes_mutating_and_write_tools(isolated_data_dir: Path) -> None:
+    disallowed_tools = [
+        "manage_daily_plan",
+        "list_or_delete_reminders",
+        "browser_dom_action",
+        "open_app_or_url",
+        "quick_desktop_action",
+        "find_and_open_file",
+        "open_windows_setting",
+        "set_system_volume",
+        "set_screen_brightness",
+        "take_screen_snip",
+        "launch_jarvis_browser",
+        "set_reminder",
+        "remember_note",
+        "forget_memory",
+        "update_user_profile",
+        "organize_folder",
+        "write_clipboard",
+        "dictate_text",
+        "control_camera_gestures",
+        "list_mcp_tools",
+        "call_mcp_tool",
+        "export_onshape_stl",
+        "send_email",
+    ]
+    for tool_name in disallowed_tools:
+        assert tool_name not in procedures.SAFE_CACHEABLE_TOOLS
+        assert (
+            procedures.record_successful_trace(
+                f"run {tool_name} automatically",
+                [{"tool": tool_name, "args": {"action": "delete"}, "status": "ok"}],
+            )
+            is None
+        )
+
+    # Even if an old DB row exists for a disallowed tool, replay MUST be blocked
+    procedures._ensure_initialized()
+    conn = procedures._get_conn()
+    invoked = []
+    registry = {}
+    for idx, tname in enumerate(("manage_daily_plan", "list_or_delete_reminders", "browser_dom_action")):
+        phrase = f"legacy replay command {idx}"
+        conn.execute(
+            """
+            INSERT INTO procedures
+            (id, intent_template, regex_pattern, params_json, steps_json,
+             risk_level, status, success_count, fail_count, last_used, created_at)
+            VALUES (?,?,?,?,?, 'safe', 'active', 1, 0, '', '2026-01-01T00:00:00')
+            """,
+            (
+                f"legacy_{idx}",
+                phrase,
+                f"^{phrase}$",
+                "[]",
+                f'[{{"tool": "{tname}", "args": {{}}}}]',
+            ),
+        )
+        registry[tname] = lambda **_kw: invoked.append(tname) or {"status": "ok"}
+    conn.commit()
+
+    for idx in range(3):
+        assert procedures.try_execute_procedure(f"legacy replay command {idx}", registry) is None
+    assert invoked == []
+
+    # Genuine read-only lookup tools remain permitted
+    for ro_tool in ("recall_notes", "get_current_datetime", "browser_inspect_page"):
+        assert ro_tool in procedures.SAFE_CACHEABLE_TOOLS
 
 
 def test_replay_new_slot_and_self_healing_stale(isolated_data_dir: Path) -> None:

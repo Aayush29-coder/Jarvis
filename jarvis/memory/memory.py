@@ -282,6 +282,7 @@ def append_session_turn(
     if not u and not j:
         return
 
+    _init_sqlite()
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     conn = _get_conn()
     cur = conn.execute(
@@ -622,6 +623,7 @@ def recall_notes(query: str = "") -> Dict[str, Any]:
     """Recalls past notes, facts, and conversation turns via semantic (ChromaDB) + keyword (SQLite) search.
     Call this whenever the user asks about anything discussed in earlier sessions.
     """
+    _init_sqlite()
     conn = _get_conn()
 
     # No query → return full profile + recent facts
@@ -686,31 +688,86 @@ def recall_notes(query: str = "") -> Dict[str, Any]:
     return results
 
 
+def _escape_like(value: str) -> str:
+    """Escape SQLite LIKE wildcard characters so forget/search matches literally."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def forget_memory(query: str) -> Dict[str, Any]:
-    """Removes notes/facts matching a keyword from persistent memory."""
-    q = query.strip().lower()
+    """Removes matching facts, conversation turns, and vector records from persistent memory."""
+    q = (query or "").strip().lower()
     if not q:
         return {"error": "Provide a keyword to forget."}
+
+    _init_sqlite()
     conn = _get_conn()
-    before_facts = conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
-    conn.execute("DELETE FROM facts WHERE LOWER(key) LIKE ? OR LOWER(value) LIKE ?", (f"%{q}%", f"%{q}%"))
+    like_pat = f"%{_escape_like(q)}%"
+
+    fact_rows = conn.execute(
+        "SELECT key FROM facts WHERE LOWER(key) LIKE ? ESCAPE '\\' OR LOWER(value) LIKE ? ESCAPE '\\'",
+        (like_pat, like_pat),
+    ).fetchall()
+    turn_rows = conn.execute(
+        "SELECT id FROM turns WHERE LOWER(user_text) LIKE ? ESCAPE '\\' OR LOWER(jarvis_text) LIKE ? ESCAPE '\\'",
+        (like_pat, like_pat),
+    ).fetchall()
+
+    cur_facts = conn.execute(
+        "DELETE FROM facts WHERE LOWER(key) LIKE ? ESCAPE '\\' OR LOWER(value) LIKE ? ESCAPE '\\'",
+        (like_pat, like_pat),
+    )
+    cur_turns = conn.execute(
+        "DELETE FROM turns WHERE LOWER(user_text) LIKE ? ESCAPE '\\' OR LOWER(jarvis_text) LIKE ? ESCAPE '\\'",
+        (like_pat, like_pat),
+    )
     conn.commit()
-    after_facts = conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
-    # Also remove from ChromaDB by filtering (best effort)
+
+    removed_facts = max(0, int(cur_facts.rowcount if cur_facts.rowcount is not None else len(fact_rows)))
+    removed_turns = max(0, int(cur_turns.rowcount if cur_turns.rowcount is not None else len(turn_rows)))
+
+    # Remove matching ChromaDB vectors (both deterministic IDs and full text/semantic matches)
+    ids_to_delete = {f"fact_{r['key']}" for r in fact_rows} | {f"turn_{r['id']}" for r in turn_rows}
     col = _get_chroma()
     if col is not None:
         try:
-            res = col.query(query_texts=[query], n_results=20)
-            ids_to_delete = [
-                id_
-                for id_, doc in zip(res.get("ids", [[]])[0], res.get("documents", [[]])[0])
-                if q in doc.lower()
-            ]
-            if ids_to_delete:
-                col.delete(ids=ids_to_delete)
+            with _chroma_lock:
+                existing_ids = None
+                if callable(getattr(col, "get", None)):
+                    try:
+                        all_res = col.get() or {}
+                        raw_ids = all_res.get("ids") or []
+                        existing_ids = set(raw_ids)
+                        for id_, doc in zip(raw_ids, all_res.get("documents") or []):
+                            if doc and q in str(doc).lower():
+                                ids_to_delete.add(id_)
+                    except Exception:
+                        existing_ids = None
+
+                if callable(getattr(col, "query", None)):
+                    try:
+                        res = col.query(query_texts=[query], n_results=50)
+                        for id_, doc in zip(
+                            (res.get("ids") or [[]])[0],
+                            (res.get("documents") or [[]])[0],
+                        ):
+                            if doc and q in str(doc).lower():
+                                ids_to_delete.add(id_)
+                    except Exception:
+                        pass
+
+                if existing_ids is not None:
+                    ids_to_delete &= existing_ids
+
+                if ids_to_delete:
+                    col.delete(ids=sorted(ids_to_delete))
         except Exception as exc:
             logging.warning("ChromaDB forget: %s", exc)
-    return {"status": "forgotten", "removed_facts": before_facts - after_facts}
+
+    return {
+        "status": "forgotten",
+        "removed_facts": removed_facts,
+        "removed_turns": removed_turns,
+    }
 
 
 

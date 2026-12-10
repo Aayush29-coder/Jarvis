@@ -12,6 +12,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -26,6 +27,7 @@ CRYPTPROTECT_UI_FORBIDDEN = 0x01
 CRYPTPROTECT_LOCAL_MACHINE = 0x04  # Explicitly NEVER set: vault is strictly current-user scope
 _ENTROPY_BYTES = b"JarvisAssistant-DPAPI-Vault-v1"
 _LOCK = threading.Lock()
+_LOG = logging.getLogger(__name__)
 
 _REDACT_PATTERNS = (
     re.compile(r"AIza[A-Za-z0-9_-]{20,}"),
@@ -181,10 +183,12 @@ def _read_vault() -> Dict[str, Any]:
         return {}
     raw = vault_path.read_bytes()
     if not raw:
-        return {}
+        raise ValueError(f"Credential vault '{vault_path}' exists but is empty or corrupted.")
     plaintext = _dpapi_unprotect(raw)
     data = json.loads(plaintext.decode("utf-8"))
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Credential vault '{vault_path}' payload is not a JSON object.")
+    return data
 
 
 def _write_vault(data: Dict[str, Any]) -> None:
@@ -205,28 +209,54 @@ def get_secret(key_name: str, default: str = "") -> str:
             vault = _read_vault()
             val = vault.get(key_name)
             return str(val) if val is not None else default
-        except Exception:
+        except Exception as exc:
+            _LOG.error(
+                "Failed to read credential vault '%s': %s",
+                _get_vault_path(),
+                redact_secrets(str(exc)),
+            )
             return default
 
 
 def set_secret(key_name: str, value: str) -> None:
-    """Encrypt and store a secret inside the DPAPI vault."""
+    """Encrypt and store a secret inside the DPAPI vault.
+
+    Fails closed if an existing vault file cannot be read, decrypted, or parsed,
+    preserving the existing file untouched instead of overwriting it with {}.
+    """
     with _LOCK:
-        try:
-            vault = _read_vault()
-        except Exception:
+        vault_path = _get_vault_path()
+        if vault_path.exists():
+            try:
+                vault = _read_vault()
+            except Exception as exc:
+                _LOG.error(
+                    "Refusing to overwrite existing credential vault '%s' after read/decrypt failure: %s",
+                    vault_path,
+                    redact_secrets(str(exc)),
+                )
+                raise
+        else:
             vault = {}
         vault[key_name] = value
         _write_vault(vault)
 
 
 def delete_secret(key_name: str) -> None:
-    """Remove a secret from the DPAPI vault."""
+    """Remove a secret from the DPAPI vault (fails closed if existing vault is unreadable)."""
     with _LOCK:
+        vault_path = _get_vault_path()
+        if not vault_path.exists():
+            return
         try:
             vault = _read_vault()
-        except Exception:
-            return
+        except Exception as exc:
+            _LOG.error(
+                "Refusing to modify existing credential vault '%s' during delete after read/decrypt failure: %s",
+                vault_path,
+                redact_secrets(str(exc)),
+            )
+            raise
         if key_name in vault:
             vault.pop(key_name, None)
             if vault:

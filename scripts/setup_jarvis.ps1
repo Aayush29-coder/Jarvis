@@ -21,6 +21,18 @@ $sc.Save()
 
 Write-Host "Shortcut created: $shortcutPath -> $($sc.TargetPath)" -ForegroundColor Green
 Write-Host "[3/3] Starting Jarvis silently in system tray..." -ForegroundColor Cyan
-Get-Process python, pythonw -ErrorAction SilentlyContinue | Stop-Process -Force
+$jarvisDirPattern = [regex]::Escape($JarvisDir)
+Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" -ErrorAction SilentlyContinue |
+    Where-Object {
+        $cmd = $_.CommandLine
+        $cmd -and (
+            ($cmd -match $jarvisDirPattern -and $cmd -match '(?i)(?:^|[\s"\x27\\/])(?:main|tray|hud|status_dot)\.py(?:$|[\s"\x27])') -or
+            $cmd -match '(?i)(?:^|[\s"\x27\\/])jarvis[\\/]desktop[\\/](?:tray|hud|status_dot)\.py(?:$|[\s"\x27])' -or
+            $cmd -match '(?i)(?:^|[\s"\x27])tray\.py(?:$|[\s"\x27])'
+        )
+    } |
+    ForEach-Object {
+        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+    }
 Start-Process $shortcutPath
 Write-Host "Done! Look for the JARVIS orb icon in your bottom-right taskbar tray." -ForegroundColor Green

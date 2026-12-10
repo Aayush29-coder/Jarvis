@@ -345,3 +345,16 @@ def test_pyinstaller_spec_blocks_sensitive_files() -> None:
     # Bundled read-only application assets MUST pass
     assert is_blocked(("ui/hud.html", "app/ui/hud.html", "DATA")) is False
     assert is_blocked(("config/default_procedures.json", "app/config/default_procedures.json", "DATA")) is False
+
+
+def test_prompt_safety_boundary_and_targeted_setup_stop() -> None:
+    main_text = (_ROOT / "main.py").read_text(encoding="utf-8")
+    assert "never refuse a task" not in main_text.lower()
+    for py_file in (_ROOT / "jarvis").rglob("*.py"):
+        assert "never refuse a task" not in py_file.read_text(encoding="utf-8").lower()
+    assert "respect user approval and safety checks" in main_text.lower()
+
+    setup_ps1 = (_ROOT / "scripts" / "setup_jarvis.ps1").read_text(encoding="utf-8")
+    assert "Get-Process python" not in setup_ps1
+    assert "Win32_Process" in setup_ps1
+    assert "CommandLine" in setup_ps1

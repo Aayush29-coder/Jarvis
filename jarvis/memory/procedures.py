@@ -22,33 +22,21 @@ from typing import Any, Callable, Dict, List, Optional
 
 from jarvis.core.paths import APP_DIR, DATA_DIR, DB_PATH, DEFAULT_PROCEDURES_JSON
 
+# Strictly read-only, side-effect-free lookup tools eligible for 0-token Tier-0 auto-replay.
+# Any tool that mutates local/OS/browser state, deletes data, launches apps/URLs, or spawns
+# external commands/subprocesses MUST NOT be included here.
 SAFE_CACHEABLE_TOOLS = frozenset({
-    "open_app_or_url",
-    "quick_desktop_action",
-    "find_and_open_file",
-    "open_windows_setting",
-    "set_system_volume",
-    "set_screen_brightness",
-    "take_screen_snip",
     "read_clipboard",
     "inspect_active_app",
     "list_open_taskbar_apps",
-    "launch_jarvis_browser",
     "browser_inspect_page",
-    "browser_dom_action",
     "get_current_datetime",
-    "set_reminder",
-    "manage_daily_plan",
-    "list_or_delete_reminders",
-    "remember_note",
     "recall_notes",
     "get_jarvis_briefing",
     "search_local_documents",
-    "list_mcp_tools",
     "list_onshape_documents",
     "list_onshape_parts",
     "ask_local_brain",
-    "control_camera_gestures",
 })
 
 _STARTER_PATH = DEFAULT_PROCEDURES_JSON

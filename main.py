@@ -768,7 +768,9 @@ class JarvisCore:
             system_prompt = (
                 "You are Jarvis, an ultra-fast autonomous local Windows assistant running offline."
                 f"{user_line}{ctx_line} "
-                "Use the available tools when needed to fulfill the user's request, then answer concisely. "
+                "Use the available tools when needed to fulfill safe, authorized user requests, then answer concisely. "
+                "Destructive, privileged, or external-side-effect actions must respect user approval and safety checks; "
+                "decline or request confirmation whenever an action is unsafe or unauthorized. "
                 "ALWAYS call analyze_screen(question=...) (never browser DOM readers) when asked what is visually on screen or inside an image. "
                 "ALWAYS call list_open_taskbar_apps() (never guess from screenshots) when asked what apps or windows are open. "
                 "ALWAYS call control_camera_gestures(action='start'|'stop'|'status'|'mode', mode='desktop'|'media'|'cad') when asked to open, start, stop, or switch camera hand gesture modes. "
@@ -917,7 +919,8 @@ class JarvisCore:
         base_instruction = (
             "You are Jarvis, an ultra-fast autonomous Windows assistant. "
             f"LOCAL TIME: {now_stamp}.{user_meta} "
-            "ALWAYS speak strictly in concise, straightforward English (1 short sentence after running any tool). Never refuse a task. "
+            "ALWAYS speak strictly in concise, straightforward English (1 short sentence after running any tool). "
+            "Destructive, privileged, or external-side-effect actions must respect user approval and safety checks; decline or ask for confirmation whenever an action is unsafe or unauthorized. "
             "FASTEST TOOL ROUTING (ALWAYS PICK THE FASTEST TIER):\n"
             "1. BROWSER PAGES & WEBSITES: Use browser_dom_action (click/type/navigate/new_tab/switch_tab/close_tab/read_text) and browser_inspect_page FIRST (<30ms, 0 screenshots). Never call analyze_screen or execute_visual_task to read or click normal webpage elements when CDP is available.\n"
             "2. TABS & WINDOWS ('new tab', 'close tab', 'next/previous tab', 'refresh', 'minimize', 'maximize', 'switch window'): Call quick_desktop_action immediately (<15ms).\n"
