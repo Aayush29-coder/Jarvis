@@ -52,7 +52,7 @@ import queue
 import re
 import secrets
 import threading
-from typing import Any, Callable, Dict, List, Optional, Set, get_args, get_origin
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, get_args, get_origin
 
 if sys.stdout is None or sys.stderr is None:
     from jarvis.core.paths import LOG_DIR as _LOG_DIR
@@ -123,11 +123,19 @@ def _build_function_declaration(fn: Callable) -> types.FunctionDeclaration:
         properties=properties,
         required=required if required else None,
     )
-    return types.FunctionDeclaration(
-        name=fn.__name__,
-        description=first_desc,
-        parameters=schema,
-    )
+    decl_kwargs: Dict[str, Any] = {
+        "name": fn.__name__,
+        "description": first_desc,
+        "parameters": schema,
+    }
+    behavior_cls = getattr(types, "Behavior", None)
+    if behavior_cls is not None and hasattr(behavior_cls, "BLOCKING"):
+        decl_kwargs["behavior"] = behavior_cls.BLOCKING
+    try:
+        return types.FunctionDeclaration(**decl_kwargs)
+    except TypeError:
+        decl_kwargs.pop("behavior", None)
+        return types.FunctionDeclaration(**decl_kwargs)
 
 
 class AudioSpeakerPlayer:
@@ -318,6 +326,8 @@ class JarvisCore:
         self.muted: bool = False
         self.offline_mode: bool = self.settings.get("default_mode") == "local"
         self.live_active: bool = False
+        self.live_audio_paused: bool = False
+        self.voice_listener_active: bool = False
         self.camera_live_enabled: bool = False
         self.latest_camera_jpeg: Optional[bytes] = None
         self.latest_camera_ts: float = 0.0
@@ -344,6 +354,106 @@ class JarvisCore:
         self.tool_registry: Dict[str, Callable] = {}
         self.tool_declarations: List[types.Tool] = []
         self.hud_session_token: str = HUD_SESSION_TOKEN
+
+        from jarvis.security.permission_broker import PermissionBroker, set_permission_broker
+        self.permission_broker = PermissionBroker(core=self)
+        set_permission_broker(self.permission_broker)
+
+    def is_voice_approval_active(self) -> bool:
+        """Return True if an active voice pipeline (live or offline TTS+STT) is listening."""
+        if getattr(self, "muted", False):
+            return False
+        return bool(getattr(self, "live_active", False) or getattr(self, "voice_listener_active", False))
+
+    def is_approval_mic_suppressed(self) -> bool:
+        """Return True while an approval TTS prompt is playing or within its 300ms echo cooldown."""
+        broker = getattr(self, "permission_broker", None)
+        if broker is not None and hasattr(broker, "is_mic_suppressed"):
+            return bool(broker.is_mic_suppressed())
+        return False
+
+    def is_live_mic_paused(self) -> bool:
+        """Return True when Gemini Live must pause mic forwarding (pending approval or TTS echo)."""
+        broker = getattr(self, "permission_broker", None)
+        if broker is not None and hasattr(broker, "is_live_mic_paused"):
+            return bool(broker.is_live_mic_paused())
+        return self.is_approval_mic_suppressed()
+
+    @staticmethod
+    def _format_live_tool_response(result: Any, status_str: str) -> Dict[str, Any]:
+        """Normalize tool output with explicit completed/failed/denied status for Gemini Live."""
+        if status_str == "denied":
+            if isinstance(result, dict):
+                out = dict(result)
+                out["status"] = "denied"
+                out.setdefault("execution_status", "denied")
+                return out
+            return {"status": "denied", "execution_status": "denied", "message": str(result)}
+
+        if status_str == "error":
+            if isinstance(result, dict):
+                out = dict(result)
+                if out.get("status") not in (None, "failed"):
+                    out.setdefault("detail_status", out.get("status"))
+                out["status"] = "failed"
+                out["execution_status"] = "failed"
+                return out
+            return {"status": "failed", "execution_status": "failed", "error": str(result)}
+
+        if isinstance(result, dict):
+            out = dict(result)
+            if out.get("status") not in (None, "completed"):
+                out.setdefault("detail_status", out.get("status"))
+            out["status"] = "completed"
+            out["execution_status"] = "completed"
+            return out
+        return {"status": "completed", "execution_status": "completed", "result": result}
+
+    async def execute_tool_call(
+        self,
+        fname: str,
+        fargs: Dict[str, Any],
+        *,
+        decision: Optional[Any] = None,
+        task_id: Optional[str] = None,
+    ) -> tuple[Any, str]:
+        """Enforce PermissionBroker approval centrally and await full execution before returning."""
+        from jarvis.security.permission_broker import make_denied_result
+
+        eff_decision = decision
+        if eff_decision is None:
+            eff_decision = await self.permission_broker.request_approval(fname, fargs, task_id=task_id)
+        if not eff_decision.approved:
+            self.log_and_broadcast(
+                "Permission",
+                f"Denied {fname} ({eff_decision.tier}, reason={eff_decision.reason}).",
+            )
+            return make_denied_result(fname, eff_decision), "denied"
+
+        fn = self.tool_registry.get(fname)
+        if fn is None:
+            return {"error": f"Unknown tool: {fname}"}, "error"
+        try:
+            result = await asyncio.to_thread(fn, **fargs)
+            status_str = "error" if (isinstance(result, dict) and "error" in result) else "ok"
+            return result, status_str
+        except Exception as exc:
+            return {"error": str(exc)}, "error"
+
+    async def execute_tool_batch(
+        self,
+        calls: Sequence[Tuple[str, Dict[str, Any]]],
+        *,
+        task_id: Optional[str] = None,
+    ) -> List[Tuple[Any, str]]:
+        """Consolidate batch approval once per task and execute each approved call to completion."""
+        decisions = await self.permission_broker.request_batch_approval(calls, task_id=task_id)
+        outcomes: List[Tuple[Any, str]] = []
+        for (fname, fargs), dec in zip(calls, decisions):
+            outcomes.append(
+                await self.execute_tool_call(fname, fargs, decision=dec, task_id=task_id)
+            )
+        return outcomes
 
     def _get_offline_tts(self):
         if self._pocket_tts is None:
@@ -759,6 +869,7 @@ class JarvisCore:
                 "duration_ms": duration_ms,
             })
 
+        task_id = self.permission_broker.begin_task()
         try:
             tool_map = self.get_offline_tool_map()
             uname = str(self.settings.get("user_name") or "").strip()
@@ -771,6 +882,7 @@ class JarvisCore:
                 "Use the available tools when needed to fulfill safe, authorized user requests, then answer concisely. "
                 "Destructive, privileged, or external-side-effect actions must respect user approval and safety checks; "
                 "decline or request confirmation whenever an action is unsafe or unauthorized. "
+                "Never tell the user an action is completed until you receive a tool response confirming status=completed. "
                 "ALWAYS call analyze_screen(question=...) (never browser DOM readers) when asked what is visually on screen or inside an image. "
                 "ALWAYS call list_open_taskbar_apps() (never guess from screenshots) when asked what apps or windows are open. "
                 "ALWAYS call control_camera_gestures(action='start'|'stop'|'status'|'mode', mode='desktop'|'media'|'cad') when asked to open, start, stop, or switch camera hand gesture modes. "
@@ -786,6 +898,8 @@ class JarvisCore:
                 config=self.config,
                 on_tool_event=_on_tool_event,
                 voice_mode=voice_mode,
+                permission_broker=self.permission_broker,
+                task_id=task_id,
             )
             tools_used = agent_res.get("tools_used") or []
             if tools_used and all(t.get("status") == "ok" for t in tools_used):
@@ -829,6 +943,7 @@ class JarvisCore:
                 self.speak_offline(friendly)
             return friendly
         finally:
+            self.permission_broker.end_task(task_id)
             tts_busy = bool(self._pocket_tts and self._pocket_tts.is_speaking) or self.offline_tts.is_busy()
             if not tts_busy:
                 self.set_state("SETUP_REQUIRED" if self.setup_required else "ASLEEP")
@@ -839,33 +954,44 @@ class JarvisCore:
         self.set_state("LISTENING")
         self.log_and_broadcast("VoiceLocal", "Listening (Local)...")
         stt_model = str(self.settings.get("offline_stt_model") or "base.en")
+        prev_voice_active = self.voice_listener_active
+        self.voice_listener_active = True
         try:
-            stt = self._get_offline_stt()
-            transcript = await asyncio.to_thread(stt.listen_and_transcribe, model_size=stt_model)
-        except Exception as exc:
-            self.log_and_broadcast("VoiceLocal", f"Offline STT failed: {exc}")
-            self.set_state("SETUP_REQUIRED" if self.setup_required else "ASLEEP")
-            return None
+            try:
+                stt = self._get_offline_stt()
+                transcript = await asyncio.to_thread(stt.listen_and_transcribe, model_size=stt_model)
+            except Exception as exc:
+                self.log_and_broadcast("VoiceLocal", f"Offline STT failed: {exc}")
+                self.set_state("SETUP_REQUIRED" if self.setup_required else "ASLEEP")
+                return None
 
-        transcript = (transcript or "").strip()
-        if not transcript:
-            self.set_state("SETUP_REQUIRED" if self.setup_required else "ASLEEP")
-            return None
+            transcript = (transcript or "").strip()
+            if not transcript:
+                self.set_state("SETUP_REQUIRED" if self.setup_required else "ASLEEP")
+                return None
 
-        self.log_and_broadcast("UserText", transcript)
-        t0_res = await self._try_tier0_procedure(transcript, speak=True)
-        if t0_res is not None:
-            return str(t0_res.get("reply") or "")
+            if self.permission_broker.handle_voice_transcript(transcript):
+                self.log_and_broadcast("VoiceCmd", f"Consumed approval voice response: {transcript}")
+                self.set_state("SETUP_REQUIRED" if self.setup_required else "ASLEEP")
+                return None
 
-        return await self._run_local_fallback(
-            transcript,
-            reason="Offline Voice",
-            speak=True,
-            voice_mode=True,
-        )
+            self.log_and_broadcast("UserText", transcript)
+            t0_res = await self._try_tier0_procedure(transcript, speak=True)
+            if t0_res is not None:
+                return str(t0_res.get("reply") or "")
+
+            return await self._run_local_fallback(
+                transcript,
+                reason="Offline Voice",
+                speak=True,
+                voice_mode=True,
+            )
+        finally:
+            self.voice_listener_active = prev_voice_active
 
     async def _send_session_text(self, session, text: str):
         self.last_activity = time.monotonic()
+        self.permission_broker.begin_task()
         try:
             if hasattr(session, "send_client_content"):
                 await session.send_client_content(
@@ -880,6 +1006,8 @@ class JarvisCore:
                 await self._run_local_fallback(text, reason=str(exc))
 
     async def _run_live_session(self, initial_prompt: Optional[str] = None):
+        if self.loop is None:
+            self.loop = asyncio.get_running_loop()
         if self.setup_required:
             self.set_state("SETUP_REQUIRED")
             return
@@ -921,6 +1049,7 @@ class JarvisCore:
             f"LOCAL TIME: {now_stamp}.{user_meta} "
             "ALWAYS speak strictly in concise, straightforward English (1 short sentence after running any tool). "
             "Destructive, privileged, or external-side-effect actions must respect user approval and safety checks; decline or ask for confirmation whenever an action is unsafe or unauthorized. "
+            "Never tell the user an action is completed until you receive a tool response confirming status=completed. "
             "FASTEST TOOL ROUTING (ALWAYS PICK THE FASTEST TIER):\n"
             "1. BROWSER PAGES & WEBSITES: Use browser_dom_action (click/type/navigate/new_tab/switch_tab/close_tab/read_text) and browser_inspect_page FIRST (<30ms, 0 screenshots). Never call analyze_screen or execute_visual_task to read or click normal webpage elements when CDP is available.\n"
             "2. TABS & WINDOWS ('new tab', 'close tab', 'next/previous tab', 'refresh', 'minimize', 'maximize', 'switch window'): Call quick_desktop_action immediately (<15ms).\n"
@@ -988,7 +1117,9 @@ class JarvisCore:
                             pcm = await asyncio.to_thread(self.mic_queue.get, True, 0.1)
                         except queue.Empty:
                             continue
-                        if not pcm or self.muted:
+                        if not pcm or self.muted or self.is_live_mic_paused():
+                            if self.is_live_mic_paused():
+                                self.permission_broker._flush_core_mic_queue()
                             continue
                         try:
                             samples = memoryview(pcm).cast("h")
@@ -1008,12 +1139,96 @@ class JarvisCore:
                         except Exception:
                             break
 
+                active_tool_tasks: Set[asyncio.Task] = set()
+                send_resp_lock = asyncio.Lock()
+                initial_task_id = self.permission_broker.begin_task() if initial_prompt else None
+
                 async def _receiver():
                     nonlocal tool_running
                     transcript_buf: List[str] = []
                     user_tx_buf = ""
                     # Accumulate full user transcript per turn for saving
                     user_tx_full: List[str] = []
+                    approval_tx_pid: Optional[str] = None
+                    approval_tx_buf = ""
+                    consumed_by_approval = False
+                    cur_task_id: Optional[str] = initial_task_id
+                    turn_task_started = bool(initial_task_id)
+
+                    async def _process_tool_calls(
+                        function_calls: List[Any],
+                        batch_task_id: Optional[str],
+                    ) -> None:
+                        nonlocal tool_running
+                        fn_responses: List[types.FunctionResponse] = []
+                        try:
+                            self.live_audio_paused = True
+                            self.speaker.flush()
+                            parsed_calls: List[Tuple[str, Dict[str, Any], Any]] = [
+                                (fcall.name, dict(fcall.args or {}), getattr(fcall, "id", None))
+                                for fcall in function_calls
+                            ]
+                            for fname, fargs, _fid in parsed_calls:
+                                print(
+                                    f"[{time.strftime('%H:%M:%S')}] [ToolCall] ({self.state}) Queued {fname}({fargs})",
+                                    flush=True,
+                                )
+                                self._broadcast_async({
+                                    "type": "tool_event",
+                                    "tool": fname,
+                                    "status": "running",
+                                    "duration_ms": 0,
+                                })
+
+                            t0 = time.perf_counter()
+                            batch_outcomes = await self.execute_tool_batch(
+                                [(fname, fargs) for fname, fargs, _fid in parsed_calls],
+                                task_id=batch_task_id,
+                            )
+                            total_dt_ms = int((time.perf_counter() - t0) * 1000)
+
+                            for (fname, fargs, fid), (result, status_str) in zip(parsed_calls, batch_outcomes):
+                                print(
+                                    f"[{time.strftime('%H:%M:%S')}] [ToolCall] ({self.state}) {fname} completed ({status_str}) in {total_dt_ms}ms",
+                                    flush=True,
+                                )
+                                turn_executed_steps.append({
+                                    "tool": fname,
+                                    "args": fargs,
+                                    "status": status_str,
+                                    "duration_ms": total_dt_ms,
+                                    "output": result,
+                                })
+                                self._broadcast_async({
+                                    "type": "tool_event",
+                                    "tool": fname,
+                                    "status": status_str,
+                                    "duration_ms": total_dt_ms,
+                                })
+                                fn_responses.append(
+                                    types.FunctionResponse(
+                                        id=fid,
+                                        name=fname,
+                                        response=self._format_live_tool_response(result, status_str),
+                                    )
+                                )
+                        finally:
+                            cur = asyncio.current_task()
+                            if cur is not None:
+                                active_tool_tasks.discard(cur)
+                            tool_running = bool(active_tool_tasks)
+                            if not tool_running:
+                                self.permission_broker._flush_core_mic_queue()
+                                self.live_audio_paused = False
+                            self.last_activity = time.monotonic()
+
+                        # Step 5: Send tool_response ONLY AFTER all execution finishes & audio/mic resume
+                        if fn_responses and not self.sleep_event.is_set():
+                            try:
+                                async with send_resp_lock:
+                                    await session.send_tool_response(function_responses=fn_responses)
+                            except Exception as exc:
+                                self.log_and_broadcast("ToolCall", f"Failed sending tool response: {exc}")
 
                     while not self.sleep_event.is_set():
                         received_any = False
@@ -1026,14 +1241,41 @@ class JarvisCore:
                             if sc:
                                 if getattr(sc, "interrupted", False):
                                     self.speaker.flush()
-                                    self.set_state("LISTENING")
+                                    if not self.live_audio_paused and not tool_running:
+                                        self.set_state("LISTENING")
 
-                                # Direct voice-sleep failsafe on user transcript
+                                # Intercept user transcripts for PermissionBroker approval/sleep before LLM turn handling
                                 in_tx = getattr(sc, "input_transcription", None)
                                 if in_tx and getattr(in_tx, "text", None):
+                                    self.last_activity = time.monotonic()
+                                    if self.permission_broker.has_pending_approval():
+                                        cur_pid = self.permission_broker.get_active_pending_id()
+                                        if cur_pid != approval_tx_pid:
+                                            approval_tx_pid = cur_pid
+                                            approval_tx_buf = ""
+                                        if self.permission_broker.is_tts_cooldown_active():
+                                            # Ignore echo transcripts during TTS playback + 300ms cooldown
+                                            continue
+                                        approval_tx_buf = f"{approval_tx_buf} {in_tx.text}".strip()[-180:]
+                                        if (
+                                            self.permission_broker.handle_voice_transcript(approval_tx_buf)
+                                            or self.permission_broker.handle_voice_transcript(in_tx.text)
+                                        ):
+                                            approval_tx_buf = ""
+                                            user_tx_buf = ""
+                                            user_tx_full.clear()
+                                            consumed_by_approval = True
+                                            self.log_and_broadcast("Permission", f"Voice approval transcript consumed: {in_tx.text.strip()}")
+                                            continue
+                                    else:
+                                        approval_tx_pid = None
+                                        approval_tx_buf = ""
+                                        if not turn_task_started:
+                                            cur_task_id = self.permission_broker.begin_task()
+                                            turn_task_started = True
+
                                     user_tx_buf = (user_tx_buf + " " + in_tx.text)[-140:]
                                     user_tx_full.append(in_tx.text)
-                                    self.last_activity = time.monotonic()
                                     if VOICE_SLEEP_RE.search(user_tx_buf):
                                         self.log_and_broadcast("VoiceCmd", "Sleep command detected -> returning to ASLEEP.")
                                         self.request_sleep()
@@ -1049,12 +1291,26 @@ class JarvisCore:
                                     for part in mt.parts:
                                         inline = getattr(part, "inline_data", None)
                                         if inline and getattr(inline, "data", None):
+                                            # Keep Gemini Live output audio paused while approval or tool runs
+                                            if self.live_audio_paused or tool_running:
+                                                continue
                                             if self.state != "SPEAKING":
                                                 self.set_state("SPEAKING")
                                             self.speaker.enqueue(inline.data)
                                             self.last_activity = time.monotonic()
 
                                 if getattr(sc, "turn_complete", False):
+                                    if consumed_by_approval and not turn_executed_steps and not user_tx_full:
+                                        transcript_buf.clear()
+                                        user_tx_buf = ""
+                                        user_tx_full.clear()
+                                        consumed_by_approval = False
+                                        if not tool_running:
+                                            self.set_state("LISTENING")
+                                        self.last_activity = time.monotonic()
+                                        continue
+                                    consumed_by_approval = False
+
                                     jarvis_text = "".join(transcript_buf).strip()
                                     user_text = " ".join(user_tx_full).strip()
                                     if user_text:
@@ -1088,71 +1344,26 @@ class JarvisCore:
                                         threading.Thread(target=_bg_rec_live, daemon=True, name="proc-record-live").start()
                                     turn_executed_steps.clear()
                                     if not tool_running:
+                                        self.permission_broker.end_task(cur_task_id)
+                                        cur_task_id = None
+                                        turn_task_started = False
                                         self.set_state("LISTENING")
                                     self.last_activity = time.monotonic()
 
                             tc = getattr(resp, "tool_call", None)
                             if tc and getattr(tc, "function_calls", None):
                                 tool_running = True
+                                self.live_audio_paused = True
+                                self.speaker.flush()
                                 self.set_state("EXECUTING")
                                 self.last_activity = time.monotonic()
-                                try:
-                                    fn_responses: List[types.FunctionResponse] = []
-
-                                    for fcall in tc.function_calls:
-                                        fname = fcall.name
-                                        fargs = dict(fcall.args or {})
-                                        fid = getattr(fcall, "id", None)
-                                        fn = self.tool_registry.get(fname)
-
-                                        t0 = time.perf_counter()
-                                        print(f"[{time.strftime('%H:%M:%S')}] [ToolCall] ({self.state}) Executing {fname}({fargs})", flush=True)
-                                        self._broadcast_async({
-                                            "type": "tool_event",
-                                            "tool": fname,
-                                            "status": "running",
-                                            "duration_ms": 0,
-                                        })
-                                        if fn is None:
-                                            result = {"error": f"Unknown tool: {fname}"}
-                                        else:
-                                            try:
-                                                result = await asyncio.to_thread(fn, **fargs)
-                                            except Exception as exc:
-                                                result = {"error": str(exc)}
-                                        dt_ms = int((time.perf_counter() - t0) * 1000)
-                                        print(f"[{time.strftime('%H:%M:%S')}] [ToolCall] ({self.state}) {fname} completed in {dt_ms}ms", flush=True)
-                                        status_str = "error" if (isinstance(result, dict) and "error" in result) else "ok"
-                                        turn_executed_steps.append({
-                                            "tool": fname,
-                                            "args": fargs,
-                                            "status": status_str,
-                                            "duration_ms": dt_ms,
-                                            "output": result,
-                                        })
-                                        self._broadcast_async({
-                                            "type": "tool_event",
-                                            "tool": fname,
-                                            "status": status_str,
-                                            "duration_ms": dt_ms,
-                                        })
-
-                                        fn_responses.append(
-                                            types.FunctionResponse(
-                                                id=fid,
-                                                name=fname,
-                                                response=result if isinstance(result, dict) else {"result": result},
-                                            )
-                                        )
-
-                                    if not self.sleep_event.is_set():
-                                        try:
-                                            await session.send_tool_response(function_responses=fn_responses)
-                                        except Exception as exc:
-                                            self.log_and_broadcast("ToolCall", f"Failed sending tool response: {exc}")
-                                finally:
-                                    tool_running = False
-                                    self.last_activity = time.monotonic()
+                                if cur_task_id is None:
+                                    cur_task_id = self.permission_broker.begin_task()
+                                    turn_task_started = True
+                                t_call = asyncio.create_task(
+                                    _process_tool_calls(list(tc.function_calls), cur_task_id)
+                                )
+                                active_tool_tasks.add(t_call)
 
                         if not received_any:
                             break
@@ -1174,6 +1385,10 @@ class JarvisCore:
                     asyncio.create_task(_idle_watcher()),
                 ]
                 done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for t_call in list(active_tool_tasks):
+                    t_call.cancel()
+                if active_tool_tasks:
+                    await asyncio.gather(*active_tool_tasks, return_exceptions=True)
                 for p in pending:
                     p.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
@@ -1188,8 +1403,10 @@ class JarvisCore:
                 await self._run_local_fallback(fallback_prompt, reason=str(exc))
         finally:
             self.live_active = False
+            self.live_audio_paused = False
             self.active_live_session = None
             self.camera_live_enabled = False
+            self.permission_broker.end_task()
             self.speaker.flush()
             self.set_state("ASLEEP")
             self.log_and_broadcast("LiveLoop", "Jarvis is ASLEEP (0 token draw). Waiting for wake trigger...")
@@ -1211,18 +1428,25 @@ class JarvisCore:
         except Exception:
             return None
 
-        res = await asyncio.to_thread(
-            try_execute_procedure,
-            prompt,
-            self.tool_registry,
-            broadcast_fn=None,
-        )
+        task_id = self.permission_broker.begin_task()
+        try:
+            res = await asyncio.to_thread(
+                try_execute_procedure,
+                prompt,
+                self.tool_registry,
+                broadcast_fn=None,
+                permission_broker=self.permission_broker,
+                task_id=task_id,
+            )
+        finally:
+            self.permission_broker.end_task(task_id)
         if res is not None:
             dt_ms = int(res.get("duration_ms", 0))
+            is_denied = res.get("source") == "permission_denied"
             self._broadcast_async({
                 "type": "tool_event",
                 "tool": "procedure_cache",
-                "status": "ok",
+                "status": "denied" if is_denied else "ok",
                 "duration_ms": dt_ms,
             })
             reply = (res.get("reply") or "").strip()

@@ -412,6 +412,8 @@ def run_local_agent(
     config: Optional[Dict[str, Any]] = None,
     on_tool_event: Optional[Callable[[str, str, int], None]] = None,
     voice_mode: bool = False,
+    permission_broker: Optional[Any] = None,
+    task_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run a multi-turn tool-calling agent loop on local Ollama (qwen3.5:4b)."""
     settings = _load_ollama_settings(config)
@@ -514,6 +516,7 @@ def run_local_agent(
         if not tool_calls:
             return {"reply": last_reply, "tools_used": executed_tools}
 
+        parsed_calls = []
         for call in tool_calls:
             fn_meta = getattr(call, "function", None)
             fname = getattr(fn_meta, "name", "") if fn_meta else ""
@@ -527,7 +530,17 @@ def run_local_agent(
                 fargs = dict(raw_args)
             else:
                 fargs = {}
+            parsed_calls.append((fname, fargs))
 
+        from jarvis.security.permission_broker import get_permission_broker, make_denied_result
+
+        broker = permission_broker if permission_broker is not None else get_permission_broker()
+        if hasattr(broker, "request_batch_approval_sync"):
+            batch_decisions = broker.request_batch_approval_sync(parsed_calls, task_id=task_id)
+        else:
+            batch_decisions = [broker.request_approval_sync(fn, fa) for fn, fa in parsed_calls]
+
+        for (fname, fargs), decision in zip(parsed_calls, batch_decisions):
             target_fn = active_tools.get(fname)
             if on_tool_event is not None:
                 try:
@@ -536,8 +549,11 @@ def run_local_agent(
                     pass
 
             t0 = time.perf_counter()
-            if target_fn is None:
-                result: Any = {"error": f"Unknown offline tool: {fname}"}
+            if not decision.approved:
+                result = make_denied_result(fname, decision)
+                status = "denied"
+            elif target_fn is None:
+                result = {"error": f"Unknown offline tool: {fname}"}
                 status = "error"
             else:
                 try:
@@ -563,11 +579,20 @@ def run_local_agent(
                     direct_reply = str(result)
                 return {"reply": direct_reply, "tools_used": executed_tools}
 
+            if isinstance(result, dict):
+                payload_obj = dict(result)
+                payload_obj.setdefault(
+                    "execution_status",
+                    "denied" if status == "denied" else ("failed" if status == "error" else "completed"),
+                )
+                tool_payload = json.dumps(payload_obj, ensure_ascii=False)
+            else:
+                tool_payload = result
             messages.append(
                 {
                     "role": "tool",
                     "tool_name": fname,
-                    "content": _truncate_tool_result(result, max_chars=MAX_TOOL_RESULT_CHARS),
+                    "content": _truncate_tool_result(tool_payload, max_chars=MAX_TOOL_RESULT_CHARS),
                 }
             )
 

@@ -153,11 +153,18 @@ def test_local_llm_truncates_oversized_tool_outputs_and_recovers_ctx_400(
         """Returns huge text."""
         return "A" * 6000
 
+    allow_broker = types.SimpleNamespace(
+        request_approval_sync=lambda name, args=None: types.SimpleNamespace(
+            approved=True, tier="AUTO_ALLOW", reason="unit_test"
+        )
+    )
+
     res = local_llm.run_local_agent(
         "test prompt",
         system_prompt="sys",
         tool_map={"big_tool": big_tool},
         max_steps=4,
+        permission_broker=allow_broker,
     )
     assert res["reply"] == "Recovered reply."
     assert len(recorded_calls) == 3

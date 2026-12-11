@@ -485,7 +485,7 @@
     var detailEl = row.querySelector('.tool-detail');
 
     nameEl.textContent = toolName;
-    dot.className = 'tool-dot ' + (status === 'running' ? 'running' : (status === 'error' ? 'error' : 'ok'));
+    dot.className = 'tool-dot ' + (status === 'running' ? 'running' : ((status === 'error' || status === 'denied') ? 'error' : 'ok'));
 
     if (status === 'running') {
       row.dataset.done = '0';
@@ -494,8 +494,9 @@
     } else {
       row.dataset.done = '1';
       var msTxt = durationMs != null ? durationMs + 'ms' : 'done';
-      timingEl.textContent = msTxt;
-      detailEl.textContent = (status === 'error' ? 'Failed' : 'Completed') + ' (' + msTxt + ')';
+      timingEl.textContent = status === 'denied' ? 'denied' : msTxt;
+      var statusText = status === 'denied' ? 'Denied by user policy' : (status === 'error' ? 'Failed' : 'Completed');
+      detailEl.textContent = statusText + ' (' + msTxt + ')';
     }
     scrollChatToBottom();
   }
@@ -2027,13 +2028,190 @@
       return;
     }
     if (ev.key === 'Escape') {
-      if (paletteOpen) {
+      if (_activeApproval) {
+        submitApprovalDecision(false, 'user_denied_esc');
+      } else if (paletteOpen) {
         closeCommandPalette();
       } else if (inspectorOpen) {
         toggleInspector(false);
       }
     }
   });
+
+  // ── Permission Broker Approval Queue UI ─────────────────────
+  var _approvalQueue = [];
+  var _activeApproval = null;
+  var _approvalCountdownTimer = null;
+
+  function _clearApprovalTimer() {
+    if (_approvalCountdownTimer) {
+      clearInterval(_approvalCountdownTimer);
+      _approvalCountdownTimer = null;
+    }
+  }
+
+  function _renderApprovalQuestion(questionText, targetText) {
+    var qEl = qs('approvalQuestion');
+    if (!qEl) return;
+    var qStr = String(questionText || '');
+    var tStr = String(targetText || '').trim();
+    qEl.textContent = '';
+
+    if (tStr) {
+      var idx = qStr.indexOf(tStr);
+      if (idx !== -1) {
+        if (idx > 0) qEl.appendChild(document.createTextNode(qStr.slice(0, idx)));
+        var mark = document.createElement('mark');
+        mark.className = 'approval-target';
+        mark.textContent = tStr;
+        qEl.appendChild(mark);
+        var rest = qStr.slice(idx + tStr.length);
+        if (rest) qEl.appendChild(document.createTextNode(rest));
+        return;
+      }
+    }
+    qEl.textContent = qStr;
+  }
+
+  function _updateQueueBadge() {
+    var qBadge = qs('approvalQueueBadge');
+    if (!qBadge) return;
+    if (_approvalQueue.length > 0) {
+      qBadge.textContent = '+' + _approvalQueue.length + ' queued';
+      qBadge.classList.remove('hidden');
+    } else {
+      qBadge.classList.add('hidden');
+    }
+  }
+
+  function _showNextApproval() {
+    _clearApprovalTimer();
+    var backdrop = qs('approvalBackdrop');
+    if (!_approvalQueue.length) {
+      _activeApproval = null;
+      _updateQueueBadge();
+      if (backdrop) backdrop.classList.add('hidden');
+      return;
+    }
+
+    var req = _approvalQueue.shift();
+    _activeApproval = req;
+    _updateQueueBadge();
+
+    var isHighRisk = String(req.tier || '').toUpperCase() === 'HIGH_RISK';
+    var card = qs('approvalCard');
+    var badge = qs('approvalTierBadge');
+    var toolEl = qs('approvalToolName');
+    var argsEl = qs('approvalRawArgs');
+    var timerEl = qs('approvalTimerText');
+    var barEl = qs('approvalCountdownBar');
+
+    if (card) {
+      card.classList.toggle('tier-high-risk', isHighRisk);
+      card.classList.toggle('tier-confirm', !isHighRisk);
+    }
+    if (badge) {
+      badge.textContent = isHighRisk ? 'HIGH_RISK' : 'CONFIRM';
+      badge.className = 'approval-badge ' + (isHighRisk ? 'high-risk' : 'confirm');
+    }
+    if (toolEl) toolEl.textContent = String(req.tool_name || 'unknown');
+    if (argsEl) argsEl.textContent = String(req.raw_args || '{}');
+
+    _renderApprovalQuestion(req.question, req.target);
+
+    var totalSec = Math.max(1, Number(req.timeout_sec || 60));
+    var totalMs = totalSec * 1000;
+    var deadlineMs = Date.now() + totalMs;
+
+    function tickCountdown() {
+      var remMs = Math.max(0, deadlineMs - Date.now());
+      var remSec = Math.ceil(remMs / 1000);
+      var pct = Math.max(0, Math.min(100, (remMs / totalMs) * 100));
+      if (timerEl) timerEl.textContent = remSec + 's';
+      if (barEl) barEl.style.width = pct.toFixed(1) + '%';
+      if (remMs <= 0) {
+        submitApprovalDecision(false, 'client_timeout');
+      }
+    }
+
+    tickCountdown();
+    _approvalCountdownTimer = setInterval(tickCountdown, 100);
+
+    if (backdrop) backdrop.classList.remove('hidden');
+    var denyBtn = qs('approvalDenyBtn');
+    if (denyBtn && typeof document.hasFocus === 'function' && document.hasFocus()) {
+      setTimeout(function () {
+        if (document.hasFocus()) {
+          try { denyBtn.focus({ preventScroll: true }); } catch (e) {}
+        }
+      }, 15);
+    }
+  }
+
+  function handleApprovalResolved(msg) {
+    if (!msg || !msg.request_id) return;
+    var reqId = String(msg.request_id);
+    if (_activeApproval && _activeApproval.request_id === reqId) {
+      _activeApproval = null;
+      _clearApprovalTimer();
+      var src = msg.source ? (' via ' + String(msg.source)) : '';
+      var outcome = msg.approved ? 'Approved' : 'Cancelled';
+      addLogLine('Permission', outcome + ' ' + String(msg.tool_name || '') + src);
+      _showNextApproval();
+      return;
+    }
+    for (var i = _approvalQueue.length - 1; i >= 0; i--) {
+      if (_approvalQueue[i].request_id === reqId) {
+        _approvalQueue.splice(i, 1);
+      }
+    }
+    _updateQueueBadge();
+  }
+
+  function enqueueApprovalRequest(req) {
+    if (!req || !req.request_id) return;
+    if (_activeApproval && _activeApproval.request_id === req.request_id) return;
+    for (var i = 0; i < _approvalQueue.length; i++) {
+      if (_approvalQueue[i].request_id === req.request_id) return;
+    }
+    _approvalQueue.push(req);
+    if (!_activeApproval) {
+      _showNextApproval();
+    } else {
+      _updateQueueBadge();
+    }
+  }
+
+  function submitApprovalDecision(approved) {
+    if (!_activeApproval) return;
+    var req = _activeApproval;
+    _activeApproval = null;
+    _clearApprovalTimer();
+
+    if (ws && ws.readyState === 1) {
+      try {
+        ws.send(JSON.stringify({
+          type: 'approval_response',
+          request_id: req.request_id,
+          approved: Boolean(approved)
+        }));
+      } catch (e) {}
+    }
+
+    addLogLine(
+      'Permission',
+      (approved ? 'Approved ' : 'Denied ') + String(req.tool_name || '') + ' (' + String(req.tier || '') + ')'
+    );
+    _showNextApproval();
+  }
+
+  function clearApprovalQueueOnDisconnect() {
+    _approvalQueue = [];
+    _activeApproval = null;
+    _clearApprovalTimer();
+    var backdrop = qs('approvalBackdrop');
+    if (backdrop) backdrop.classList.add('hidden');
+  }
 
   // ── WebSocket Connection ─────────────────────────────────────
   var banner = qs('banner');
@@ -2113,6 +2291,10 @@
             processIncomingLog(msg.line, false);
           } else if (msg.type === 'tool_event') {
             addOrUpdateToolRow(msg.tool, msg.status, msg.duration_ms);
+          } else if (msg.type === 'approval_request') {
+            enqueueApprovalRequest(msg);
+          } else if (msg.type === 'approval_resolved') {
+            handleApprovalResolved(msg);
           } else if (msg.type === 'local_reply' && msg.text) {
             finalizeAssistantTurn('Local · Qwen', msg.text, false);
           } else if (msg.type === 'gesture_mode_changed' && msg.mode) {
@@ -2140,6 +2322,7 @@
 
       sock.onclose = function (ev) {
         _clearWsPing();
+        clearApprovalQueueOnDisconnect();
         wsAuthed = false;
         var inGrace = isInStartupGrace();
         var code = (ev && ev.code != null) ? ev.code : 1006;
@@ -2320,6 +2503,8 @@
     onClick(qs('mGestureModePill'), toggleGestureMode);
     onClick(qs('modulesToggleRow'), toggleModules);
     onClick(qs('debugStreamToggleRow'), toggleDebugStream);
+    onClick(qs('approvalApproveBtn'), function () { submitApprovalDecision(true); });
+    onClick(qs('approvalDenyBtn'), function () { submitApprovalDecision(false); });
   }
 
   bindUiEvents();

@@ -2029,6 +2029,210 @@ select {
   color: var(--text-muted);
 }
 
+/* ── Permission Broker Approval Modal ────────────────────────── */
+.approval-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: rgba(5, 7, 10, 0.78);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.approval-card {
+  width: 100%;
+  max-width: 520px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.65);
+}
+
+.approval-card.tier-confirm {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.approval-card.tier-high-risk {
+  border-color: rgba(248, 113, 113, 0.55);
+}
+
+.approval-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.approval-head-left,
+.approval-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.approval-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.approval-badge.confirm {
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: var(--status-amber);
+}
+
+.approval-badge.high-risk {
+  background: rgba(248, 113, 113, 0.16);
+  border: 1px solid rgba(248, 113, 113, 0.55);
+  color: var(--status-red);
+}
+
+.approval-tool {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.approval-queue {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+  border: 1px solid var(--border-strong);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.approval-timer {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.approval-question {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.approval-target {
+  background: rgba(94, 106, 210, 0.22);
+  color: #ECEEF2;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-weight: 700;
+}
+
+.approval-card.tier-confirm .approval-target {
+  background: rgba(245, 158, 11, 0.2);
+  color: #FDE68A;
+}
+
+.approval-card.tier-high-risk .approval-target {
+  background: rgba(248, 113, 113, 0.22);
+  color: #FECACA;
+}
+
+.approval-args-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.approval-args-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.approval-args {
+  max-height: 150px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-canvas);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.approval-countdown-track {
+  height: 4px;
+  width: 100%;
+  background: var(--bg-hover);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.approval-countdown-fill {
+  height: 100%;
+  width: 100%;
+  background: var(--status-amber);
+  transition: width 0.1s linear;
+}
+
+.approval-card.tier-high-risk .approval-countdown-fill {
+  background: var(--status-red);
+}
+
+.approval-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding-top: 2px;
+}
+
+.approval-btn-deny,
+.approval-btn-approve {
+  padding: 8px 16px;
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid var(--border-strong);
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.approval-btn-deny {
+  background: rgba(248, 113, 113, 0.12);
+  border-color: rgba(248, 113, 113, 0.45);
+  color: #FCA5A5;
+}
+
+.approval-btn-deny:hover {
+  background: rgba(248, 113, 113, 0.22);
+}
+
+.approval-btn-approve {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #FFFFFF;
+}
+
+.approval-btn-approve:hover {
+  background: var(--accent-hover);
+}
+
 /* ── Responsive / Compact Side-Panel Adaptation ──────────────── */
 @media (max-width: 720px) {
   .sidebar {

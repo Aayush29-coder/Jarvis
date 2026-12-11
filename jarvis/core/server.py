@@ -379,12 +379,48 @@ def create_app(jarvis) -> FastAPI:
         await jarvis.emit(Priority.USER_WAKE, "TEXT_COMMAND", {"prompt": txt})
         return {"status": "queued", "text": txt}
 
+    def _handle_ws_incoming(raw_msg: str) -> Optional[Dict[str, Any]]:
+        try:
+            parsed = json.loads(raw_msg)
+        except Exception:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        mtype = parsed.get("type")
+        if mtype == "ping":
+            return {"type": "pong"}
+        if mtype == "approval_response":
+            req_id = str(parsed.get("request_id") or "").strip()
+            approved = parsed.get("approved") is True
+            broker = getattr(jarvis, "permission_broker", None)
+            if broker is not None and req_id:
+                broker.resolve_approval(
+                    req_id,
+                    approved=approved,
+                    reason="user_approved" if approved else "user_denied",
+                    source="hud",
+                )
+        return None
+
+    def _cleanup_ws_client(ws: WebSocket, client_set: set) -> None:
+        client_set.discard(ws)
+        t_clients = getattr(jarvis, "telemetry_ws_clients", None) or ()
+        w_clients = getattr(jarvis, "ws_clients", None) or ()
+        if len(t_clients) == 0 and len(w_clients) == 0:
+            broker = getattr(jarvis, "permission_broker", None)
+            if broker is not None and not broker.is_voice_active():
+                broker.cancel_pending_on_disconnect(reason="hud_disconnected")
+
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket):
         await ws.accept()
         if not await _authenticate_ws(ws):
             await ws.close(code=1008)
             return
+        try:
+            setattr(ws, "_jarvis_loop", asyncio.get_running_loop())
+        except Exception:
+            pass
         jarvis.ws_clients.add(ws)
         try:
             await ws.send_json(
@@ -396,13 +432,16 @@ def create_app(jarvis) -> FastAPI:
                 }
             )
             while True:
-                await ws.receive_text()
+                raw_msg = await ws.receive_text()
+                reply = _handle_ws_incoming(raw_msg)
+                if reply is not None:
+                    await ws.send_json(reply)
         except WebSocketDisconnect:
             pass
         except Exception:
             pass
         finally:
-            jarvis.ws_clients.discard(ws)
+            _cleanup_ws_client(ws, jarvis.ws_clients)
 
     class HudActionPayload(BaseModel):
         action: str
@@ -1095,35 +1134,83 @@ def create_app(jarvis) -> FastAPI:
         if not await _authenticate_ws(ws):
             await ws.close(code=1008)
             return
-        jarvis.telemetry_ws_clients.add(ws)
+        send_lock = asyncio.Lock()
         try:
-            await ws.send_json({"type": "logs_init", "logs": list(jarvis.recent_logs)})
-            while True:
-                try:
-                    snap = await asyncio.wait_for(
-                        asyncio.to_thread(get_telemetry_snapshot, jarvis),
-                        timeout=2.5,
-                    )
-                    await ws.send_json({"type": "telemetry", "data": snap})
-                except asyncio.TimeoutError:
-                    pass
+            setattr(ws, "_jarvis_send_lock", send_lock)
+            setattr(ws, "_jarvis_loop", asyncio.get_running_loop())
+        except Exception:
+            pass
 
-                # Drain client keepalive pings during the 1s cadence without stalling sends
+        async def _safe_send(payload: Dict[str, Any]) -> None:
+            async with send_lock:
+                await ws.send_json(payload)
+
+        jarvis.telemetry_ws_clients.add(ws)
+        send_task = None
+        recv_task = None
+        try:
+            await _safe_send({"type": "logs_init", "logs": list(jarvis.recent_logs)})
+
+            async def _telemetry_sender() -> None:
                 try:
-                    raw_msg = await asyncio.wait_for(ws.receive_text(), timeout=1.0)
+                    # Short yield so instant-disconnect clients don't stall on threadpool snapshot
+                    await asyncio.sleep(0.02)
+                    while True:
+                        try:
+                            snap = await asyncio.wait_for(
+                                asyncio.to_thread(get_telemetry_snapshot, jarvis),
+                                timeout=2.5,
+                            )
+                            await _safe_send({"type": "telemetry", "data": snap})
+                        except asyncio.TimeoutError:
+                            pass
+                        await asyncio.sleep(1.0)
+                except (asyncio.CancelledError, WebSocketDisconnect):
+                    return
+
+            async def _ws_reader() -> None:
+                try:
+                    while True:
+                        raw_msg = await ws.receive_text()
+                        reply = _handle_ws_incoming(raw_msg)
+                        if reply is not None:
+                            await _safe_send(reply)
+                except (asyncio.CancelledError, WebSocketDisconnect):
+                    return
+
+            def _consume_task_exc(task: asyncio.Task) -> None:
+                if not task.cancelled():
                     try:
-                        parsed = json.loads(raw_msg)
-                        if isinstance(parsed, dict) and parsed.get("type") == "ping":
-                            await ws.send_json({"type": "pong"})
+                        task.exception()
                     except Exception:
                         pass
-                except asyncio.TimeoutError:
-                    pass
+
+            send_task = asyncio.create_task(_telemetry_sender())
+            recv_task = asyncio.create_task(_ws_reader())
+            send_task.add_done_callback(_consume_task_exc)
+            recv_task.add_done_callback(_consume_task_exc)
+
+            done, pending = await asyncio.wait(
+                [send_task, recv_task],
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for t in pending:
+                t.cancel()
+            # Yield briefly so pure-async tasks finalize without blocking on a background to_thread snapshot
+            if pending:
+                await asyncio.wait(pending, timeout=0.05)
+            for t in done:
+                exc = t.exception() if not t.cancelled() else None
+                if exc is not None and not isinstance(exc, (WebSocketDisconnect, asyncio.CancelledError)):
+                    raise exc
         except WebSocketDisconnect:
             pass
         except Exception:
             pass
         finally:
-            jarvis.telemetry_ws_clients.discard(ws)
+            for t in (send_task, recv_task):
+                if t is not None and not t.done():
+                    t.cancel()
+            _cleanup_ws_client(ws, jarvis.telemetry_ws_clients)
 
     return app

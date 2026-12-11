@@ -308,6 +308,7 @@ def append_session_turn(
 
 def load_user_context_prompt(mem_path: Path) -> str:
     """Build the system-prompt memory block from SQLite (profile, reminders, plan, facts, last 6 turns)."""
+    _init_sqlite()
     conn = _get_conn()
     sections: List[str] = []
 

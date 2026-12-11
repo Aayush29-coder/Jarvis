@@ -83,6 +83,7 @@ async def start_audio_gate(jarvis: JarvisCore):
         try:
             active_mic_name = str(getattr(jarvis, "settings", {}).get("microphone_device_name") or "").strip()
             stream = _open_input_stream(active_mic_name)
+            jarvis.voice_listener_active = True
             while not stop_flag.is_set():
                 desired_mic = str(getattr(jarvis, "settings", {}).get("microphone_device_name") or "").strip()
                 if desired_mic != active_mic_name:
@@ -103,7 +104,11 @@ async def start_audio_gate(jarvis: JarvisCore):
                     time.sleep(0.05)
                     continue
 
-                if getattr(jarvis, "muted", False):
+                suppressed_fn = getattr(jarvis, "is_approval_mic_suppressed", None)
+                paused_fn = getattr(jarvis, "is_live_mic_paused", None)
+                suppressed = bool(suppressed_fn()) if callable(suppressed_fn) else False
+                live_paused = bool(paused_fn()) if callable(paused_fn) else suppressed
+                if getattr(jarvis, "muted", False) or live_paused:
                     continue
 
                 if jarvis.live_active:
@@ -144,6 +149,7 @@ async def start_audio_gate(jarvis: JarvisCore):
         except Exception as exc:
             jarvis.log_and_broadcast("AudioGate", f"Microphone stream error: {exc}")
         finally:
+            jarvis.voice_listener_active = False
             if stream is not None:
                 try:
                     stream.stop()

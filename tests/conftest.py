@@ -30,6 +30,7 @@ def isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(paths, "MACROS_JSON", data_dir / "macros.json")
     monkeypatch.setattr(paths, "CHROME_PROFILE_DIR", data_dir / "chrome_profile")
     monkeypatch.setattr(paths, "LOG_DIR", log_dir)
+    monkeypatch.setattr(paths, "AUDIT_LOG_JSONL", data_dir / "audit_log.jsonl")
 
     assert paths.DATA_DIR.resolve().is_relative_to(tmp_path.resolve()), (
         f"paths.DATA_DIR ({paths.DATA_DIR}) is not isolated inside {tmp_path}"
@@ -100,7 +101,15 @@ def isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         ai_memory_bridge._TLS.db_path = None
         monkeypatch.setattr(ai_memory_bridge, "_EXT_COLLECTION", None)
 
+    if "jarvis.security.permission_broker" in sys.modules:
+        from jarvis.security import permission_broker
+        permission_broker.set_permission_broker(None)
+
     yield data_dir
+
+    if "jarvis.security.permission_broker" in sys.modules:
+        from jarvis.security import permission_broker
+        permission_broker.set_permission_broker(None)
 
     # Clean up thread-local SQLite handles before tmp_path teardown on Windows
     for mod_name, tls_attr in (

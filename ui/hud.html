@@ -849,6 +849,39 @@
     </aside>
   </div>
 
+  <!-- Permission Broker Approval Modal -->
+  <div id="approvalBackdrop" class="approval-backdrop hidden" role="dialog" aria-modal="true"
+    aria-labelledby="approvalQuestion">
+    <div id="approvalCard" class="approval-card tier-confirm">
+      <div class="approval-head">
+        <div class="approval-head-left">
+          <span id="approvalTierBadge" class="approval-badge confirm">CONFIRM</span>
+          <span id="approvalToolName" class="approval-tool">tool_name</span>
+        </div>
+        <div class="approval-head-right">
+          <span id="approvalQueueBadge" class="approval-queue hidden">+0 queued</span>
+          <span id="approvalTimerText" class="approval-timer">60s</span>
+        </div>
+      </div>
+
+      <div id="approvalQuestion" class="approval-question"></div>
+
+      <div class="approval-args-wrap">
+        <div class="approval-args-label">Exact Parameters / Command</div>
+        <pre id="approvalRawArgs" class="approval-args"></pre>
+      </div>
+
+      <div class="approval-countdown-track" aria-hidden="true">
+        <div id="approvalCountdownBar" class="approval-countdown-fill"></div>
+      </div>
+
+      <div class="approval-actions">
+        <button id="approvalDenyBtn" class="approval-btn-deny" type="button">Deny</button>
+        <button id="approvalApproveBtn" class="approval-btn-approve" type="button">Approve</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Lightweight Command Palette (Ctrl+K) -->
   <div id="paletteBackdrop" class="palette-backdrop hidden">
     <div class="palette" role="dialog" aria-modal="true" aria-label="Command palette">

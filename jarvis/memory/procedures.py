@@ -484,6 +484,8 @@ def try_execute_procedure(
     user_text: str,
     tool_registry: Dict[str, Callable[..., Any]],
     broadcast_fn: Optional[Callable[[str], None]] = None,
+    permission_broker: Optional[Any] = None,
+    task_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Attempt Tier-0 procedural replay (<30ms, 0 tokens). Returns result dict or None."""
     _ensure_initialized()
@@ -557,13 +559,38 @@ def try_execute_procedure(
     outputs: List[Any] = []
 
     try:
-        for st in steps:
-            tname = st["tool"]
+        from jarvis.security.permission_broker import get_permission_broker, make_denied_result
+
+        broker = permission_broker if permission_broker is not None else get_permission_broker()
+        prepared = [
+            (st["tool"], resolve_runtime_tokens(st.get("args") or {}, slot_values))
+            for st in steps
+        ]
+        if hasattr(broker, "request_batch_approval_sync"):
+            decisions = broker.request_batch_approval_sync(prepared, task_id=task_id)
+        else:
+            decisions = [broker.request_approval_sync(tn, ra) for tn, ra in prepared]
+
+        for (tname, resolved_args), decision in zip(prepared, decisions):
             fn = tool_registry.get(tname)
+            st0 = time.perf_counter()
+
+            if not decision.approved:
+                denied_payload = make_denied_result(tname, decision)
+                dt_ms = int((time.perf_counter() - t0) * 1000)
+                st_ms = int((time.perf_counter() - st0) * 1000)
+                tools_used.append({"name": tname, "status": "denied", "duration_ms": st_ms})
+                outputs.append(denied_payload)
+                return {
+                    "reply": denied_payload["message"],
+                    "tools_used": tools_used,
+                    "outputs": outputs,
+                    "source": "permission_denied",
+                    "duration_ms": dt_ms,
+                }
+
             if fn is None:
                 raise RuntimeError(f"Tool '{tname}' not in registry")
-            resolved_args = resolve_runtime_tokens(st.get("args") or {}, slot_values)
-            st0 = time.perf_counter()
             out = _invoke_tool(fn, resolved_args)
             if _is_soft_error(out):
                 raise RuntimeError(f"Soft error from '{tname}': {out}")
