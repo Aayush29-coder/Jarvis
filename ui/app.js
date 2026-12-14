@@ -93,6 +93,30 @@
     return _tokenPromise;
   }
 
+  function formatApiError(data, status, fallback) {
+    var raw = '';
+    if (data && typeof data === 'object') {
+      if (data.error) raw = String(data.error);
+      else if (data.detail) {
+        raw = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
+      }
+    }
+    var msg = raw || fallback || 'Command failed.';
+    if (typeof status === 'number' && (status < 200 || status >= 300)) {
+      return 'HTTP ' + status + ': ' + msg;
+    }
+    return msg;
+  }
+
+  function parseJsonSafe(rawText) {
+    if (!rawText) return null;
+    try {
+      return JSON.parse(rawText);
+    } catch (e) {
+      return null;
+    }
+  }
+
   function apiFetch(url, opts) {
     return resolveSessionToken().then(function (tok) {
       var nextOpts = Object.assign({}, opts || {});
@@ -103,6 +127,18 @@
       nextOpts.headers = hdrs;
       return fetch(url, nextOpts).then(function (resp) {
         if (resp && !resp.ok && typeof addLogLine === 'function') {
+          if (typeof resp.clone === 'function') {
+            return resp.clone().text()
+              .then(function (bodyText) {
+                var parsed = parseJsonSafe(bodyText);
+                addLogLine('HTTP', url + ' -> ' + formatApiError(parsed, resp.status, resp.statusText || 'Request failed.'));
+                return resp;
+              })
+              .catch(function () {
+                addLogLine('HTTP', url + ' -> HTTP ' + resp.status);
+                return resp;
+              });
+          }
           addLogLine('HTTP', url + ' -> HTTP ' + resp.status);
         }
         return resp;
@@ -355,7 +391,37 @@
   var chatEmpty = qs('chatEmpty');
   var activeTurn = null;
   var pendingEchoQueue = [];
-  var MAX_CHAT_NODES = 160;
+  var MAX_CHAT_NODES = 300;
+  var activeChatSessionId = null;
+  var cachedChatSessions = [];
+  var _chatHistoryLoaded = false;
+  var _chatHistoryRetryTimer = null;
+
+  function formatShortChatDate(tsStr) {
+    var raw = String(tsStr || '').trim();
+    if (!raw) return '';
+    var d = new Date(raw.replace(' ', 'T'));
+    if (isNaN(d.getTime())) return raw.slice(0, 10);
+    var now = new Date();
+    var todayKey = now.getFullYear() + '-' + now.getMonth() + '-' + now.getDate();
+    var dKey = d.getFullYear() + '-' + d.getMonth() + '-' + d.getDate();
+    if (dKey === todayKey) {
+      return d.toTimeString().slice(0, 5);
+    }
+    var yest = new Date(now.getTime() - 86400000);
+    var yKey = yest.getFullYear() + '-' + yest.getMonth() + '-' + yest.getDate();
+    if (dKey === yKey) return 'Yesterday';
+    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  }
+
+  function formatMsgTime(tsStr) {
+    if (!tsStr) return formatTime();
+    var raw = String(tsStr).trim();
+    if (raw.length >= 19 && raw.charAt(10) === ' ') {
+      return raw.slice(11, 19);
+    }
+    return raw.slice(0, 16);
+  }
 
   function scrollChatToBottom() {
     chatScroll.scrollTop = chatScroll.scrollHeight;
@@ -397,7 +463,7 @@
     scrollChatToBottom();
   }
 
-  function ensureAssistantTurn(authorLabel) {
+  function ensureAssistantTurn(authorLabel, tsLabel) {
     hideEmptyState();
     if (activeTurn && !activeTurn.finalized) {
       if (authorLabel && activeTurn.authorEl) {
@@ -415,7 +481,7 @@
     authorEl.className = 'msg-author';
     authorEl.textContent = authorLabel || 'Jarvis';
     var timeEl = document.createElement('span');
-    timeEl.textContent = formatTime();
+    timeEl.textContent = formatMsgTime(tsLabel);
     meta.appendChild(authorEl);
     meta.appendChild(timeEl);
 
@@ -501,8 +567,8 @@
     scrollChatToBottom();
   }
 
-  function finalizeAssistantTurn(authorLabel, text, isError) {
-    var turn = ensureAssistantTurn(authorLabel);
+  function finalizeAssistantTurn(authorLabel, text, isError, tsLabel) {
+    var turn = ensureAssistantTurn(authorLabel, tsLabel);
     turn.thinkingEl.classList.add('hidden');
     turn.proseEl.classList.remove('hidden');
     if (isError) {
@@ -526,6 +592,167 @@
     chatEmpty.classList.remove('hidden');
     activeTurn = null;
     pendingEchoQueue = [];
+  }
+
+  // ── Persistent Chat History Sidebar ──────────────────────────
+  function renderChatHistoryList() {
+    var listEl = qs('chatHistoryList');
+    if (!listEl) return;
+    var searchEl = qs('chatHistorySearch');
+    var q = (searchEl ? searchEl.value : '').trim().toLowerCase();
+    var items = cachedChatSessions.filter(function (s) {
+      if (!q) return true;
+      return String(s.title || '').toLowerCase().indexOf(q) !== -1;
+    });
+
+    listEl.replaceChildren();
+    if (!items.length) {
+      var empty = document.createElement('div');
+      empty.className = 'history-empty';
+      empty.textContent = q ? 'No matching chats.' : 'No past chats yet.';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    items.forEach(function (sess) {
+      var row = document.createElement('div');
+      row.className = 'history-item' + (sess.id === activeChatSessionId ? ' active' : '');
+      row.dataset.sessionId = String(sess.id);
+
+      var mainBtn = document.createElement('button');
+      mainBtn.type = 'button';
+      mainBtn.className = 'history-item-main';
+      mainBtn.title = String(sess.title || 'New Chat');
+
+      var titleEl = document.createElement('span');
+      titleEl.className = 'history-item-title';
+      titleEl.textContent = String(sess.title || 'New Chat');
+
+      var dateEl = document.createElement('span');
+      dateEl.className = 'history-item-date';
+      dateEl.textContent = formatShortChatDate(sess.updated_at || sess.created_at);
+
+      mainBtn.appendChild(titleEl);
+      mainBtn.appendChild(dateEl);
+      mainBtn.addEventListener('click', function () {
+        selectChatSession(sess.id);
+      });
+
+      var delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'history-del-btn';
+      delBtn.title = 'Delete chat';
+      delBtn.setAttribute('aria-label', 'Delete chat');
+      var svgNs = 'http://www.w3.org/2000/svg';
+      var svg = document.createElementNS(svgNs, 'svg');
+      svg.setAttribute('width', '13');
+      svg.setAttribute('height', '13');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.setAttribute('fill', 'none');
+      svg.setAttribute('stroke', 'currentColor');
+      svg.setAttribute('stroke-width', '1.9');
+      svg.setAttribute('stroke-linecap', 'round');
+      svg.setAttribute('stroke-linejoin', 'round');
+      ['M3 6h18', 'M19 6l-1 14H6L5 6', 'M10 11v6', 'M14 11v6', 'M9 6V4h6v2'].forEach(function (d) {
+        var pathEl = document.createElementNS(svgNs, 'path');
+        pathEl.setAttribute('d', d);
+        svg.appendChild(pathEl);
+      });
+      delBtn.appendChild(svg);
+      delBtn.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        deleteChatSessionById(sess.id);
+      });
+
+      row.appendChild(mainBtn);
+      row.appendChild(delBtn);
+      listEl.appendChild(row);
+    });
+  }
+
+  function startNewChat() {
+    activeChatSessionId = null;
+    clearChatView();
+    renderChatHistoryList();
+    switchView('chat');
+  }
+
+  function selectChatSession(sessionId) {
+    var sid = String(sessionId || '').trim();
+    if (!sid) return;
+    return apiFetch('/api/chats/' + encodeURIComponent(sid))
+      .then(function (r) {
+        if (!r || !r.ok) {
+          throw new Error('HTTP ' + (r ? r.status : 'error'));
+        }
+        return r.json();
+      })
+      .then(function (data) {
+        if (!data || !data.ok) return;
+        activeChatSessionId = String(data.id || sid);
+        clearChatView();
+        var msgs = Array.isArray(data.messages) ? data.messages : [];
+        var author = String(data.mode || '').toLowerCase() === 'local' ? 'Local · Qwen' : 'Jarvis';
+        msgs.forEach(function (m) {
+          if (m.role === 'user') {
+            appendUserMessage(String(m.content || ''));
+          } else {
+            finalizeAssistantTurn(author, String(m.content || ''), false, m.timestamp || '');
+          }
+        });
+        renderChatHistoryList();
+        if (currentView !== 'chat') {
+          switchView('chat');
+        }
+      })
+      .catch(function () {});
+  }
+
+  function deleteChatSessionById(sessionId) {
+    var sid = String(sessionId || '').trim();
+    if (!sid) return;
+    return apiFetch('/api/chats/' + encodeURIComponent(sid), { method: 'DELETE' })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (!res || !res.ok) return;
+        cachedChatSessions = cachedChatSessions.filter(function (s) { return s.id !== sid; });
+        if (activeChatSessionId === sid) {
+          activeChatSessionId = null;
+          clearChatView();
+        }
+        renderChatHistoryList();
+      })
+      .catch(function () {});
+  }
+
+  function loadChatSessions(opts) {
+    var autoSelect = Boolean(opts && opts.autoSelectLatest);
+    if (_chatHistoryRetryTimer) {
+      clearTimeout(_chatHistoryRetryTimer);
+      _chatHistoryRetryTimer = null;
+    }
+    return apiFetch('/api/chats')
+      .then(function (r) {
+        if (!r || !r.ok) {
+          throw new Error('HTTP ' + (r ? r.status : 'error'));
+        }
+        return r.json();
+      })
+      .then(function (data) {
+        _chatHistoryLoaded = true;
+        cachedChatSessions = (data && Array.isArray(data.sessions)) ? data.sessions : [];
+        renderChatHistoryList();
+        if (autoSelect && !activeChatSessionId && cachedChatSessions.length > 0) {
+          return selectChatSession(cachedChatSessions[0].id);
+        }
+      })
+      .catch(function () {
+        if (!_chatHistoryLoaded && (Date.now() - _startupStartMs) < STARTUP_GRACE_MS) {
+          _chatHistoryRetryTimer = setTimeout(function () {
+            loadChatSessions({ autoSelectLatest: autoSelect });
+          }, 600);
+        }
+      });
   }
 
   // ── Inspector Debug Stream ───────────────────────────────────
@@ -851,13 +1078,26 @@
     apiFetch('/api/hud/command', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: txt })
+      body: JSON.stringify({ text: txt, session_id: activeChatSessionId || null })
     })
-      .then(function (r) { return r.json(); })
-      .then(function (res) {
-        if (!res || !res.ok) {
-          finalizeAssistantTurn('Jarvis', (res && res.error) || 'Command failed.', true);
+      .then(function (r) {
+        return r.text().then(function (rawText) {
+          return { ok: r.ok, status: r.status, statusText: r.statusText, data: parseJsonSafe(rawText), rawText: rawText };
+        });
+      })
+      .then(function (resp) {
+        var res = resp.data;
+        if (!resp.ok || !res || !res.ok) {
+          var fallbackMsg = (!resp.ok && resp.statusText) ? resp.statusText : 'Command failed.';
+          if (!resp.ok && !res && resp.rawText) {
+            fallbackMsg = String(resp.rawText).trim().slice(0, 200) || fallbackMsg;
+          }
+          finalizeAssistantTurn('Jarvis', formatApiError(res, resp.status, fallbackMsg), true);
           return;
+        }
+        if (res.session_id) {
+          activeChatSessionId = String(res.session_id);
+          loadChatSessions({ autoSelectLatest: false });
         }
         // Fallback render if WebSocket was disconnected
         if (res.reply && (!ws || ws.readyState !== 1) && activeTurn && !activeTurn.finalized) {
@@ -1605,6 +1845,7 @@
     qs('setUserName').value = s.user_name || '';
     qs('setUserContext').value = s.user_context || '';
     setDefaultMode(s.default_mode || 'cloud');
+    if (qs('setResponseStyle')) qs('setResponseStyle').value = s.response_style === 'concise' ? 'concise' : 'detailed';
     populateModelSelect(qs('setOllamaSelect'), models, activeModel);
     qs('setOllamaCustom').value = activeModel;
     if (data && data.ollama_installed !== undefined) {
@@ -1853,6 +2094,7 @@
       user_name: qs('setUserName').value.trim(),
       user_context: qs('setUserContext').value.trim(),
       default_mode: setDefaultModeVal,
+      response_style: qs('setResponseStyle') ? (qs('setResponseStyle').value || 'detailed') : 'detailed',
       local_model: chosenModel,
       ollama_model: chosenModel,
       offline_tts_voice: qs('setOfflineVoice').value || 'alba',
@@ -1912,6 +2154,7 @@
 
   // ── Command Palette (Ctrl+K) & Keyboard Shortcuts ────────────
   var COMMANDS = [
+    { label: 'New Chat', hint: 'Chat', run: function () { startNewChat(); } },
     { label: 'Go to Chat', hint: 'View', run: function () { switchView('chat'); } },
     { label: 'Go to Memory & Sync', hint: 'View', run: function () { switchView('memory'); } },
     { label: 'Go to Procedures', hint: 'View', run: function () { switchView('procedures'); } },
@@ -2283,10 +2526,12 @@
             applyState(msg.state, msg.muted, currentOfflineMode);
           } else if (msg.type === 'logs_init' && Array.isArray(msg.logs)) {
             streamEl.innerHTML = '';
-            clearChatView();
             msg.logs.slice(-60).forEach(function (line) {
-              processIncomingLog(line, true);
+              var p = parseLogLine(line);
+              addLogLine(p.rawSource, p.text);
             });
+          } else if (msg.type === 'chat_updated') {
+            loadChatSessions({ autoSelectLatest: false });
           } else if (msg.type === 'log' && msg.line) {
             processIncomingLog(msg.line, false);
           } else if (msg.type === 'tool_event') {
@@ -2392,6 +2637,10 @@
         action(btn.dataset.jarvisAction);
       });
     });
+
+    onClick(qs('newChatBtn'), startNewChat);
+    var chatHistSearch = qs('chatHistorySearch');
+    if (chatHistSearch) chatHistSearch.addEventListener('input', renderChatHistoryList);
 
     onClick(qs('sendBtn'), sendCmd);
     onClick(qs('refreshMemoryBtn'), refreshMemoryWorkspace);
@@ -2516,6 +2765,7 @@
     resolveSessionToken().then(function () {
       connect();
       loadSettingsState();
+      loadChatSessions({ autoSelectLatest: true });
     });
   }
 

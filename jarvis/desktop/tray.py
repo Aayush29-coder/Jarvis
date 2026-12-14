@@ -2,6 +2,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import threading
@@ -108,6 +109,11 @@ class JarvisTrayApp:
         self.current_muted = False
         self.current_gestures = False
         self.last_spawn_ts = 0.0
+        self.session_token: str = (
+            os.environ.get("JARVIS_SESSION_TOKEN", "").strip()
+            or os.environ.get("JARVIS_HUD_TOKEN", "").strip()
+            or secrets.token_urlsafe(32)
+        )
 
         self.icon = pystray.Icon(
             name="JarvisAssistant",
@@ -140,6 +146,11 @@ class JarvisTrayApp:
             ),
         )
 
+    def _build_subprocess_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        env["JARVIS_SESSION_TOKEN"] = self.session_token
+        return env
+
     def start_core_if_needed(self):
         st, _, _ = _fetch_server_status()
         if st != "OFFLINE":
@@ -152,6 +163,7 @@ class JarvisTrayApp:
         self.core_proc = subprocess.Popen(
             [_get_python_exe(), "-u", str(MAIN_SCRIPT)],
             cwd=str(BASE_DIR),
+            env=self._build_subprocess_env(),
             stdout=log_fh,
             stderr=subprocess.STDOUT,
             creationflags=CREATE_NO_WINDOW,
@@ -180,6 +192,7 @@ class JarvisTrayApp:
         self.hud_proc = subprocess.Popen(
             [_get_python_exe(), str(HUD_SCRIPT)],
             cwd=str(BASE_DIR),
+            env=self._build_subprocess_env(),
             creationflags=CREATE_NO_WINDOW,
         )
 

@@ -61,6 +61,23 @@
         </button>
       </nav>
 
+      <div class="chat-history-section" aria-label="Chat History">
+        <button id="newChatBtn" class="new-chat-btn" type="button">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round">
+            <line x1="12" y1="5" x2="12" y2="19" />
+            <line x1="5" y1="12" x2="19" y2="12" />
+          </svg>
+          <span>New Chat</span>
+        </button>
+        <div class="history-header">Chat History</div>
+        <input id="chatHistorySearch" class="history-search" type="search" placeholder="Search chats..."
+          aria-label="Search chat history" autocomplete="off" />
+        <div id="chatHistoryList" class="history-list">
+          <div class="history-empty">No past chats yet.</div>
+        </div>
+      </div>
+
       <div class="sidebar-footer">
         <div class="brain-switch" role="group" aria-label="Active brain mode">
           <button id="brainCloudBtn" class="brain-seg active" type="button">Cloud · Gemini</button>
@@ -384,6 +401,13 @@
                       <button id="setModeCloud" class="seg-btn active" type="button">Cloud · Gemini</button>
                       <button id="setModeLocal" class="seg-btn" type="button">Local · Offline</button>
                     </div>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="setResponseStyle">Response Style</label>
+                    <select id="setResponseStyle" class="field-select">
+                      <option value="detailed">Detailed (Structured, thoughtful, with follow-up questions)</option>
+                      <option value="concise">Concise (Direct and brief)</option>
+                    </select>
                   </div>
                   <div class="field">
                     <div class="field-label-row">

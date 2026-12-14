@@ -10,6 +10,16 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    """Register optional --live-llm flag for behavioral accuracy evals."""
+    parser.addoption(
+        "--live-llm",
+        action="store_true",
+        default=False,
+        help="Run behavioral accuracy evals against live Gemini or local Ollama.",
+    )
+
+
 @pytest.fixture(autouse=True)
 def isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Redirect ALL data paths and cached module singletons to an isolated tmp_path."""

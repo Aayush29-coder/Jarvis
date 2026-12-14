@@ -45,6 +45,11 @@ def test_privileged_endpoints_require_hud_session_token(isolated_data_dir: Path)
         ("POST", "/api/settings/test"),
         ("POST", "/api/settings/factory_reset"),
         ("GET", "/api/procedures"),
+        ("GET", "/api/chats"),
+        ("POST", "/api/chats"),
+        ("GET", "/api/chats/test-id"),
+        ("PATCH", "/api/chats/test-id"),
+        ("DELETE", "/api/chats/test-id"),
         ("GET", "/api/memory/stats"),
         ("GET", "/api/memory/bridge-status"),
         ("POST", "/api/memory/bridge-token"),
@@ -335,6 +340,7 @@ def test_pyinstaller_spec_blocks_sensitive_files() -> None:
     assert is_blocked((".env", ".env", "DATA")) is True
     assert is_blocked((".env.local", ".env.local", "DATA")) is True
     assert is_blocked(("vault.bin", "appdata/Jarvis/vault.bin", "DATA")) is True
+    assert is_blocked(("session.token", "appdata/Jarvis/session.token", "DATA")) is True
     assert is_blocked(("settings.json", "app/settings.json", "DATA")) is True
     assert is_blocked(("window_state.json", "app/window_state.json", "DATA")) is True
     assert is_blocked(("jarvis_memory.db", "app/jarvis_memory.db", "DATA")) is True

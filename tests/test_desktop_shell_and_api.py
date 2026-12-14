@@ -244,3 +244,310 @@ def test_backend_dispatch_and_uvicorn_log_config(monkeypatch: pytest.MonkeyPatch
     assert cfg.log_config is None
     assert cfg.use_colors is False
 
+
+def test_tray_shares_session_token_and_command_succeeds(
+    isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import main as main_mod
+    from jarvis.desktop import tray as tray_mod
+    from jarvis.security import secrets_manager as sm
+
+    monkeypatch.delenv("JARVIS_SESSION_TOKEN", raising=False)
+    monkeypatch.delenv("JARVIS_HUD_TOKEN", raising=False)
+
+    # Stub pystray icon/menu so no real tray window is created
+    monkeypatch.setattr(tray_mod.pystray, "Icon", lambda *a, **kw: object())
+    monkeypatch.setattr(tray_mod, "_fetch_server_status", lambda: ("OFFLINE", False, False))
+
+    spawned: list[tuple[list[str], dict]] = []
+
+    class _FakeProc:
+        def poll(self):
+            return None
+
+    def _fake_popen(cmd, **kwargs):
+        spawned.append((list(cmd), dict(kwargs)))
+        return _FakeProc()
+
+    monkeypatch.setattr(tray_mod.subprocess, "Popen", _fake_popen)
+
+    app_tray = tray_mod.JarvisTrayApp()
+    assert app_tray.session_token
+
+    app_tray.start_core_if_needed()
+    app_tray.on_open_hud()
+
+    assert len(spawned) == 2
+    backend_cmd, backend_kw = spawned[0]
+    hud_cmd, hud_kw = spawned[1]
+    assert any("main.py" in part for part in backend_cmd)
+    assert any("hud.py" in part for part in hud_cmd)
+
+    backend_tok = backend_kw["env"]["JARVIS_SESSION_TOKEN"]
+    hud_tok = hud_kw["env"]["JARVIS_SESSION_TOKEN"]
+    assert backend_tok == hud_tok == app_tray.session_token
+
+    # Verify session.token write/read/guarded-remove round-trip
+    tok_path = sm.write_session_token_file(backend_tok)
+    assert tok_path == isolated_data_dir / "session.token"
+    assert sm.read_session_token_file() == backend_tok
+    sm.remove_session_token_file(expected_token="wrong-token")
+    assert tok_path.exists()
+    sm.remove_session_token_file(expected_token=backend_tok)
+    assert not tok_path.exists()
+
+    # Verify POST /api/hud/command succeeds with the shared token
+    j = JarvisCore(config_path=isolated_data_dir / "nonexistent_config.json")
+    j.hud_session_token = backend_tok
+    j.api_key_ready = True
+    j.client = object()
+    emitted: list[tuple[str, dict]] = []
+
+    async def _fake_emit(_prio, ev_type, payload):
+        emitted.append((ev_type, payload))
+
+    monkeypatch.setattr(j, "emit", _fake_emit)
+    app = create_app(j)
+    unauth = TestClient(app)
+    assert unauth.post("/api/hud/command", json={"text": "hello"}).status_code == 401
+
+    authed = TestClient(app, headers={"X-Jarvis-Session-Token": hud_tok})
+    r_ok = authed.post("/api/hud/command", json={"text": "hello"})
+    assert r_ok.status_code == 200
+    ok_body = r_ok.json()
+    assert ok_body["ok"] is True
+    assert ok_body["text"] == "hello"
+    assert ok_body["session_id"]
+    assert ok_body["title"] == "hello"
+    assert emitted == [("TEXT_COMMAND", {"prompt": "hello", "session_id": ok_body["session_id"]})]
+
+    # Verify hud.main() loads DATA_DIR/session.token when attaching to an already-running backend
+    sm.write_session_token_file(backend_tok)
+    captured_api: dict = {}
+    orig_hud_api = hud.HudApi
+
+    def _capture_api(*args, **kwargs):
+        inst = orig_hud_api(*args, **kwargs)
+        captured_api["token"] = inst.get_session_token()
+        return inst
+
+    monkeypatch.setattr(hud, "_probe_tcp_port", lambda **kw: True)
+    monkeypatch.setattr(hud, "HudApi", _capture_api)
+    monkeypatch.setattr(hud.webview, "screens", [])
+    monkeypatch.setattr(hud.webview, "create_window", lambda **kw: None)
+    monkeypatch.setattr(hud.webview, "start", lambda *a, **kw: None)
+    hud.main()
+    assert captured_api["token"] == backend_tok
+    sm.remove_session_token_file(expected_token=backend_tok)
+
+    # Verify missing Gemini key returns clear actionable error without silent Ollama fallback
+    j_nokey = JarvisCore(config_path=isolated_data_dir / "nonexistent_config.json")
+    j_nokey.setup_required = False
+    j_nokey.offline_mode = False
+    j_nokey.api_key_ready = False
+    j_nokey.client = None
+    fallback_called = False
+
+    async def _fail_if_fallback(*_a, **_kw):
+        nonlocal fallback_called
+        fallback_called = True
+        return "unexpected"
+
+    monkeypatch.setattr(j_nokey, "_run_local_fallback", _fail_if_fallback)
+
+    client_nokey = TestClient(
+        create_app(j_nokey),
+        headers={"X-Jarvis-Session-Token": j_nokey.hud_session_token},
+    )
+    r_nokey = client_nokey.post("/api/hud/command", json={"text": "hello"})
+    assert r_nokey.status_code == 200
+    body_nokey = r_nokey.json()
+    assert body_nokey["ok"] is False
+    assert body_nokey["error"] == main_mod.MISSING_GEMINI_KEY_ERROR
+    assert "Settings" in body_nokey["error"]
+    assert "Gemini API key" in body_nokey["error"]
+
+    import asyncio
+    live_res = asyncio.run(j_nokey._run_live_session(initial_prompt="hello"))
+    assert live_res == main_mod.MISSING_GEMINI_KEY_ERROR
+    assert fallback_called is False
+
+
+def test_ui_app_js_surfaces_detail_and_http_status() -> None:
+    app_js = (Path(__file__).resolve().parent.parent / "ui" / "app.js").read_text(encoding="utf-8")
+    assert "function formatApiError(" in app_js
+    assert "data.error" in app_js
+    assert "data.detail" in app_js
+    assert "'HTTP ' + status" in app_js
+    assert "formatApiError(res, resp.status" in app_js
+
+
+def test_chat_sessions_crud_migration_and_command_context(
+    isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+    from jarvis.core import local_llm, settings_store as ss
+
+    # 1) Legacy turns table WITHOUT session_id column migrates cleanly to "Previous Chats"
+    db_path = isolated_data_dir / "jarvis_memory.db"
+    if memory._tls.__dict__.get("conn") is not None:
+        memory._tls.conn.close()
+        memory._tls.conn = None
+    if db_path.exists():
+        db_path.unlink()
+
+    raw_conn = sqlite3.connect(str(db_path))
+    raw_conn.executescript(
+        """
+        CREATE TABLE turns (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp   TEXT    NOT NULL,
+            user_text   TEXT    NOT NULL DEFAULT '',
+            jarvis_text TEXT    NOT NULL DEFAULT ''
+        );
+        INSERT INTO turns(timestamp, user_text, jarvis_text)
+        VALUES ('2026-12-01 09:00:00', 'Old question', 'Old answer');
+        """
+    )
+    raw_conn.commit()
+    raw_conn.close()
+
+    monkeypatch.setattr(memory, "_DB_READY", False)
+    memory._init_sqlite()
+    conn = memory._get_conn()
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(turns)").fetchall()}
+    assert "session_id" in cols
+    idxs = {r["name"] for r in conn.execute("PRAGMA index_list(turns)").fetchall()}
+    assert "idx_turns_session_id" in idxs
+
+    j, client = _make_client(isolated_data_dir)
+    unauth = TestClient(create_app(j))
+    assert unauth.get("/api/chats").status_code == 401
+    assert unauth.post("/api/chats").status_code == 401
+
+    r_list0 = client.get("/api/chats")
+    assert r_list0.status_code == 200
+    sessions0 = r_list0.json()["sessions"]
+    assert any(s["id"] == "previous_chats" and s["title"] == "Previous Chats" and s["message_count"] == 2 for s in sessions0)
+
+    r_leg = client.get("/api/chats/previous_chats")
+    assert r_leg.status_code == 200
+    assert [m["content"] for m in r_leg.json()["messages"]] == ["Old question", "Old answer"]
+    assert [m["role"] for m in r_leg.json()["messages"]] == ["user", "assistant"]
+
+    # 2) Create, auto-title, rename, resume with isolated session history, and delete
+    r_new = client.post("/api/chats", json={"mode": "local"})
+    assert r_new.status_code == 200
+    sid_a = r_new.json()["id"]
+
+    j.offline_mode = True
+    monkeypatch.setattr(j, "speak_offline", lambda _t: None)
+    seen_histories: list[list[dict[str, str]]] = []
+    seen_max_tokens: list[int | None] = []
+
+    def _fake_agent(prompt: str, **kwargs):
+        seen_histories.append(list(kwargs.get("history") or []))
+        seen_max_tokens.append(kwargs.get("max_tokens"))
+        return {"reply": f"Detailed reply to: {prompt}", "tools_used": []}
+
+    monkeypatch.setattr(local_llm, "run_local_agent", _fake_agent)
+
+    long_prompt = "Explain how Windows DPAPI encryption protects local secrets safely in Python"
+    r_cmd1 = client.post("/api/hud/command", json={"text": long_prompt, "session_id": sid_a})
+    assert r_cmd1.status_code == 200
+    body1 = r_cmd1.json()
+    assert body1["ok"] is True
+    assert body1["session_id"] == sid_a
+    assert len(body1["title"]) <= 46
+    assert body1["title"] != "New Chat"
+    assert seen_max_tokens[-1] == 2048
+    assert seen_histories[-1] == []
+
+    # Second session must NOT leak into sid_a history
+    r_cmd_b = client.post("/api/hud/command", json={"text": "Unrelated topic B"})
+    assert r_cmd_b.status_code == 200
+    sid_b = r_cmd_b.json()["session_id"]
+    assert sid_b != sid_a
+
+    # Resuming sid_a passes ONLY sid_a's prior turn as history
+    r_cmd2 = client.post("/api/hud/command", json={"text": "How does entropy fit in?", "session_id": sid_a})
+    assert r_cmd2.status_code == 200
+    assert seen_histories[-1] == [
+        {"role": "user", "content": long_prompt},
+        {"role": "assistant", "content": f"Detailed reply to: {long_prompt}"},
+    ]
+
+    r_get_a = client.get(f"/api/chats/{sid_a}")
+    assert r_get_a.status_code == 200
+    assert r_get_a.json()["message_count"] == 4
+
+    # Rename session (PATCH) & reject blank title
+    assert client.patch(f"/api/chats/{sid_a}", json={"title": "   "}).status_code == 400
+    r_ren = client.patch(f"/api/chats/{sid_a}", json={"title": "DPAPI Deep Dive"})
+    assert r_ren.status_code == 200
+    assert r_ren.json()["title"] == "DPAPI Deep Dive"
+
+    # Delete session and verify its turns are gone
+    r_del = client.delete(f"/api/chats/{sid_a}")
+    assert r_del.status_code == 200
+    assert r_del.json()["ok"] is True
+    assert r_del.json()["deleted_turns"] == 2
+    assert client.get(f"/api/chats/{sid_a}").status_code == 404
+    assert client.delete(f"/api/chats/{sid_a}").status_code == 404
+
+    # Remaining list still has sid_b and previous_chats
+    remaining_ids = [s["id"] for s in client.get("/api/chats").json()["sessions"]]
+    assert sid_b in remaining_ids
+    assert "previous_chats" in remaining_ids
+    assert sid_a not in remaining_ids
+
+    # 3) response_style setting defaults to detailed and persists concise
+    assert ss.load_settings()["response_style"] == "detailed"
+    r_set = client.post("/api/settings", json={"response_style": "concise"})
+    assert r_set.status_code == 200
+    assert r_set.json()["settings"]["response_style"] == "concise"
+    assert ss.load_settings()["response_style"] == "concise"
+
+    detailed_txt = local_llm.get_response_style_instruction("detailed", voice_mode=False)
+    concise_txt = local_llm.get_response_style_instruction("concise", voice_mode=False)
+    voice_txt = local_llm.get_response_style_instruction("detailed", voice_mode=True)
+    assert "follow-up" in detailed_txt.lower()
+    assert "OS execution" in detailed_txt
+    assert "direct" in concise_txt.lower()
+    assert "2 to 4" in voice_txt
+
+
+def test_local_agent_uses_2048_num_predict_and_history_for_text(
+    isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+    from jarvis.core import local_llm
+
+    monkeypatch.setattr(local_llm, "is_ollama_available", lambda **kwargs: True)
+    captured: list[dict] = []
+
+    class _FakeOllama:
+        def __init__(self, **kwargs):
+            pass
+
+        def chat(self, **kwargs):
+            captured.append(kwargs)
+            return types.SimpleNamespace(
+                message=types.SimpleNamespace(role="assistant", content="Full detailed response.", tool_calls=[])
+            )
+
+    monkeypatch.setattr(local_llm.ollama, "Client", _FakeOllama)
+    res = local_llm.run_local_agent(
+        "Follow up question",
+        system_prompt="You are Jarvis.",
+        history=[{"role": "user", "content": "First Q"}, {"role": "assistant", "content": "First A"}],
+        voice_mode=False,
+    )
+    assert res["reply"] == "Full detailed response."
+    assert captured[0]["options"]["num_predict"] == 2048
+    roles_contents = [(m["role"], m["content"]) for m in captured[0]["messages"] if isinstance(m, dict)]
+    assert ("user", "First Q") in roles_contents
+    assert ("assistant", "First A") in roles_contents
+    assert roles_contents[-1] == ("user", "Follow up question")
+
+

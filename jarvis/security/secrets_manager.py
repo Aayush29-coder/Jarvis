@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import hmac
 import json
 import logging
 import os
@@ -159,20 +160,83 @@ def _dpapi_unprotect(ciphertext: bytes) -> bytes:
             kernel32.LocalFree(out_blob.pbData)
 
 
-def _lock_vault_acl(vault_path: Path) -> None:
-    """Restrict NTFS permissions on vault.bin to current user only."""
+def _lock_file_acl(path: Path) -> None:
+    """Restrict file permissions to the current user only (NTFS icacls on Windows, 0600 elsewhere)."""
     if sys.platform != "win32":
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
         return
     username = os.environ.get("USERNAME", "").strip()
     if not username:
         return
     try:
         subprocess.run(
-            ["icacls", str(vault_path), "/inheritance:r", "/grant:r", f"{username}:(R,W)"],
+            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{username}:(R,W)"],
             capture_output=True,
             timeout=3,
             creationflags=0x08000000,
         )
+    except Exception:
+        pass
+
+
+def _lock_vault_acl(vault_path: Path) -> None:
+    """Restrict NTFS permissions on vault.bin to current user only."""
+    _lock_file_acl(vault_path)
+
+
+def _get_session_token_path() -> Path:
+    override = os.environ.get("JARVIS_DATA_DIR", "").strip()
+    base = Path(override) if override else DATA_DIR
+    return base / "session.token"
+
+
+def write_session_token_file(token: str) -> Optional[Path]:
+    """Atomically persist the active ephemeral HUD session token with owner-only permissions."""
+    clean = str(token or "").strip()
+    if not clean:
+        return None
+    token_path = _get_session_token_path()
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = token_path.with_suffix(".token.tmp")
+    tmp_path.write_text(clean, encoding="utf-8")
+    _lock_file_acl(tmp_path)
+    os.replace(tmp_path, token_path)
+    _lock_file_acl(token_path)
+    return token_path
+
+
+def read_session_token_file() -> str:
+    """Read the active backend's runtime session token from DATA_DIR/session.token, or ''."""
+    token_path = _get_session_token_path()
+    if not token_path.exists():
+        return ""
+    try:
+        return token_path.read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+
+
+def remove_session_token_file(expected_token: Optional[str] = None) -> None:
+    """Remove DATA_DIR/session.token (and temp file), guarding against deleting another instance's token."""
+    token_path = _get_session_token_path()
+    tmp_path = token_path.with_suffix(".token.tmp")
+    if tmp_path.exists():
+        try:
+            tmp_path.unlink()
+        except Exception:
+            pass
+    if not token_path.exists():
+        return
+    if expected_token is not None:
+        exp = str(expected_token).strip()
+        cur = read_session_token_file()
+        if not exp or not cur or not hmac.compare_digest(cur.encode("utf-8"), exp.encode("utf-8")):
+            return
+    try:
+        token_path.unlink()
     except Exception:
         pass
 

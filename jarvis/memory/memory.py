@@ -12,6 +12,7 @@ import re
 import sqlite3
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -49,8 +50,87 @@ def _get_conn() -> sqlite3.Connection:
     return _tls.conn
 
 
+DEFAULT_LEGACY_SESSION_ID = "previous_chats"
+DEFAULT_LEGACY_SESSION_TITLE = "Previous Chats"
+
+
+def _now_ts() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def auto_title_from_text(text: str, max_len: int = 45) -> str:
+    """Build a compact session title from the first user message (~45 chars)."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if not cleaned:
+        return "New Chat"
+    if len(cleaned) <= max_len:
+        return cleaned
+    cut = cleaned[:max_len].rsplit(" ", 1)[0].strip()
+    return (cut if len(cut) >= 12 else cleaned[:max_len].rstrip()) + "…"
+
+
+def _migrate_chat_sessions(conn: sqlite3.Connection) -> None:
+    """Safely ensure turns.session_id exists and backfill legacy orphan turns into chat_sessions."""
+    cols = {
+        str(row["name"])
+        for row in conn.execute("PRAGMA table_info(turns)").fetchall()
+    }
+    if "session_id" not in cols:
+        conn.execute("ALTER TABLE turns ADD COLUMN session_id TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_turns_session_id ON turns(session_id, id)")
+
+    now_ts = _now_ts()
+
+    # Assign NULL / blank legacy orphan turns to a default "Previous Chats" session
+    orphan_stats = conn.execute(
+        "SELECT COUNT(*) AS cnt, MIN(timestamp) AS min_ts, MAX(timestamp) AS max_ts "
+        "FROM turns WHERE session_id IS NULL OR TRIM(session_id) = ''"
+    ).fetchone()
+    if orphan_stats and int(orphan_stats["cnt"] or 0) > 0:
+        min_ts = str(orphan_stats["min_ts"] or now_ts)
+        max_ts = str(orphan_stats["max_ts"] or min_ts)
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_sessions(id, title, created_at, updated_at, mode) "
+            "VALUES(?, ?, ?, ?, ?)",
+            (DEFAULT_LEGACY_SESSION_ID, DEFAULT_LEGACY_SESSION_TITLE, min_ts, max_ts, "cloud"),
+        )
+        conn.execute(
+            "UPDATE turns SET session_id = ? WHERE session_id IS NULL OR TRIM(session_id) = ''",
+            (DEFAULT_LEGACY_SESSION_ID,),
+        )
+
+    # Ensure any pre-existing non-empty session_ids also have chat_sessions rows so nothing is hidden
+    missing_sids = conn.execute(
+        "SELECT t.session_id, MIN(t.timestamp) AS min_ts, MAX(t.timestamp) AS max_ts "
+        "FROM turns t "
+        "LEFT JOIN chat_sessions cs ON cs.id = t.session_id "
+        "WHERE cs.id IS NULL AND t.session_id IS NOT NULL AND TRIM(t.session_id) != '' "
+        "GROUP BY t.session_id"
+    ).fetchall()
+    for row in missing_sids:
+        sid = str(row["session_id"])
+        min_ts = str(row["min_ts"] or now_ts)
+        max_ts = str(row["max_ts"] or min_ts)
+        first_u = conn.execute(
+            "SELECT user_text FROM turns WHERE session_id = ? AND TRIM(user_text) != '' ORDER BY id ASC LIMIT 1",
+            (sid,),
+        ).fetchone()
+        title = (
+            DEFAULT_LEGACY_SESSION_TITLE
+            if sid == DEFAULT_LEGACY_SESSION_ID
+            else (auto_title_from_text(first_u["user_text"]) if first_u else DEFAULT_LEGACY_SESSION_TITLE)
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_sessions(id, title, created_at, updated_at, mode) "
+            "VALUES(?, ?, ?, ?, ?)",
+            (sid, title, min_ts, max_ts, "cloud"),
+        )
+    conn.commit()
+
+
 def _init_sqlite():
-    """Create all tables and migrate memory.json on first boot."""
+    """Create all tables and migrate memory.json / legacy turns on first boot."""
     global _DB_READY
     with _DB_INIT_LOCK:
         if _DB_READY:
@@ -59,6 +139,15 @@ def _init_sqlite():
         conn = _get_conn()
         conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS chat_sessions (
+                id          TEXT PRIMARY KEY,
+                title       TEXT NOT NULL DEFAULT 'New Chat',
+                created_at  TEXT NOT NULL,
+                updated_at  TEXT NOT NULL,
+                mode        TEXT NOT NULL DEFAULT 'cloud'
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_sessions_updated ON chat_sessions(updated_at DESC);
+
             CREATE TABLE IF NOT EXISTS turns (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id  TEXT    NOT NULL,
@@ -66,7 +155,6 @@ def _init_sqlite():
                 user_text   TEXT    NOT NULL DEFAULT '',
                 jarvis_text TEXT    NOT NULL DEFAULT ''
             );
-            CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id);
             CREATE INDEX IF NOT EXISTS idx_turns_ts     ON turns(timestamp);
 
             CREATE TABLE IF NOT EXISTS facts (
@@ -106,7 +194,9 @@ def _init_sqlite():
             """
         )
         conn.commit()
+        _migrate_chat_sessions(conn)
         _migrate_json()
+        _migrate_chat_sessions(conn)
         _DB_READY = True
 
 
@@ -270,24 +360,259 @@ _init_sqlite()
 # PUBLIC API
 # ===========================================================================
 
+def create_chat_session(
+    title: str = "New Chat",
+    mode: str = "cloud",
+    session_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Create a persistent chat session row and return its metadata."""
+    _init_sqlite()
+    sid = (session_id or f"chat_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}").strip()
+    eff_mode = "local" if str(mode or "").strip().lower() == "local" else "cloud"
+    clean_title = re.sub(r"\s+", " ", (title or "New Chat").strip())[:120] or "New Chat"
+    ts = _now_ts()
+    conn = _get_conn()
+    conn.execute(
+        "INSERT OR IGNORE INTO chat_sessions(id, title, created_at, updated_at, mode) VALUES(?,?,?,?,?)",
+        (sid, clean_title, ts, ts, eff_mode),
+    )
+    conn.commit()
+    row = conn.execute(
+        "SELECT id, title, created_at, updated_at, mode FROM chat_sessions WHERE id=?",
+        (sid,),
+    ).fetchone()
+    return {**dict(row), "message_count": 0}
+
+
+def ensure_chat_session(
+    session_id: Optional[str],
+    mode: str = "cloud",
+    first_user_text: str = "",
+) -> Dict[str, Any]:
+    """Ensure a chat session exists, auto-titling from the first user message when still 'New Chat'."""
+    _init_sqlite()
+    sid = (session_id or "").strip()
+    eff_mode = "local" if str(mode or "").strip().lower() == "local" else "cloud"
+    ts = _now_ts()
+    if not sid:
+        title = auto_title_from_text(first_user_text) if first_user_text.strip() else "New Chat"
+        return create_chat_session(title=title, mode=eff_mode)
+
+    conn = _get_conn()
+    row = conn.execute(
+        "SELECT id, title, created_at, updated_at, mode FROM chat_sessions WHERE id=?",
+        (sid,),
+    ).fetchone()
+    if row is None:
+        title = auto_title_from_text(first_user_text) if first_user_text.strip() else "New Chat"
+        conn.execute(
+            "INSERT INTO chat_sessions(id, title, created_at, updated_at, mode) VALUES(?,?,?,?,?)",
+            (sid, title, ts, ts, eff_mode),
+        )
+        conn.commit()
+    else:
+        cur_title = str(row["title"] or "").strip()
+        if first_user_text.strip() and cur_title in ("", "New Chat"):
+            new_title = auto_title_from_text(first_user_text)
+            conn.execute(
+                "UPDATE chat_sessions SET title=?, updated_at=?, mode=? WHERE id=?",
+                (new_title, ts, eff_mode, sid),
+            )
+            conn.commit()
+        elif first_user_text.strip():
+            conn.execute(
+                "UPDATE chat_sessions SET updated_at=?, mode=? WHERE id=?",
+                (ts, eff_mode, sid),
+            )
+            conn.commit()
+
+    refreshed = conn.execute(
+        "SELECT id, title, created_at, updated_at, mode FROM chat_sessions WHERE id=?",
+        (sid,),
+    ).fetchone()
+    cnt_row = conn.execute(
+        "SELECT COALESCE(SUM("
+        "CASE WHEN TRIM(user_text) != '' THEN 1 ELSE 0 END + "
+        "CASE WHEN TRIM(jarvis_text) != '' THEN 1 ELSE 0 END), 0) "
+        "FROM turns WHERE session_id=?",
+        (sid,),
+    ).fetchone()
+    return {**dict(refreshed), "message_count": int(cnt_row[0] or 0) if cnt_row else 0}
+
+
+def list_chat_sessions(limit: int = 100) -> List[Dict[str, Any]]:
+    """List chat sessions ordered by updated_at DESC with message counts."""
+    _init_sqlite()
+    conn = _get_conn()
+    lim = max(1, min(int(limit or 100), 500))
+    rows = conn.execute(
+        "SELECT cs.id, cs.title, cs.created_at, cs.updated_at, cs.mode, "
+        "COALESCE(SUM("
+        "CASE WHEN TRIM(t.user_text) != '' THEN 1 ELSE 0 END + "
+        "CASE WHEN TRIM(t.jarvis_text) != '' THEN 1 ELSE 0 END), 0) AS message_count "
+        "FROM chat_sessions cs "
+        "LEFT JOIN turns t ON t.session_id = cs.id "
+        "GROUP BY cs.id "
+        "ORDER BY cs.updated_at DESC, cs.rowid DESC "
+        "LIMIT ?",
+        (lim,),
+    ).fetchall()
+    return [
+        {
+            "id": str(r["id"]),
+            "title": str(r["title"]),
+            "created_at": str(r["created_at"]),
+            "updated_at": str(r["updated_at"]),
+            "mode": str(r["mode"]),
+            "message_count": int(r["message_count"] or 0),
+        }
+        for r in rows
+    ]
+
+
+def get_chat_session_messages(session_id: str) -> Optional[Dict[str, Any]]:
+    """Return session metadata plus ordered messages (role, content, timestamp), or None."""
+    _init_sqlite()
+    sid = (session_id or "").strip()
+    if not sid:
+        return None
+    conn = _get_conn()
+    sess = conn.execute(
+        "SELECT id, title, created_at, updated_at, mode FROM chat_sessions WHERE id=?",
+        (sid,),
+    ).fetchone()
+    if sess is None:
+        return None
+
+    rows = conn.execute(
+        "SELECT id, timestamp, user_text, jarvis_text FROM turns WHERE session_id=? ORDER BY id ASC",
+        (sid,),
+    ).fetchall()
+    messages: List[Dict[str, str]] = []
+    for r in rows:
+        ts = str(r["timestamp"] or "")
+        if str(r["user_text"] or "").strip():
+            messages.append({"role": "user", "content": str(r["user_text"]), "timestamp": ts})
+        if str(r["jarvis_text"] or "").strip():
+            messages.append({"role": "assistant", "content": str(r["jarvis_text"]), "timestamp": ts})
+    return {
+        "id": str(sess["id"]),
+        "title": str(sess["title"]),
+        "created_at": str(sess["created_at"]),
+        "updated_at": str(sess["updated_at"]),
+        "mode": str(sess["mode"]),
+        "message_count": len(messages),
+        "messages": messages,
+    }
+
+
+def get_recent_session_history(session_id: str, max_turns: int = 10) -> List[Dict[str, str]]:
+    """Return the last N turns of a specific session as alternating user/assistant messages."""
+    _init_sqlite()
+    sid = (session_id or "").strip()
+    if not sid:
+        return []
+    conn = _get_conn()
+    rows = conn.execute(
+        "SELECT user_text, jarvis_text FROM turns WHERE session_id=? ORDER BY id DESC LIMIT ?",
+        (sid, max(1, int(max_turns))),
+    ).fetchall()
+    history: List[Dict[str, str]] = []
+    for r in reversed(rows):
+        if str(r["user_text"] or "").strip():
+            history.append({"role": "user", "content": str(r["user_text"])})
+        if str(r["jarvis_text"] or "").strip():
+            history.append({"role": "assistant", "content": str(r["jarvis_text"])})
+    return history
+
+
+def rename_chat_session(session_id: str, title: str) -> Optional[Dict[str, Any]]:
+    """Rename an existing chat session and refresh updated_at."""
+    _init_sqlite()
+    sid = (session_id or "").strip()
+    clean_title = re.sub(r"\s+", " ", (title or "").strip())[:120]
+    if not sid or not clean_title:
+        return None
+    conn = _get_conn()
+    existing = conn.execute("SELECT id FROM chat_sessions WHERE id=?", (sid,)).fetchone()
+    if existing is None:
+        return None
+    ts = _now_ts()
+    conn.execute(
+        "UPDATE chat_sessions SET title=?, updated_at=? WHERE id=?",
+        (clean_title, ts, sid),
+    )
+    conn.commit()
+    refreshed = conn.execute(
+        "SELECT id, title, created_at, updated_at, mode FROM chat_sessions WHERE id=?",
+        (sid,),
+    ).fetchone()
+    cnt_row = conn.execute(
+        "SELECT COALESCE(SUM("
+        "CASE WHEN TRIM(user_text) != '' THEN 1 ELSE 0 END + "
+        "CASE WHEN TRIM(jarvis_text) != '' THEN 1 ELSE 0 END), 0) "
+        "FROM turns WHERE session_id=?",
+        (sid,),
+    ).fetchone()
+    return {**dict(refreshed), "message_count": int(cnt_row[0] or 0) if cnt_row else 0}
+
+
+def delete_chat_session(session_id: str) -> Dict[str, Any]:
+    """Delete a chat session, all of its turns, and its matching ChromaDB turn vectors."""
+    _init_sqlite()
+    sid = (session_id or "").strip()
+    if not sid:
+        return {"ok": False, "error": "Invalid session ID."}
+    conn = _get_conn()
+    existing = conn.execute("SELECT id FROM chat_sessions WHERE id=?", (sid,)).fetchone()
+    if existing is None:
+        return {"ok": False, "error": "Chat session not found."}
+
+    turn_rows = conn.execute("SELECT id FROM turns WHERE session_id=?", (sid,)).fetchall()
+    turn_ids = [f"turn_{r['id']}" for r in turn_rows]
+    cur_turns = conn.execute("DELETE FROM turns WHERE session_id=?", (sid,))
+    conn.execute("DELETE FROM chat_sessions WHERE id=?", (sid,))
+    conn.commit()
+    deleted_turns = max(0, int(cur_turns.rowcount if cur_turns.rowcount is not None else len(turn_rows)))
+
+    if turn_ids:
+        col = _get_chroma()
+        if col is not None:
+            try:
+                with _chroma_lock:
+                    col.delete(ids=turn_ids)
+            except Exception as exc:
+                logging.warning("ChromaDB session delete failed: %s", exc)
+
+    return {"ok": True, "deleted_session": sid, "deleted_turns": deleted_turns}
+
+
 def append_session_turn(
     mem_path: Path,  # kept for call-site compatibility; unused (SQLite path is fixed)
     session_id: str,
     user_text: str,
     jarvis_text: str,
+    *,
+    mode: str = "cloud",
 ):
-    """Immediately commit a conversation turn to SQLite AND upsert into ChromaDB."""
+    """Immediately commit a conversation turn to SQLite, update chat_sessions, and upsert into ChromaDB."""
     u = (user_text or "").strip()
     j = (jarvis_text or "").strip()
     if not u and not j:
         return
 
     _init_sqlite()
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    sid = (session_id or "").strip() or DEFAULT_LEGACY_SESSION_ID
+    ensure_chat_session(sid, mode=mode, first_user_text=u)
+    ts = _now_ts()
     conn = _get_conn()
     cur = conn.execute(
         "INSERT INTO turns(session_id, timestamp, user_text, jarvis_text) VALUES(?,?,?,?)",
-        (session_id, ts, u[:800], j[:800]),
+        (sid, ts, u[:16000], j[:16000]),
+    )
+    conn.execute(
+        "UPDATE chat_sessions SET updated_at=? WHERE id=?",
+        (ts, sid),
     )
     conn.commit()
     turn_id = cur.lastrowid
@@ -300,14 +625,18 @@ def append_session_turn(
             col.upsert(
                 ids=[f"turn_{turn_id}"],
                 documents=[doc],
-                metadatas=[{"session_id": session_id, "timestamp": ts, "type": "turn"}],
+                metadatas=[{"session_id": sid, "timestamp": ts, "type": "turn"}],
             )
     except Exception as exc:
         logging.warning("ChromaDB upsert failed: %s", exc)
 
 
-def load_user_context_prompt(mem_path: Path) -> str:
-    """Build the system-prompt memory block from SQLite (profile, reminders, plan, facts, last 6 turns)."""
+def load_user_context_prompt(
+    mem_path: Path,
+    session_id: Optional[str] = None,
+    max_turns: int = 10,
+) -> str:
+    """Build the system-prompt memory block from SQLite (profile, reminders, plan, facts, recent turns)."""
     _init_sqlite()
     conn = _get_conn()
     sections: List[str] = []
@@ -352,10 +681,20 @@ def load_user_context_prompt(mem_path: Path) -> str:
         facts_dict = {r["key"]: r["value"] for r in fact_rows}
         sections.append("SAVED FACTS & NOTES:\n" + json.dumps(facts_dict, ensure_ascii=False))
 
-    # --- last 6 conversation turns ---
-    turn_rows = conn.execute(
-        "SELECT timestamp, user_text, jarvis_text FROM turns ORDER BY id DESC LIMIT 6"
-    ).fetchall()
+    # --- recent turns (scoped to active session when session_id is provided) ---
+    sid = (session_id or "").strip()
+    lim = max(1, int(max_turns))
+    if sid:
+        turn_rows = conn.execute(
+            "SELECT timestamp, user_text, jarvis_text FROM turns WHERE session_id=? ORDER BY id DESC LIMIT ?",
+            (sid, lim),
+        ).fetchall()
+        heading = f"ACTIVE CHAT HISTORY (last {lim} turns):"
+    else:
+        turn_rows = conn.execute(
+            "SELECT timestamp, user_text, jarvis_text FROM turns ORDER BY id DESC LIMIT 6"
+        ).fetchall()
+        heading = "RECENT CONVERSATION (last 6 turns):"
     if turn_rows:
         turn_lines = []
         for r in reversed(turn_rows):
@@ -363,7 +702,7 @@ def load_user_context_prompt(mem_path: Path) -> str:
                 turn_lines.append(f"[{r['timestamp']}] User: {r['user_text']}")
             if r["jarvis_text"]:
                 turn_lines.append(f"[{r['timestamp']}] Jarvis: {r['jarvis_text']}")
-        sections.append("RECENT CONVERSATION (last 6 turns):\n" + "\n".join(turn_lines))
+        sections.append(heading + "\n" + "\n".join(turn_lines))
 
     return "\n\n".join(sections)
 

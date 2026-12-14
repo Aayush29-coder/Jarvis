@@ -2220,6 +2220,8 @@ def register_tools(jarvis) -> List:
     def open_app_or_url(target: str, maximize: bool = True) -> Dict[str, Any]:
         """Launches any installed Windows application using cached Start Menu shortcuts or opens a URL in <200ms."""
         raw = target.strip()
+        if not raw:
+            return {"error": "Missing target application name or URL."}
         low = raw.lower()
 
         if low in ("chrome", "google chrome", "browser", "jarvis chrome", "jarvis browser"):
@@ -2819,8 +2821,21 @@ def register_tools(jarvis) -> List:
         return {"brightness_percent": clamped}
 
     def organize_folder(folder_name: str = "Downloads") -> Dict[str, Any]:
-        """Categorizes and moves loose files in Downloads or Desktop into clean subfolders."""
-        target_dir = Path.home() / ("Desktop" if "desktop" in folder_name.lower() else "Downloads")
+        """Categorizes and moves loose files in Downloads, Desktop, or Documents into clean subfolders."""
+        raw_folder = (folder_name or "").strip()
+        low_folder = raw_folder.lower()
+        if low_folder in ("downloads", "my downloads"):
+            target_dir = Path.home() / "Downloads"
+        elif low_folder in ("desktop", "my desktop"):
+            target_dir = Path.home() / "Desktop"
+        elif low_folder in ("documents", "my documents"):
+            target_dir = Path.home() / "Documents"
+        else:
+            cand = Path(raw_folder)
+            if raw_folder and cand.is_absolute() and cand.exists() and cand.is_dir():
+                target_dir = cand
+            else:
+                return {"error": f"Unknown or missing folder: {folder_name}"}
         if not target_dir.exists():
             return {"error": f"Folder not found: {target_dir}"}
 

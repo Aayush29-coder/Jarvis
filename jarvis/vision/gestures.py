@@ -97,6 +97,9 @@ HAND_EDGES = (
 
 MIN_HAND_CONFIDENCE = 0.70
 MIN_PALM_SIZE = 0.05
+ENTRY_WARMUP_FRAMES = 4
+PINCH_CONFIRM_FRAMES = 2
+DISCRETE_POSE_CONFIRM_FRAMES = 3
 ACTIVE_ZONE_MARGIN = 0.07
 ACTIVE_ZONE_MIN = ACTIVE_ZONE_MARGIN
 ACTIVE_ZONE_MAX = 1.0 - ACTIVE_ZONE_MARGIN
@@ -1193,6 +1196,12 @@ class HandGestureController:
         self._victory_axis: Optional[str] = None
         self._victory_prev_y: Optional[float] = None
         self._victory_nav_fired: bool = False
+        self.paused: bool = False
+        self._entry_frames: int = 0
+        self._pinch_idx_streak: int = 0
+        self._pinch_mid_streak: int = 0
+        self._discrete_pose_label: str = ""
+        self._discrete_pose_streak: int = 0
         self._apply_runtime_settings()
 
     def _apply_runtime_settings(self) -> None:
@@ -1261,7 +1270,21 @@ class HandGestureController:
         self._rel_prev_fy = None
         self._rel_prev_t = None
         self._rel_subpx = [0.0, 0.0]
+        self._entry_frames = 0
+        self._pinch_idx_streak = 0
+        self._pinch_mid_streak = 0
+        self._discrete_pose_label = ""
+        self._discrete_pose_streak = 0
         self._reset_pose_timers()
+
+    def toggle_paused(self) -> bool:
+        """Toggle IDLE/PAUSED gesture tracking mode without releasing the camera."""
+        self.paused = not self.paused
+        if self.paused:
+            self._release_all_inputs()
+            self._reset_filters()
+            self.current_action_label = "IDLE (PAUSED)"
+        return self.paused
 
     def _pause_relative_clutch(self, anchor_xy: Tuple[float, float], ts: Optional[float] = None) -> None:
         """Hold relative virtual offset invariant while hand moves under Open_Palm clutch or freeze."""
@@ -1429,6 +1452,87 @@ class HandGestureController:
             btn_fn(button, True)
             self._held_button = button
 
+    def process_live_frame(
+        self,
+        lm2d: list,
+        world_lm: Optional[list] = None,
+        gestures_cls: Optional[list] = None,
+        handedness: Optional[list] = None,
+        eff_mode: Optional[str] = None,
+        sw: int = 1920,
+        sh: int = 1080,
+        now: Optional[float] = None,
+        mouse_move_fn: Optional[Callable[[int, int], None]] = None,
+        mouse_btn_fn: Optional[Callable[[str, bool], None]] = None,
+        vk_tap_fn: Optional[Callable[[int], None]] = None,
+        wheel_fn: Optional[Callable[[float], None]] = None,
+        voice_hook_fn: Optional[Callable[[], Any]] = None,
+        mouse_move_rel_fn: Optional[Callable[[int, int], None]] = None,
+    ) -> Tuple[str, str]:
+        """Run confidence gating, entry warmup, pose/pinch debounce, and pause gate before tracking."""
+        if self.paused:
+            self._release_all_inputs(mouse_btn_fn=mouse_btn_fn)
+            self.current_action_label = "IDLE (PAUSED)"
+            return "IDLE (PAUSED)", "- - - -"
+
+        hand_conf = 1.0
+        if handedness and handedness[0]:
+            hand_conf = float(getattr(handedness[0][0], "score", 1.0) or 1.0)
+        if hand_conf < MIN_HAND_CONFIDENCE:
+            self._entry_frames = 0
+            self._pinch_idx_streak = 0
+            self._pinch_mid_streak = 0
+            self._discrete_pose_label = ""
+            self._discrete_pose_streak = 0
+            self.current_action_label = "IDLE (LOW CONFIDENCE)"
+            return "IDLE (LOW CONFIDENCE)", "- - - -"
+
+        self._entry_frames += 1
+        if self._entry_frames < ENTRY_WARMUP_FRAMES:
+            self.current_action_label = "IDLE (STABILIZING)"
+            return "IDLE (STABILIZING)", "- - - -"
+
+        neural_label = None
+        if gestures_cls and gestures_cls[0]:
+            top_cat = gestures_cls[0][0]
+            cat_name = str(getattr(top_cat, "category_name", "") or "")
+            cat_score = float(getattr(top_cat, "score", 0.0) or 0.0)
+            if cat_score >= MIN_HAND_CONFIDENCE and cat_name in self._GESTURE_ALIAS:
+                neural_label = self._GESTURE_ALIAS[cat_name]
+
+        if neural_label in ("THUMB_UP", "THUMB_DOWN", "I_LOVE_YOU"):
+            if neural_label == self._discrete_pose_label:
+                self._discrete_pose_streak += 1
+            else:
+                self._discrete_pose_label = neural_label
+                self._discrete_pose_streak = 1
+            if self._discrete_pose_streak < DISCRETE_POSE_CONFIRM_FRAMES:
+                self.current_action_label = "IDLE (STABILIZING)"
+                return "IDLE (STABILIZING)", "- - - -"
+        else:
+            self._discrete_pose_label = ""
+            self._discrete_pose_streak = 0
+
+        label, flags = self._handle_tracked_hand(
+            lm2d=lm2d,
+            world_lm=world_lm,
+            gestures_cls=gestures_cls,
+            handedness=handedness,
+            eff_mode=eff_mode,
+            sw=sw,
+            sh=sh,
+            now=now,
+            mouse_move_fn=mouse_move_fn,
+            mouse_btn_fn=mouse_btn_fn,
+            vk_tap_fn=vk_tap_fn,
+            wheel_fn=wheel_fn,
+            voice_hook_fn=voice_hook_fn,
+            mouse_move_rel_fn=mouse_move_rel_fn,
+            require_pinch_confirm=True,
+        )
+        self.current_action_label = label
+        return label, flags
+
     def _handle_tracked_hand(
         self,
         lm2d: list,
@@ -1445,6 +1549,7 @@ class HandGestureController:
         wheel_fn: Optional[Callable[[float], None]] = None,
         voice_hook_fn: Optional[Callable[[], Any]] = None,
         mouse_move_rel_fn: Optional[Callable[[int, int], None]] = None,
+        require_pinch_confirm: bool = False,
     ) -> Tuple[str, str]:
         """Process one tracked hand frame without resetting smooth filters on pose/click transitions."""
         ts = time.monotonic() if now is None else float(now)
@@ -1494,8 +1599,24 @@ class HandGestureController:
         else:
             ratio_idx = compute_metric_pinch_ratio(world_lm, 4, 8) if world_lm else geom["pinch_idx_ratio"]
             ratio_mid = compute_metric_pinch_ratio(world_lm, 4, 12) if world_lm else geom["pinch_mid_ratio"]
-            self._idx_pinched = self._pinch_idx_det.update(ratio_idx, ts, self._fpinch_idx)
-            self._mid_pinched = self._pinch_mid_det.update(ratio_mid, ts, self._fpinch_mid)
+            raw_idx_pinch = self._pinch_idx_det.update(ratio_idx, ts, self._fpinch_idx)
+            raw_mid_pinch = self._pinch_mid_det.update(ratio_mid, ts, self._fpinch_mid)
+            if require_pinch_confirm:
+                if raw_idx_pinch:
+                    self._pinch_idx_streak += 1
+                    self._idx_pinched = self._pinch_idx_streak >= PINCH_CONFIRM_FRAMES
+                else:
+                    self._pinch_idx_streak = 0
+                    self._idx_pinched = False
+                if raw_mid_pinch:
+                    self._pinch_mid_streak += 1
+                    self._mid_pinched = self._pinch_mid_streak >= PINCH_CONFIRM_FRAMES
+                else:
+                    self._pinch_mid_streak = 0
+                    self._mid_pinched = False
+            else:
+                self._idx_pinched = raw_idx_pinch
+                self._mid_pinched = raw_mid_pinch
 
             if self._idx_pinched and ratio_idx is not None and ratio_idx > PINCH_RELEASE_RATIO:
                 eff_left_ratio = ratio_idx
@@ -2052,7 +2173,7 @@ class HandGestureController:
                         lm2d = hands2d[0]
                         draw_hands = [lm2d]
                         world_lm = hands3d[0] if hands3d else None
-                        action_label, finger_flags = self._handle_tracked_hand(
+                        action_label, finger_flags = self.process_live_frame(
                             lm2d=lm2d,
                             world_lm=world_lm,
                             gestures_cls=gestures_cls,

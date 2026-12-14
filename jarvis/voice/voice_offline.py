@@ -181,6 +181,7 @@ class OfflineSTT:
         self.model_size = (model_size or "base.en").strip() or "base.en"
         self._model: Any = None
         self._lock = threading.Lock()
+        self.last_stt_meta: Dict[str, Any] = {}
 
     def _ensure_model(self) -> Any:
         with self._lock:
@@ -198,17 +199,77 @@ class OfflineSTT:
             return self._model
 
     def transcribe_array(self, audio: np.ndarray) -> str:
-        """Transcribe a 1D float32 16kHz numpy array."""
-        if audio.size == 0:
+        """Transcribe a 1D float32 16kHz numpy array with energy and hallucination filtering."""
+        from jarvis.core.flight_recorder import get_flight_recorder
+        from jarvis.voice.stt_filter import (
+            MIN_PEAK_FRAME_RMS,
+            compute_audio_energy_metrics,
+            filter_stt_transcript,
+        )
+
+        arr = np.asarray(audio, dtype=np.float32).reshape(-1) if audio is not None else np.empty(0, dtype=np.float32)
+        if arr.size == 0:
+            self.last_stt_meta = {"raw_text": "", "text": "", "dropped_reason": "blank", "audio_rms": 0.0, "peak_rms": 0.0}
+            get_flight_recorder().record_stt_transcript("", dropped_reason="blank", audio_rms=0.0, source="offline_stt")
             return ""
+
+        audio_rms, peak_rms = compute_audio_energy_metrics(arr, sample_rate=16000)
+        if peak_rms < MIN_PEAK_FRAME_RMS:
+            self.last_stt_meta = {
+                "raw_text": "",
+                "text": "",
+                "dropped_reason": "low_energy",
+                "audio_rms": audio_rms,
+                "peak_rms": peak_rms,
+            }
+            get_flight_recorder().record_stt_transcript("", dropped_reason="low_energy", audio_rms=audio_rms, source="offline_stt")
+            return ""
+
         model = self._ensure_model()
-        segments, _ = model.transcribe(
-            audio,
+        segments_iter, _ = model.transcribe(
+            arr,
             vad_filter=True,
             beam_size=3,
             condition_on_previous_text=False,
         )
-        return " ".join(seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()).strip()
+        segments = list(segments_iter or [])
+        raw_text = " ".join(
+            getattr(seg, "text", "").strip() for seg in segments if getattr(seg, "text", "").strip()
+        ).strip()
+
+        nsp_vals = [float(s.no_speech_prob) for s in segments if getattr(s, "no_speech_prob", None) is not None]
+        lp_vals = [float(s.avg_logprob) for s in segments if getattr(s, "avg_logprob", None) is not None]
+        cr_vals = [float(s.compression_ratio) for s in segments if getattr(s, "compression_ratio", None) is not None]
+        max_nsp = max(nsp_vals) if nsp_vals else None
+        min_lp = min(lp_vals) if lp_vals else None
+        max_cr = max(cr_vals) if cr_vals else None
+
+        res = filter_stt_transcript(
+            raw_text,
+            audio_rms=audio_rms,
+            peak_rms=peak_rms,
+            no_speech_prob=max_nsp,
+            avg_logprob=min_lp,
+            compression_ratio=max_cr,
+            language="en",
+        )
+        self.last_stt_meta = {
+            "raw_text": raw_text,
+            "text": res.text,
+            "dropped_reason": res.dropped_reason,
+            "audio_rms": audio_rms,
+            "peak_rms": peak_rms,
+            "no_speech_prob": max_nsp,
+            "avg_logprob": min_lp,
+            "compression_ratio": max_cr,
+        }
+        get_flight_recorder().record_stt_transcript(
+            raw_text,
+            dropped_reason=res.dropped_reason,
+            audio_rms=audio_rms,
+            source="offline_stt",
+        )
+        return res.text
 
     def listen_and_transcribe(
         self,
@@ -312,6 +373,7 @@ class OfflineTTS:
         self._stop_event = threading.Event()
         self._voice_cache: Dict[str, Any] = {}
         self.is_speaking: bool = False
+        self.last_speaking_ts: float = 0.0
         self._thread: Optional[threading.Thread] = None
 
     def _ensure_model(self) -> Any:
@@ -420,6 +482,7 @@ class OfflineTTS:
                 sample_rate = int(getattr(model, "sample_rate", 24000))
 
                 self.is_speaking = True
+                self.last_speaking_ts = time.monotonic()
                 if on_speaking_change:
                     try:
                         on_speaking_change(True)
@@ -459,6 +522,7 @@ class OfflineTTS:
                         pass
             finally:
                 self.is_speaking = False
+                self.last_speaking_ts = time.monotonic()
                 if on_speaking_change:
                     try:
                         on_speaking_change(False)

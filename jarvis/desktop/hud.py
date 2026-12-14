@@ -273,7 +273,7 @@ class HudApi:
         self._lock = threading.Lock()
 
     def get_session_token(self) -> str:
-        """Return the ephemeral per-launch HUD session token (never persisted to disk)."""
+        """Return the ephemeral per-launch HUD session token."""
         return self._session_token
 
     def attach_window(self, win: Any) -> None:
@@ -737,8 +737,12 @@ def main() -> None:
     backend_managed = os.environ.pop("JARVIS_BACKEND_MANAGED", "").strip() == "1"
     try:
         already_ready = _probe_tcp_port(timeout=0.2)
-        if not already_ready and not session_token:
-            session_token = secrets.token_urlsafe(32)
+        if not session_token:
+            if already_ready:
+                from jarvis.security.secrets_manager import read_session_token_file
+                session_token = read_session_token_file()
+            else:
+                session_token = secrets.token_urlsafe(32)
 
         screens = list(webview.screens) if webview.screens else []
         geom = load_window_state(screens=screens)

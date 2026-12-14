@@ -192,7 +192,15 @@ def register_tools(jarvis) -> List:
 
     def send_email(to_email: str, subject: str, body: str) -> Dict[str, Any]:
         """Sends an email via Gmail SMTP using credentials stored in the DPAPI vault."""
+        from jarvis.core.behavioral_router import validate_tool_call_targets
         from jarvis.security.secrets_manager import get_secret
+
+        target_err = validate_tool_call_targets(
+            "send_email",
+            {"to_email": to_email, "subject": subject, "body": body},
+        )
+        if target_err:
+            return {"error": target_err}
 
         user_email = str(gmail_cfg.get("email", "")).strip()
         app_pw = get_secret("gmail_app_password").strip()

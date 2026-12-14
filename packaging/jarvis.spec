@@ -105,6 +105,7 @@ a = Analysis(
 _SENSITIVE_BASENAMES = {
     ".env",
     "vault.bin",
+    "session.token",
     "settings.json",
     "window_state.json",
     "token.json",

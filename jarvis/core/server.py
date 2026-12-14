@@ -236,7 +236,7 @@ def create_app(jarvis) -> FastAPI:
         CORSMiddleware,
         allow_origins=[f"http://127.0.0.1:{port}", f"http://localhost:{port}"],
         allow_origin_regex=r"^chrome-extension://[a-p]{32}$",
-        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Content-Type", "X-Jarvis-Session-Token", "X-Jarvis-Bridge-Token"],
         allow_credentials=False,
     )
@@ -448,24 +448,138 @@ def create_app(jarvis) -> FastAPI:
 
     class HudCommandPayload(BaseModel):
         text: str
+        session_id: Optional[str] = None
+
+    class CreateChatPayload(BaseModel):
+        title: Optional[str] = None
+        mode: Optional[str] = None
+
+    class RenameChatPayload(BaseModel):
+        title: str
+
+    @app.get("/api/chats", dependencies=[Depends(verify_hud_session)])
+    async def api_list_chats(limit: int = 100):
+        from jarvis.memory.memory import list_chat_sessions
+
+        sessions = await asyncio.to_thread(list_chat_sessions, limit)
+        return {"ok": True, "sessions": sessions}
+
+    @app.post("/api/chats", dependencies=[Depends(verify_hud_session)])
+    async def api_create_chat(payload: Optional[CreateChatPayload] = Body(default=None)):
+        from jarvis.memory.memory import create_chat_session
+
+        title = (payload.title if payload and payload.title else "New Chat").strip() or "New Chat"
+        default_mode = "local" if getattr(jarvis, "offline_mode", False) else "cloud"
+        mode = (payload.mode if payload and payload.mode else default_mode).strip().lower()
+        sess = await asyncio.to_thread(create_chat_session, title=title, mode=mode)
+        return {"ok": True, **sess}
+
+    @app.get("/api/chats/{session_id}", dependencies=[Depends(verify_hud_session)])
+    async def api_get_chat(session_id: str):
+        from jarvis.memory.memory import get_chat_session_messages
+
+        data = await asyncio.to_thread(get_chat_session_messages, session_id)
+        if data is None:
+            return JSONResponse({"ok": False, "error": "Chat session not found."}, status_code=404)
+        return {"ok": True, **data}
+
+    @app.patch("/api/chats/{session_id}", dependencies=[Depends(verify_hud_session)])
+    async def api_rename_chat(session_id: str, payload: RenameChatPayload):
+        from jarvis.memory.memory import rename_chat_session
+
+        clean_title = (payload.title or "").strip()
+        if not clean_title:
+            return JSONResponse({"ok": False, "error": "Chat title cannot be empty."}, status_code=400)
+        updated = await asyncio.to_thread(rename_chat_session, session_id, clean_title)
+        if updated is None:
+            return JSONResponse({"ok": False, "error": "Chat session not found."}, status_code=404)
+        return {"ok": True, **updated}
+
+    @app.delete("/api/chats/{session_id}", dependencies=[Depends(verify_hud_session)])
+    async def api_delete_chat(session_id: str):
+        from jarvis.memory.memory import delete_chat_session
+
+        res = await asyncio.to_thread(delete_chat_session, session_id)
+        if not res.get("ok"):
+            return JSONResponse(res, status_code=404)
+        return res
 
     @app.post("/api/hud/command", dependencies=[Depends(verify_hud_session)])
     async def hud_command(payload: HudCommandPayload):
+        from jarvis.memory.memory import (
+            append_session_turn,
+            ensure_chat_session,
+            get_recent_session_history,
+        )
+
         txt = (payload.text or "").strip()
         if not txt:
             return {"ok": False, "error": "Empty command"}
+        req_sid = (payload.session_id or "").strip() or None
+        is_offline = bool(getattr(jarvis, "offline_mode", False))
+        mode = "local" if is_offline else "cloud"
+
         jarvis.log_and_broadcast("UserText", txt)
         if hasattr(jarvis, "_try_tier0_procedure"):
             t0_res = await jarvis._try_tier0_procedure(txt)
             if t0_res is not None:
-                return {"ok": True, "text": txt, **t0_res}
-        if getattr(jarvis, "offline_mode", False):
+                sess = await asyncio.to_thread(ensure_chat_session, req_sid, mode=mode, first_user_text=txt)
+                sid = sess["id"]
+                await asyncio.to_thread(
+                    append_session_turn,
+                    paths.MEMORY_JSON,
+                    sid,
+                    txt,
+                    str(t0_res.get("reply") or ""),
+                    mode=mode,
+                )
+                if hasattr(jarvis, "_broadcast_async"):
+                    jarvis._broadcast_async({"type": "chat_updated", "session_id": sid})
+                return {"ok": True, "session_id": sid, "title": sess["title"], "text": txt, **t0_res}
+        if is_offline:
+            sess = await asyncio.to_thread(ensure_chat_session, req_sid, mode="local", first_user_text=txt)
+            sid = sess["id"]
+            history = await asyncio.to_thread(get_recent_session_history, sid, 10)
             if hasattr(jarvis, "stop_speaking"):
                 jarvis.stop_speaking()
-            reply = await jarvis._run_local_fallback(txt, reason="Offline Mode")
-            return {"ok": True, "text": txt, "reply": reply or "", "source": "local_llm"}
-        await jarvis.emit(Priority.USER_WAKE, "TEXT_COMMAND", {"prompt": txt})
-        return {"ok": True, "text": txt}
+            try:
+                reply = await jarvis._run_local_fallback(
+                    txt,
+                    reason="Offline Mode",
+                    session_id=sid,
+                    history=history,
+                )
+            except TypeError:
+                reply = await jarvis._run_local_fallback(txt, reason="Offline Mode")
+            reply_str = reply or ""
+            await asyncio.to_thread(
+                append_session_turn,
+                paths.MEMORY_JSON,
+                sid,
+                txt,
+                reply_str,
+                mode="local",
+            )
+            if hasattr(jarvis, "_broadcast_async"):
+                jarvis._broadcast_async({"type": "chat_updated", "session_id": sid})
+            return {
+                "ok": True,
+                "session_id": sid,
+                "title": sess["title"],
+                "text": txt,
+                "reply": reply_str,
+                "source": "local_llm",
+            }
+        if not getattr(jarvis, "api_key_ready", False) or getattr(jarvis, "client", None) is None:
+            from main import MISSING_GEMINI_KEY_ERROR
+            jarvis.log_and_broadcast("LiveLoop", MISSING_GEMINI_KEY_ERROR)
+            return {"ok": False, "error": MISSING_GEMINI_KEY_ERROR}
+        sess = await asyncio.to_thread(ensure_chat_session, req_sid, mode="cloud", first_user_text=txt)
+        sid = sess["id"]
+        await jarvis.emit(Priority.USER_WAKE, "TEXT_COMMAND", {"prompt": txt, "session_id": sid})
+        if hasattr(jarvis, "_broadcast_async"):
+            jarvis._broadcast_async({"type": "chat_updated", "session_id": sid})
+        return {"ok": True, "session_id": sid, "title": sess["title"], "text": txt}
 
     @app.post("/api/hud/action", dependencies=[Depends(verify_hud_session)])
     async def hud_action(payload: HudActionPayload):
@@ -725,6 +839,7 @@ def create_app(jarvis) -> FastAPI:
                 "user_name",
                 "user_context",
                 "default_mode",
+                "response_style",
                 "local_model",
                 "ollama_model",
                 "offline_stt_model",
