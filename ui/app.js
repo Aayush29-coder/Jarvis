@@ -463,11 +463,35 @@
     scrollChatToBottom();
   }
 
-  function ensureAssistantTurn(authorLabel, tsLabel) {
+  var MODEL_BADGE_LABELS = {
+    'gemini-3.5-flash-lite': '3.5 Flash-Lite',
+    'gemini-4-hydrogen': '4 Hydrogen',
+    'gemini-4-carbon': '4 Carbon',
+    'gemini-4-live': '4 Live'
+  };
+
+  function formatModelBadge(modelIdOrLabel) {
+    var raw = String(modelIdOrLabel || '').trim();
+    if (!raw) return '';
+    if (MODEL_BADGE_LABELS[raw]) return MODEL_BADGE_LABELS[raw];
+    var low = raw.toLowerCase();
+    var keys = Object.keys(MODEL_BADGE_LABELS);
+    for (var i = 0; i < keys.length; i++) {
+      if (low.indexOf(keys[i]) === 0) return MODEL_BADGE_LABELS[keys[i]];
+    }
+    return raw;
+  }
+
+  function ensureAssistantTurn(authorLabel, tsLabel, modelBadge) {
     hideEmptyState();
+    var badgeTxt = formatModelBadge(modelBadge);
     if (activeTurn && !activeTurn.finalized) {
       if (authorLabel && activeTurn.authorEl) {
         activeTurn.authorEl.textContent = authorLabel;
+      }
+      if (badgeTxt && activeTurn.modelBadgeEl) {
+        activeTurn.modelBadgeEl.textContent = badgeTxt;
+        activeTurn.modelBadgeEl.classList.remove('hidden');
       }
       return activeTurn;
     }
@@ -480,9 +504,13 @@
     var authorEl = document.createElement('span');
     authorEl.className = 'msg-author';
     authorEl.textContent = authorLabel || 'Jarvis';
+    var modelBadgeEl = document.createElement('span');
+    modelBadgeEl.className = 'msg-model-badge' + (badgeTxt ? '' : ' hidden');
+    modelBadgeEl.textContent = badgeTxt;
     var timeEl = document.createElement('span');
     timeEl.textContent = formatMsgTime(tsLabel);
     meta.appendChild(authorEl);
+    meta.appendChild(modelBadgeEl);
     meta.appendChild(timeEl);
 
     var toolList = document.createElement('div');
@@ -505,6 +533,7 @@
     activeTurn = {
       root: root,
       authorEl: authorEl,
+      modelBadgeEl: modelBadgeEl,
       toolList: toolList,
       thinkingEl: thinkingEl,
       proseEl: proseEl,
@@ -512,6 +541,16 @@
       finalized: false
     };
     return activeTurn;
+  }
+
+  function setTurnModelBadge(modelBadge) {
+    var badgeTxt = formatModelBadge(modelBadge);
+    if (!badgeTxt) return;
+    var turn = ensureAssistantTurn('Jarvis', '', badgeTxt);
+    if (turn.modelBadgeEl) {
+      turn.modelBadgeEl.textContent = badgeTxt;
+      turn.modelBadgeEl.classList.remove('hidden');
+    }
   }
 
   function setTurnThinking(label) {
@@ -567,8 +606,8 @@
     scrollChatToBottom();
   }
 
-  function finalizeAssistantTurn(authorLabel, text, isError, tsLabel) {
-    var turn = ensureAssistantTurn(authorLabel, tsLabel);
+  function finalizeAssistantTurn(authorLabel, text, isError, tsLabel, modelBadge) {
+    var turn = ensureAssistantTurn(authorLabel, tsLabel, modelBadge);
     turn.thinkingEl.classList.add('hidden');
     turn.proseEl.classList.remove('hidden');
     if (isError) {
@@ -1099,10 +1138,16 @@
           activeChatSessionId = String(res.session_id);
           loadChatSessions({ autoSelectLatest: false });
         }
+        var modelBadge = res.model_label || formatModelBadge(res.model_used);
+        if (modelBadge && activeTurn && !activeTurn.finalized) {
+          setTurnModelBadge(modelBadge);
+        } else if (modelBadge && !res.reply) {
+          setTurnModelBadge(modelBadge);
+        }
         // Fallback render if WebSocket was disconnected
         if (res.reply && (!ws || ws.readyState !== 1) && activeTurn && !activeTurn.finalized) {
-          var label = res.source === 'procedure_cache' ? 'Procedure Cache' : 'Local · Qwen';
-          finalizeAssistantTurn(label, res.reply, false);
+          var label = res.source === 'procedure_cache' ? 'Procedure Cache' : (modelBadge ? 'Jarvis' : 'Local · Qwen');
+          finalizeAssistantTurn(label, res.reply, false, '', modelBadge);
         }
       })
       .catch(function () {
@@ -1845,6 +1890,10 @@
     qs('setUserName').value = s.user_name || '';
     qs('setUserContext').value = s.user_context || '';
     setDefaultMode(s.default_mode || 'cloud');
+    if (qs('setCloudModelMode')) {
+      var cmm = String(s.cloud_model_mode || 'auto').toLowerCase();
+      qs('setCloudModelMode').value = ['auto', 'fast', 'balanced', 'deep'].indexOf(cmm) !== -1 ? cmm : 'auto';
+    }
     if (qs('setResponseStyle')) qs('setResponseStyle').value = s.response_style === 'concise' ? 'concise' : 'detailed';
     populateModelSelect(qs('setOllamaSelect'), models, activeModel);
     qs('setOllamaCustom').value = activeModel;
@@ -2094,6 +2143,7 @@
       user_name: qs('setUserName').value.trim(),
       user_context: qs('setUserContext').value.trim(),
       default_mode: setDefaultModeVal,
+      cloud_model_mode: qs('setCloudModelMode') ? (qs('setCloudModelMode').value || 'auto') : 'auto',
       response_style: qs('setResponseStyle') ? (qs('setResponseStyle').value || 'detailed') : 'detailed',
       local_model: chosenModel,
       ollama_model: chosenModel,
@@ -2540,6 +2590,10 @@
             enqueueApprovalRequest(msg);
           } else if (msg.type === 'approval_resolved') {
             handleApprovalResolved(msg);
+          } else if (msg.type === 'cloud_reply' && msg.text) {
+            var badgeLbl = msg.model_label || formatModelBadge(msg.model_used);
+            addLogLine('Jarvis', (badgeLbl ? '[' + badgeLbl + '] ' : '') + msg.text);
+            finalizeAssistantTurn('Jarvis', msg.text, false, '', badgeLbl);
           } else if (msg.type === 'local_reply' && msg.text) {
             finalizeAssistantTurn('Local · Qwen', msg.text, false);
           } else if (msg.type === 'gesture_mode_changed' && msg.mode) {

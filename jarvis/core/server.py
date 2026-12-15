@@ -574,12 +574,36 @@ def create_app(jarvis) -> FastAPI:
             from main import MISSING_GEMINI_KEY_ERROR
             jarvis.log_and_broadcast("LiveLoop", MISSING_GEMINI_KEY_ERROR)
             return {"ok": False, "error": MISSING_GEMINI_KEY_ERROR}
+        from jarvis.core.model_router import (
+            LIVE_MODEL,
+            get_model_badge_label,
+            select_cloud_model,
+        )
+        from jarvis.core.settings_store import load_settings
+
+        settings_map = getattr(jarvis, "settings", None)
+        if not isinstance(settings_map, dict):
+            settings_map = load_settings()
+        cloud_mode = str(settings_map.get("cloud_model_mode") or "auto")
+        selected_model = (
+            LIVE_MODEL
+            if getattr(jarvis, "live_active", False)
+            else select_cloud_model(txt, cloud_mode)
+        )
+
         sess = await asyncio.to_thread(ensure_chat_session, req_sid, mode="cloud", first_user_text=txt)
         sid = sess["id"]
         await jarvis.emit(Priority.USER_WAKE, "TEXT_COMMAND", {"prompt": txt, "session_id": sid})
         if hasattr(jarvis, "_broadcast_async"):
             jarvis._broadcast_async({"type": "chat_updated", "session_id": sid})
-        return {"ok": True, "session_id": sid, "title": sess["title"], "text": txt}
+        return {
+            "ok": True,
+            "session_id": sid,
+            "title": sess["title"],
+            "text": txt,
+            "model_used": selected_model,
+            "model_label": get_model_badge_label(selected_model),
+        }
 
     @app.post("/api/hud/action", dependencies=[Depends(verify_hud_session)])
     async def hud_action(payload: HudActionPayload):
@@ -839,6 +863,7 @@ def create_app(jarvis) -> FastAPI:
                 "user_name",
                 "user_context",
                 "default_mode",
+                "cloud_model_mode",
                 "response_style",
                 "local_model",
                 "ollama_model",
@@ -922,10 +947,10 @@ def create_app(jarvis) -> FastAPI:
             if not cand_key:
                 return {"ok": False, "message": "No Gemini API key provided or saved."}
             try:
-                from google import genai
+                from jarvis.core.model_router import FAST_MODEL, build_gemini_client
                 def _check():
-                    c = genai.Client(api_key=cand_key)
-                    c.models.get(model="gemini-3.5-flash-lite")
+                    c = build_gemini_client(cand_key)
+                    c.models.get(model=FAST_MODEL)
                 await asyncio.to_thread(_check)
                 return {"ok": True, "message": "Gemini Cloud key verified."}
             except Exception as exc:

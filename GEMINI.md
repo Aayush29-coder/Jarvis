@@ -7,7 +7,8 @@
 - **Scope:** Strictly local Windows desktop assistant.
 
 ## Module Map
-- `main.py`: FastAPI/Uvicorn orchestration (`127.0.0.1:8000`), `JarvisCore` event loop, multi-turn `gemini-3.8-live` voice session, wake greeting, dual-layer voice sleep (`go_to_sleep` + transcript regex), and real-time turn persistence.
+- `main.py`: FastAPI/Uvicorn orchestration (`127.0.0.1:8000`), `JarvisCore` event loop, multi-turn `gemini-4-live` voice session, wake greeting, dual-layer voice sleep (`go_to_sleep` + transcript regex), and real-time turn persistence.
+- `model_router.py`: Centralized Gemini 4 smart model router (`gemini-3.5-flash-lite`, `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-live`), `v1beta` client builder, Live config sanitizer, API guardrails, and automatic Carbon -> Hydrogen fallback.
 - `server.py`: FastAPI routes (`/hud`, `/api/hud/action`, `/api/hud/command`, `/api/settings`, `/api/settings/test`, `/ws/telemetry`).
 - `actions.py`:
   - **Tier 0 Chrome CDP (`127.0.0.1:9222`):** `launch_jarvis_browser`, `browser_inspect_page`, and `browser_dom_action` for <30ms DOM/ShadowDOM clicks, typing, and tab control with zero screenshots.

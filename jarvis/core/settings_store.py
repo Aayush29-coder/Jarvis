@@ -40,6 +40,7 @@ _VALID_GESTURE_MODES = ("desktop", "media", "cad")
 _VALID_MEDIA_SEEK_STYLES = ("arrows", "tracks")
 _VALID_GESTURE_CURSOR_MODES = ("relative", "absolute")
 _VALID_RESPONSE_STYLES = ("detailed", "concise")
+_VALID_CLOUD_MODEL_MODES = ("auto", "fast", "balanced", "deep")
 
 
 def _normalize_folder_list(raw_list: Any) -> list[str]:
@@ -71,6 +72,7 @@ def default_settings() -> Dict[str, Any]:
         "user_name": "",
         "user_context": "",
         "default_mode": "cloud",
+        "cloud_model_mode": "auto",
         "response_style": "detailed",
         "local_model": "qwen3.5:4b",
         "ollama_model": "qwen3.5:4b",
@@ -110,6 +112,9 @@ def _normalize_settings(raw: Any) -> Dict[str, Any]:
     rstyle = str(raw.get("response_style") or "").strip().lower()
     if rstyle in _VALID_RESPONSE_STYLES:
         base["response_style"] = rstyle
+    cm_mode = str(raw.get("cloud_model_mode") or "").strip().lower()
+    if cm_mode in _VALID_CLOUD_MODEL_MODES:
+        base["cloud_model_mode"] = cm_mode
 
     model_val = ""
     if isinstance(raw.get("local_model"), str) and raw["local_model"].strip():

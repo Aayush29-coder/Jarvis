@@ -213,7 +213,16 @@ def get_telemetry_snapshot(jarvis: Any = None) -> Dict[str, Any]:
         active_model = local_model_name
     else:
         active_brain = "cloud"
-        active_model = "gemini-3.5-flash-lite"
+        try:
+            from jarvis.core.model_router import select_cloud_model
+            from jarvis.core.settings_store import load_settings
+            st = getattr(jarvis, "settings", None)
+            if not isinstance(st, dict):
+                st = load_settings()
+            cloud_mode = str(st.get("cloud_model_mode") or "auto")
+            active_model = select_cloud_model("", cloud_mode)
+        except Exception:
+            active_model = "gemini-3.5-flash-lite"
 
     gc = getattr(jarvis, "gesture_controller", None) if jarvis is not None else None
     gestures_active = bool(gc and getattr(gc, "active", False))

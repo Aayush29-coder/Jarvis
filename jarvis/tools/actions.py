@@ -689,6 +689,16 @@ def send_vk_tap(vk_code: int) -> None:
 # Sticky-Cached Low-Latency Vision Caller (Zero Hidden Thinking Tokens)
 # ==============================================================================
 def _build_fast_gen_config(model_name: str, json_mode: bool, temperature: float, max_output_tokens: int = 320):
+    from jarvis.core.model_router import build_generate_config, is_gemini_4_text_model
+
+    if is_gemini_4_text_model(model_name):
+        return build_generate_config(
+            model_name,
+            response_mime_type="application/json" if json_mode else None,
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+            thinking_level="medium",
+        )
     kwargs: Dict[str, Any] = {
         "response_mime_type": "application/json" if json_mode else None,
         "temperature": temperature,
