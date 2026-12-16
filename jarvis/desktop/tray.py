@@ -186,8 +186,26 @@ class JarvisTrayApp:
         else:
             self.start_dot_if_needed()
 
+    def _signal_hud_show(self) -> bool:
+        """Signal an already-running hidden HUD window to reveal itself via named Win32 event."""
+        if sys.platform != "win32":
+            return False
+        try:
+            kernel32 = ctypes.windll.kernel32
+            EVENT_MODIFY_STATE = 0x0002
+            handle = kernel32.OpenEventW(EVENT_MODIFY_STATE, False, r"Local\JarvisHudShowEvent")
+            if not handle:
+                return False
+            try:
+                return bool(kernel32.SetEvent(handle))
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+
     def on_open_hud(self, icon=None, item=None):
         if self.hud_proc and self.hud_proc.poll() is None:
+            self._signal_hud_show()
             return
         self.hud_proc = subprocess.Popen(
             [_get_python_exe(), str(HUD_SCRIPT)],

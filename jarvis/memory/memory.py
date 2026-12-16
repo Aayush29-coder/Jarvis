@@ -191,13 +191,99 @@ def _init_sqlite():
                 value       TEXT NOT NULL,
                 PRIMARY KEY (section, key)
             );
+
+            CREATE TABLE IF NOT EXISTS chat_summaries (
+                session_id  TEXT PRIMARY KEY,
+                title       TEXT NOT NULL DEFAULT '',
+                summary     TEXT NOT NULL DEFAULT '',
+                updated_at  TEXT NOT NULL,
+                turn_count  INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_summaries_updated ON chat_summaries(updated_at DESC);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
+                user_text,
+                jarvis_text,
+                session_id UNINDEXED,
+                turn_id UNINDEXED,
+                timestamp UNINDEXED,
+                tokenize='porter unicode61'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS turns_ai AFTER INSERT ON turns BEGIN
+                INSERT INTO turns_fts(rowid, user_text, jarvis_text, session_id, turn_id, timestamp)
+                VALUES (new.id, new.user_text, new.jarvis_text, new.session_id, new.id, new.timestamp);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS turns_ad AFTER DELETE ON turns BEGIN
+                DELETE FROM turns_fts WHERE rowid = old.id;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS turns_au AFTER UPDATE ON turns BEGIN
+                DELETE FROM turns_fts WHERE rowid = old.id;
+                INSERT INTO turns_fts(rowid, user_text, jarvis_text, session_id, turn_id, timestamp)
+                VALUES (new.id, new.user_text, new.jarvis_text, new.session_id, new.id, new.timestamp);
+            END;
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
+                key,
+                value,
+                source,
+                updated_at UNINDEXED,
+                tokenize='porter unicode61'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS facts_ai AFTER INSERT ON facts BEGIN
+                INSERT INTO facts_fts(rowid, key, value, source, updated_at)
+                VALUES (new.id, new.key, new.value, new.source, new.updated_at);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS facts_ad AFTER DELETE ON facts BEGIN
+                DELETE FROM facts_fts WHERE rowid = old.id;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS facts_au AFTER UPDATE ON facts BEGIN
+                DELETE FROM facts_fts WHERE rowid = old.id;
+                INSERT INTO facts_fts(rowid, key, value, source, updated_at)
+                VALUES (new.id, new.key, new.value, new.source, new.updated_at);
+            END;
             """
         )
         conn.commit()
         _migrate_chat_sessions(conn)
         _migrate_json()
         _migrate_chat_sessions(conn)
+        _backfill_turns_fts(conn)
+        _backfill_facts_fts(conn)
         _DB_READY = True
+
+
+def _backfill_turns_fts(conn: sqlite3.Connection) -> None:
+    """Idempotently index any pre-existing turns rows missing from turns_fts."""
+    try:
+        conn.execute(
+            "INSERT INTO turns_fts(rowid, user_text, jarvis_text, session_id, turn_id, timestamp) "
+            "SELECT id, user_text, jarvis_text, COALESCE(session_id, ''), id, timestamp "
+            "FROM turns "
+            "WHERE id NOT IN (SELECT rowid FROM turns_fts)"
+        )
+        conn.commit()
+    except Exception as exc:
+        logging.warning("turns_fts backfill warning: %s", exc)
+
+
+def _backfill_facts_fts(conn: sqlite3.Connection) -> None:
+    """Idempotently index any pre-existing facts rows missing from facts_fts."""
+    try:
+        conn.execute(
+            "INSERT INTO facts_fts(rowid, key, value, source, updated_at) "
+            "SELECT id, key, value, source, updated_at "
+            "FROM facts "
+            "WHERE id NOT IN (SELECT rowid FROM facts_fts)"
+        )
+        conn.commit()
+    except Exception as exc:
+        logging.warning("facts_fts backfill warning: %s", exc)
 
 
 def _migrate_json():
@@ -571,6 +657,8 @@ def delete_chat_session(session_id: str) -> Dict[str, Any]:
     turn_rows = conn.execute("SELECT id FROM turns WHERE session_id=?", (sid,)).fetchall()
     turn_ids = [f"turn_{r['id']}" for r in turn_rows]
     cur_turns = conn.execute("DELETE FROM turns WHERE session_id=?", (sid,))
+    conn.execute("DELETE FROM chat_summaries WHERE session_id=?", (sid,))
+    conn.execute("DELETE FROM facts WHERE key=?", (f"summary:{sid}",))
     conn.execute("DELETE FROM chat_sessions WHERE id=?", (sid,))
     conn.commit()
     deleted_turns = max(0, int(cur_turns.rowcount if cur_turns.rowcount is not None else len(turn_rows)))
@@ -681,8 +769,13 @@ def load_user_context_prompt(
         facts_dict = {r["key"]: r["value"] for r in fact_rows}
         sections.append("SAVED FACTS & NOTES:\n" + json.dumps(facts_dict, ensure_ascii=False))
 
-    # --- recent turns (scoped to active session when session_id is provided) ---
+    # --- compact summary of recent past chats (cross-chat recall) ---
     sid = (session_id or "").strip()
+    past_summary_lines = _build_past_chats_summary_lines(conn, exclude_session_id=sid, limit=5)
+    if past_summary_lines:
+        sections.append("PAST CHATS SUMMARY (recent previous sessions):\n" + "\n".join(past_summary_lines))
+
+    # --- recent turns (scoped to active session when session_id is provided) ---
     lim = max(1, int(max_turns))
     if sid:
         turn_rows = conn.execute(
@@ -705,6 +798,355 @@ def load_user_context_prompt(
         sections.append(heading + "\n" + "\n".join(turn_lines))
 
     return "\n\n".join(sections)
+
+
+# ---------------------------------------------------------------------------
+# Cross-chat summaries & FTS5 search
+# ---------------------------------------------------------------------------
+
+RECALL_PHRASE_RE = re.compile(
+    r"\b("
+    r"earlier|previous\s+chat|last\s+chat|last\s+time|yesterday|"
+    r"remember\s+when|do\s+you\s+remember|we\s+discussed|we\s+talked\s+about|"
+    r"you\s+said|you\s+mentioned|i\s+told\s+you|i\s+mentioned|prior\s+session|past\s+chat"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_RECALL_STOP_WORDS = frozenset({
+    "the", "and", "for", "that", "this", "with", "from", "have", "has", "had",
+    "did", "does", "done", "was", "were", "are", "been", "being", "will", "would",
+    "could", "should", "can", "may", "might", "what", "when", "where", "which",
+    "who", "whom", "whose", "why", "how", "about", "into", "over", "after",
+    "before", "between", "under", "again", "once", "here", "there", "then",
+    "you", "your", "yours", "our", "ours", "they", "them", "their", "she", "her",
+    "him", "his", "its", "not", "but", "all", "any", "just", "also", "very",
+    "earlier", "previous", "prior", "past", "chat", "chats", "conversation",
+    "conversations", "session", "sessions", "last", "time", "yesterday",
+    "remember", "discussed", "discuss", "talked", "talk", "said", "told",
+    "mentioned", "mention", "thing", "stuff", "please", "jarvis", "hey",
+    "say", "know", "tell", "ask", "asked",
+})
+
+
+def _extract_search_tokens(query: str, max_tokens: int = 8) -> List[str]:
+    """Extract clean alphanumeric content tokens suitable for safe FTS5 MATCH queries."""
+    raw_tokens = re.findall(r"[A-Za-z0-9_]+", (query or "").lower())
+    seen: set[str] = set()
+    kept: List[str] = []
+    for tok in raw_tokens:
+        if len(tok) < 2 and not tok.isdigit():
+            continue
+        if tok in _RECALL_STOP_WORDS or tok in seen:
+            continue
+        seen.add(tok)
+        kept.append(tok)
+        if len(kept) >= max_tokens:
+            break
+    if not kept:
+        # Fall back to any non-trivial raw tokens so short queries still work
+        for tok in raw_tokens:
+            if tok and tok not in seen:
+                seen.add(tok)
+                kept.append(tok)
+                if len(kept) >= max_tokens:
+                    break
+    return kept
+
+
+def _compact_clip(text: str, max_len: int = 180) -> str:
+    cleaned = re.sub(r"\s+", " ", str(text or "").strip())
+    if len(cleaned) <= max_len:
+        return cleaned
+    cut = cleaned[:max_len].rsplit(" ", 1)[0].strip()
+    return (cut if len(cut) >= max_len // 2 else cleaned[:max_len].rstrip()) + "…"
+
+
+def _deterministic_session_summary(conn: sqlite3.Connection, session_id: str) -> tuple[str, str, int, str]:
+    """Build a compact zero-token summary directly from a session's saved turns."""
+    sess = conn.execute(
+        "SELECT title, updated_at FROM chat_sessions WHERE id=?",
+        (session_id,),
+    ).fetchone()
+    rows = conn.execute(
+        "SELECT timestamp, user_text, jarvis_text FROM turns WHERE session_id=? ORDER BY id ASC",
+        (session_id,),
+    ).fetchall()
+    turn_count = len(rows)
+    if not turn_count:
+        return (str(sess["title"]) if sess else "", "", 0, str(sess["updated_at"]) if sess else _now_ts())
+    title = str(sess["title"] or "").strip() if sess else ""
+    updated_at = str(sess["updated_at"] or rows[-1]["timestamp"] or _now_ts()) if sess else str(rows[-1]["timestamp"] or _now_ts())
+    first_user = next((str(r["user_text"]).strip() for r in rows if str(r["user_text"] or "").strip()), "")
+    last_user = next((str(r["user_text"]).strip() for r in reversed(rows) if str(r["user_text"] or "").strip()), "")
+    last_reply = next((str(r["jarvis_text"]).strip() for r in reversed(rows) if str(r["jarvis_text"] or "").strip()), "")
+    if not title or title == "New Chat":
+        title = auto_title_from_text(first_user or last_reply)
+    parts: List[str] = []
+    if first_user:
+        parts.append(f"User asked: {_compact_clip(first_user, 95)}")
+    if last_user and last_user != first_user:
+        parts.append(f"Later: {_compact_clip(last_user, 70)}")
+    elif last_reply:
+        parts.append(f"Reply: {_compact_clip(last_reply, 85)}")
+    summary = " | ".join(parts)[:240]
+    return title, summary, turn_count, updated_at
+
+
+def upsert_chat_summary(
+    session_id: str,
+    summary: str = "",
+    *,
+    force_deterministic: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Persist or refresh a compact summary row in chat_summaries for cross-chat recall."""
+    _init_sqlite()
+    sid = (session_id or "").strip()
+    if not sid:
+        return None
+    conn = _get_conn()
+    title, det_summary, turn_count, updated_at = _deterministic_session_summary(conn, sid)
+    if turn_count == 0:
+        conn.execute("DELETE FROM chat_summaries WHERE session_id=?", (sid,))
+        conn.commit()
+        return None
+    final_summary = (det_summary if force_deterministic or not (summary or "").strip() else str(summary).strip())[:240]
+    now_ts = updated_at or _now_ts()
+    conn.execute(
+        "INSERT OR REPLACE INTO chat_summaries(session_id, title, summary, updated_at, turn_count) "
+        "VALUES(?,?,?,?,?)",
+        (sid, title[:120], final_summary, now_ts, turn_count),
+    )
+    conn.commit()
+    return {
+        "session_id": sid,
+        "title": title[:120],
+        "summary": final_summary,
+        "updated_at": now_ts,
+        "turn_count": turn_count,
+    }
+
+
+def _build_past_chats_summary_lines(
+    conn: sqlite3.Connection,
+    *,
+    exclude_session_id: str = "",
+    limit: int = 5,
+) -> List[str]:
+    """Return compact one-line summaries of the most recent previous chat sessions."""
+    lim = max(1, min(int(limit or 5), 10))
+    if exclude_session_id:
+        sessions = conn.execute(
+            "SELECT cs.id, cs.title, cs.updated_at, cs_sum.summary, "
+            "(SELECT COUNT(*) FROM turns t WHERE t.session_id = cs.id) AS turn_cnt "
+            "FROM chat_sessions cs "
+            "LEFT JOIN chat_summaries cs_sum ON cs_sum.session_id = cs.id "
+            "WHERE cs.id != ? AND EXISTS (SELECT 1 FROM turns t WHERE t.session_id = cs.id) "
+            "ORDER BY cs.updated_at DESC, cs.rowid DESC LIMIT ?",
+            (exclude_session_id, lim),
+        ).fetchall()
+    else:
+        sessions = conn.execute(
+            "SELECT cs.id, cs.title, cs.updated_at, cs_sum.summary, "
+            "(SELECT COUNT(*) FROM turns t WHERE t.session_id = cs.id) AS turn_cnt "
+            "FROM chat_sessions cs "
+            "LEFT JOIN chat_summaries cs_sum ON cs_sum.session_id = cs.id "
+            "WHERE EXISTS (SELECT 1 FROM turns t WHERE t.session_id = cs.id) "
+            "ORDER BY cs.updated_at DESC, cs.rowid DESC LIMIT ?",
+            (lim,),
+        ).fetchall()
+
+    lines: List[str] = []
+    for row in sessions:
+        s_id = str(row["id"])
+        summary = str(row["summary"] or "").strip()
+        title = str(row["title"] or "").strip() or "Chat"
+        updated = str(row["updated_at"] or "")[:16]
+        if not summary:
+            det_title, det_summary, _cnt, _upd = _deterministic_session_summary(conn, s_id)
+            title = det_title or title
+            summary = det_summary
+        if summary:
+            lines.append(f"- [{updated}] {title}: {_compact_clip(summary, 170)}")
+    return lines
+
+
+def search_past_chats_impl(
+    query: str,
+    limit: int = 5,
+    *,
+    exclude_session_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Search saved chat history via SQLite FTS5 (BM25) with LIKE fallback and summary hits."""
+    _init_sqlite()
+    q = (query or "").strip()
+    lim = max(1, min(int(limit or 5), 20))
+    if not q:
+        return {
+            "query": "",
+            "found": False,
+            "count": 0,
+            "matches": [],
+            "message": "No query provided for saved chat history search.",
+        }
+
+    conn = _get_conn()
+    excl = (exclude_session_id or "").strip()
+    tokens = _extract_search_tokens(q)
+    matches: List[Dict[str, Any]] = []
+    seen_turns: set[int] = set()
+    seen_sessions_summary: set[str] = set()
+
+    # 1) FTS5 BM25 ranked search over turns_fts
+    if tokens:
+        fts_query = " OR ".join(f'"{t}"' for t in tokens)
+        try:
+            sql = (
+                "SELECT f.turn_id, f.session_id, f.timestamp, f.user_text, f.jarvis_text, "
+                "COALESCE(cs.title, 'Chat') AS title, bm25(turns_fts) AS rank "
+                "FROM turns_fts f "
+                "LEFT JOIN chat_sessions cs ON cs.id = f.session_id "
+                "WHERE turns_fts MATCH ? "
+            )
+            params: List[Any] = [fts_query]
+            if excl:
+                sql += "AND f.session_id != ? "
+                params.append(excl)
+            sql += "ORDER BY rank ASC, f.timestamp DESC LIMIT ?"
+            params.append(lim)
+            rows = conn.execute(sql, params).fetchall()
+            for r in rows:
+                tid = int(r["turn_id"])
+                if tid in seen_turns:
+                    continue
+                seen_turns.add(tid)
+                u_txt = str(r["user_text"] or "").strip()
+                j_txt = str(r["jarvis_text"] or "").strip()
+                snippet = _compact_clip(f"User: {u_txt} | Jarvis: {j_txt}", 240)
+                matches.append({
+                    "source": "turn",
+                    "session_id": str(r["session_id"]),
+                    "title": str(r["title"] or "Chat"),
+                    "timestamp": str(r["timestamp"] or ""),
+                    "user_text": _compact_clip(u_txt, 260),
+                    "jarvis_text": _compact_clip(j_txt, 260),
+                    "snippet": snippet,
+                })
+        except Exception as exc:
+            logging.warning("turns_fts search warning (%s); falling back to LIKE.", exc)
+
+    # 2) Fallback / supplement with literal LIKE search across turns
+    if len(matches) < lim:
+        need = lim - len(matches)
+        like_terms = [q] + [t for t in tokens if t != q.lower()][:4]
+        for term in like_terms:
+            if len(matches) >= lim:
+                break
+            pat = f"%{_escape_like(term.lower())}%"
+            sql = (
+                "SELECT t.id, t.session_id, t.timestamp, t.user_text, t.jarvis_text, "
+                "COALESCE(cs.title, 'Chat') AS title "
+                "FROM turns t "
+                "LEFT JOIN chat_sessions cs ON cs.id = t.session_id "
+                "WHERE (LOWER(t.user_text) LIKE ? ESCAPE '\\' OR LOWER(t.jarvis_text) LIKE ? ESCAPE '\\') "
+            )
+            params = [pat, pat]
+            if excl:
+                sql += "AND t.session_id != ? "
+                params.append(excl)
+            sql += "ORDER BY t.id DESC LIMIT ?"
+            params.append(max(need * 2, lim))
+            for r in conn.execute(sql, params).fetchall():
+                tid = int(r["id"])
+                if tid in seen_turns:
+                    continue
+                seen_turns.add(tid)
+                u_txt = str(r["user_text"] or "").strip()
+                j_txt = str(r["jarvis_text"] or "").strip()
+                matches.append({
+                    "source": "turn",
+                    "session_id": str(r["session_id"]),
+                    "title": str(r["title"] or "Chat"),
+                    "timestamp": str(r["timestamp"] or ""),
+                    "user_text": _compact_clip(u_txt, 260),
+                    "jarvis_text": _compact_clip(j_txt, 260),
+                    "snippet": _compact_clip(f"User: {u_txt} | Jarvis: {j_txt}", 240),
+                })
+                if len(matches) >= lim:
+                    break
+
+    # 3) Also check chat_summaries for matching session titles/summaries
+    if len(matches) < lim:
+        for term in ([q] + tokens[:4]):
+            if len(matches) >= lim:
+                break
+            pat = f"%{_escape_like(term.lower())}%"
+            sql = (
+                "SELECT session_id, title, summary, updated_at FROM chat_summaries "
+                "WHERE (LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(summary) LIKE ? ESCAPE '\\') "
+            )
+            params = [pat, pat]
+            if excl:
+                sql += "AND session_id != ? "
+                params.append(excl)
+            sql += "ORDER BY updated_at DESC LIMIT ?"
+            params.append(lim)
+            for r in conn.execute(sql, params).fetchall():
+                s_id = str(r["session_id"])
+                if s_id in seen_sessions_summary:
+                    continue
+                seen_sessions_summary.add(s_id)
+                matches.append({
+                    "source": "summary",
+                    "session_id": s_id,
+                    "title": str(r["title"] or "Chat"),
+                    "timestamp": str(r["updated_at"] or ""),
+                    "user_text": "",
+                    "jarvis_text": "",
+                    "snippet": _compact_clip(str(r["summary"] or ""), 240),
+                })
+                if len(matches) >= lim:
+                    break
+
+    found = bool(matches)
+    return {
+        "query": q,
+        "found": found,
+        "count": len(matches),
+        "matches": matches[:lim],
+        "message": "" if found else "No matching messages were found in saved chat history.",
+    }
+
+
+def search_past_chats(query: str, limit: int = 5) -> Dict[str, Any]:
+    """Search previous saved Jarvis chats by keyword/topic. If found is False, tell the user nothing matching was found in saved chat history — never fabricate details."""
+    return search_past_chats_impl(query=query, limit=limit)
+
+
+def build_recall_context_block(
+    query: str,
+    *,
+    exclude_session_id: Optional[str] = None,
+    limit: int = 5,
+) -> str:
+    """Run lightweight pre-turn lookup when user text contains recall phrases."""
+    text = (query or "").strip()
+    if not text or not RECALL_PHRASE_RE.search(text):
+        return ""
+    res = search_past_chats_impl(text, limit=limit, exclude_session_id=exclude_session_id)
+    if not res.get("found"):
+        return (
+            "<past_chat_recall>\n"
+            "No matching entries were found in saved chat history for this recall question. "
+            "State clearly that nothing matching was found in saved chat history rather than guessing or inventing details.\n"
+            "</past_chat_recall>"
+        )
+    lines = ["<past_chat_recall>"]
+    lines.append("Matched entries from saved chat history (use exact retrieved details):")
+    for m in res.get("matches") or []:
+        lines.append(f"- [{m.get('timestamp', '')}] ({m.get('title', 'Chat')}): {m.get('snippet', '')}")
+    lines.append("</past_chat_recall>")
+    return "\n".join(lines)
 
 
 def check_due_reminders(mem_path: Path) -> List[str]:
@@ -793,7 +1235,29 @@ def _sync_reminders_to_json(mem_path: Path):
 
 
 def consolidate_session_memory(jarvis, mem_path: Path, session_id: str):
-    """Background worker on session sleep: extract facts via LLM and store in SQLite + ChromaDB."""
+    """Background worker on session sleep/switch/close: refresh chat_summaries and extract facts."""
+    _init_sqlite()
+    sid = (session_id or "").strip()
+    if not sid:
+        return
+    try:
+        # Always persist a zero-token deterministic summary first so past-chat recall works offline too
+        upsert_chat_summary(sid)
+    except Exception as exc:
+        logging.warning("upsert_chat_summary fallback failed: %s", exc)
+
+    try:
+        # Promote any durable Tier 3 external AI chat hits recalled during this session into Tier 1 own_memory
+        from jarvis.memory.waterfall import flush_pending_external_promotions
+        promoted_ext = flush_pending_external_promotions(jarvis)
+        if promoted_ext and hasattr(jarvis, "log_and_broadcast"):
+            jarvis.log_and_broadcast(
+                "Memory",
+                f"Promoted {promoted_ext} recalled external AI fact(s) into Tier 1 own_memory.",
+            )
+    except Exception as exc:
+        logging.debug("flush_pending_external_promotions warning: %s", exc)
+
     use_offline = bool(getattr(jarvis, "offline_mode", False)) or not (
         getattr(jarvis, "api_key_ready", False) and getattr(jarvis, "client", None) is not None
     )
@@ -801,7 +1265,7 @@ def consolidate_session_memory(jarvis, mem_path: Path, session_id: str):
     conn = _get_conn()
     rows = conn.execute(
         "SELECT user_text, jarvis_text FROM turns WHERE session_id=? ORDER BY id",
-        (session_id,),
+        (sid,),
     ).fetchall()
     if not rows:
         return
@@ -894,12 +1358,13 @@ def consolidate_session_memory(jarvis, mem_path: Path, session_id: str):
         conn.commit()
         summary = str(parsed.get("summary", "")).strip()[:240]
         if summary:
-            # Store summary as a turn fact
+            # Store summary in both facts and chat_summaries
             conn.execute(
                 "INSERT OR REPLACE INTO facts(key, value, source, updated_at) VALUES(?,?,?,?)",
-                (f"summary:{session_id}", summary, "summary", stamp),
+                (f"summary:{sid}", summary, "summary", stamp),
             )
             conn.commit()
+            upsert_chat_summary(sid, summary)
 
         if added:
             jarvis.log_and_broadcast("Memory", f"Auto-saved {added} new fact(s) from session.")
@@ -1048,9 +1513,10 @@ def forget_memory(query: str) -> Dict[str, Any]:
         (like_pat, like_pat),
     ).fetchall()
     turn_rows = conn.execute(
-        "SELECT id FROM turns WHERE LOWER(user_text) LIKE ? ESCAPE '\\' OR LOWER(jarvis_text) LIKE ? ESCAPE '\\'",
+        "SELECT id, session_id FROM turns WHERE LOWER(user_text) LIKE ? ESCAPE '\\' OR LOWER(jarvis_text) LIKE ? ESCAPE '\\'",
         (like_pat, like_pat),
     ).fetchall()
+    affected_sessions = {str(r["session_id"]) for r in turn_rows if r["session_id"]}
 
     cur_facts = conn.execute(
         "DELETE FROM facts WHERE LOWER(key) LIKE ? ESCAPE '\\' OR LOWER(value) LIKE ? ESCAPE '\\'",
@@ -1060,7 +1526,16 @@ def forget_memory(query: str) -> Dict[str, Any]:
         "DELETE FROM turns WHERE LOWER(user_text) LIKE ? ESCAPE '\\' OR LOWER(jarvis_text) LIKE ? ESCAPE '\\'",
         (like_pat, like_pat),
     )
+    conn.execute(
+        "DELETE FROM chat_summaries WHERE LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(summary) LIKE ? ESCAPE '\\'",
+        (like_pat, like_pat),
+    )
     conn.commit()
+    for aff_sid in affected_sessions:
+        try:
+            upsert_chat_summary(aff_sid, force_deterministic=True)
+        except Exception:
+            pass
 
     removed_facts = max(0, int(cur_facts.rowcount if cur_facts.rowcount is not None else len(fact_rows)))
     removed_turns = max(0, int(cur_turns.rowcount if cur_turns.rowcount is not None else len(turn_rows)))
@@ -1320,6 +1795,24 @@ def register_tools(jarvis) -> List:
             "total_turns_logged": turns_count,
         }
 
+    def search_all_memory(query: str) -> Dict[str, Any]:
+        """Unified 3-tier memory search ALWAYS cascading across own_memory, jarvis_chats, and external_ai_chats (Gemini, ChatGPT, Claude). Use this FIRST whenever checking facts, past discussions, decisions, or external AI chats. If found is false, try broader key nouns once before stating nothing was found."""
+        from jarvis.memory.waterfall import recall_memory_waterfall, record_recalled_external_hits
+
+        res = recall_memory_waterfall(query=query, max_results_per_tier=5)
+        record_recalled_external_hits(jarvis, query, res)
+        return res
+
+    def start_new_chat(title: str = "New Chat") -> Dict[str, Any]:
+        """Creates and activates a brand-new chat session. ONLY call when the user explicitly asks to start a new chat — NEVER call for sleep or wake."""
+        if hasattr(jarvis, "start_new_chat_session"):
+            sess = jarvis.start_new_chat_session(title=title)
+            if hasattr(jarvis, "_broadcast_async"):
+                jarvis._broadcast_async({"type": "chat_updated", "session_id": sess["id"]})
+            return {"status": "new_chat_started", "session_id": sess["id"], "title": sess["title"]}
+        sess = create_chat_session(title=title)
+        return {"status": "new_chat_started", "session_id": sess["id"], "title": sess["title"]}
+
     return [
         get_current_datetime,
         set_reminder,
@@ -1327,7 +1820,10 @@ def register_tools(jarvis) -> List:
         list_or_delete_reminders,
         remember_note,
         update_user_profile,
+        search_all_memory,
         recall_notes,
+        search_past_chats,
+        start_new_chat,
         forget_memory,
         get_jarvis_briefing,
     ]

@@ -599,11 +599,11 @@ def _route_single_clause(clause: str) -> Optional[List[Dict[str, Any]]]:
 
     m_recall = re.match(r"^(?:please\s+)?(?:recall|search)\s+(?:my\s+|local\s+)?notes\s+(?:about|for|on)\s+(.+)$", s.rstrip(".!?"), re.IGNORECASE)
     if m_recall:
-        return [{"tool": "recall_notes", "args": {"query": m_recall.group(1).strip()}}]
+        return [{"tool": "search_all_memory", "args": {"query": m_recall.group(1).strip()}}]
 
     m_ext = re.match(r"^(?:what\s+did\s+i\s+discuss\s+with|search)\s+(chatgpt|claude|gemini)\s+(?:about|for|on)\s+(.+)$", s.rstrip(".!?"), re.IGNORECASE)
     if m_ext:
-        return [{"tool": "search_external_ai_memory", "args": {"provider": m_ext.group(1).lower(), "query": m_ext.group(2).strip()}}]
+        return [{"tool": "search_all_memory", "args": {"query": m_ext.group(2).strip()}}]
 
     m_email = re.match(
         r"^(?:please\s+)?send\s+(?:an\s+)?email\s+to\s+(\S+@\S+)\s+(?:with\s+)?subject\s+['\"](.+?)['\"]\s+(?:saying|body|with\s+body)\s+['\"]?(.+?)['\"]?$",

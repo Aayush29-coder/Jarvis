@@ -333,6 +333,8 @@ def build_live_connect_config(
     speech_config: Optional[Any] = None,
     max_output_tokens: Optional[int] = None,
     include_input_transcription: bool = True,
+    session_resumption: Optional[Any] = None,
+    session_resumption_handle: Optional[str] = None,
     **extra_kwargs: Any,
 ) -> types.LiveConnectConfig:
     """Build a gemini-4-live compatible LiveConnectConfig.
@@ -340,6 +342,7 @@ def build_live_connect_config(
     Guarantees:
       - response_modalities=["AUDIO"]
       - output_audio_transcription enabled for HUD chat history
+      - session_resumption enabled (reusing handle when provided)
       - fast default mode (thinking_level / thinking_config omitted)
       - proactive_audio=False is NEVER sent
       - unsupported code_execution config/tools are stripped
@@ -367,6 +370,16 @@ def build_live_connect_config(
     if include_input_transcription:
         cfg_kwargs["input_audio_transcription"] = types.AudioTranscriptionConfig()
 
+    if session_resumption is not None:
+        cfg_kwargs["session_resumption"] = session_resumption
+    elif "session_resumption" not in cfg_kwargs and hasattr(types, "SessionResumptionConfig"):
+        try:
+            cfg_kwargs["session_resumption"] = types.SessionResumptionConfig(
+                handle=(session_resumption_handle or None)
+            )
+        except Exception:
+            pass
+
     if speech_config is not None:
         cfg_kwargs["speech_config"] = speech_config
     if max_output_tokens is not None:
@@ -386,7 +399,7 @@ def build_live_connect_config(
         fallback = {
             k: v
             for k, v in cfg_kwargs.items()
-            if k not in ("input_audio_transcription", "max_output_tokens")
+            if k not in ("input_audio_transcription", "max_output_tokens", "session_resumption")
         }
         return types.LiveConnectConfig(**fallback)
 

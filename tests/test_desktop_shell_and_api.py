@@ -32,7 +32,10 @@ def test_ui_assets_and_hud_route_served(isolated_data_dir: Path) -> None:
 
     r_css = client.get("/ui/app.css")
     assert r_css.status_code == 200
-    assert "#131417" in r_css.text
+    assert "#1C1B19" in r_css.text
+    assert "#F7F6F2" in r_css.text
+    assert "fonts.googleapis.com" not in r_hud.text
+    assert "cdn.tailwindcss.com" not in r_hud.text
 
     r_js = client.get("/ui/app.js")
     assert r_js.status_code == 200
@@ -102,12 +105,12 @@ def test_stop_speaking_hud_action(isolated_data_dir: Path) -> None:
 def test_window_state_persistence_and_offscreen_clamping(isolated_data_dir: Path) -> None:
     screens = [{"x": 0, "y": 0, "width": 1920, "height": 1080}]
 
-    # Fresh install defaults centered at 1280x800
+    # Fresh install defaults centered at 1100x740
     initial = hud.load_window_state(screens=screens)
-    assert initial["width"] == 1280
-    assert initial["height"] == 800
-    assert initial["x"] == 320
-    assert initial["y"] == 140
+    assert initial["width"] == 1100
+    assert initial["height"] == 740
+    assert initial["x"] == 410
+    assert initial["y"] == 170
     assert initial["maximized"] is False
 
     # Saving undersized or off-screen coordinates clamps cleanly back onto active monitor
@@ -549,5 +552,202 @@ def test_local_agent_uses_2048_num_predict_and_history_for_text(
     assert ("user", "First Q") in roles_contents
     assert ("assistant", "First A") in roles_contents
     assert roles_contents[-1] == ("user", "Follow up question")
+
+
+def test_hud_appearance_settings_persistence_and_auth(isolated_data_dir: Path) -> None:
+    from jarvis.core import settings_store as ss
+
+    defaults = ss.load_settings()
+    assert defaults["theme_mode"] == "auto"
+    assert defaults["accent_color"] == "mono"
+    assert defaults["pill_position"] == "top-center"
+
+    # Normalize valid values and top/bottom aliases; reject invalid values back to defaults
+    saved = ss.save_settings({
+        "theme_mode": "dark",
+        "accent_color": "terracotta",
+        "pill_position": "bottom",
+    })
+    assert saved["theme_mode"] == "dark"
+    assert saved["accent_color"] == "terracotta"
+    assert saved["pill_position"] == "bottom-center"
+    assert ss.load_settings()["accent_color"] == "terracotta"
+
+    bad = ss.save_settings({
+        "theme_mode": "neon",
+        "accent_color": "cyberpunk",
+        "pill_position": "left-edge",
+    })
+    assert bad["theme_mode"] == "auto"
+    assert bad["accent_color"] == "mono"
+    assert bad["pill_position"] == "top-center"
+
+    j, client = _make_client(isolated_data_dir)
+    unauth = TestClient(create_app(j))
+    assert unauth.post("/api/settings", json={"theme_mode": "light"}).status_code == 401
+
+    r_ok = client.post(
+        "/api/settings",
+        json={
+            "theme_mode": "light",
+            "accent_color": "sage",
+            "pill_position": "bottom-center",
+        },
+    )
+    assert r_ok.status_code == 200
+    s_out = r_ok.json()["settings"]
+    assert s_out["theme_mode"] == "light"
+    assert s_out["accent_color"] == "sage"
+    assert s_out["pill_position"] == "bottom-center"
+
+    r_get = client.get("/api/settings")
+    assert r_get.status_code == 200
+    assert r_get.json()["settings"]["theme_mode"] == "light"
+    assert r_get.json()["settings"]["accent_color"] == "sage"
+    assert r_get.json()["settings"]["pill_position"] == "bottom-center"
+
+
+def test_hud_js_api_modes_dimensions_and_window_controls(
+    isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from jarvis.core import settings_store as ss
+
+    class _FakeWin:
+        def __init__(self) -> None:
+            self.width = 1100
+            self.height = 740
+            self.x = 410
+            self.y = 170
+            self.on_top = False
+            self.hidden = False
+            self.minimized = False
+            self.maximized = False
+            self.destroyed = False
+            self.calls: list[tuple] = []
+
+        def resize(self, w: int, h: int) -> None:
+            self.width, self.height = int(w), int(h)
+            self.calls.append(("resize", int(w), int(h)))
+
+        def move(self, x: int, y: int) -> None:
+            self.x, self.y = int(x), int(y)
+            self.calls.append(("move", int(x), int(y)))
+
+        def minimize(self) -> None:
+            self.minimized = True
+            self.calls.append(("minimize",))
+
+        def maximize(self) -> None:
+            self.maximized = True
+            self.calls.append(("maximize",))
+
+        def restore(self) -> None:
+            self.maximized = False
+            self.minimized = False
+            self.calls.append(("restore",))
+
+        def hide(self) -> None:
+            self.hidden = True
+            self.calls.append(("hide",))
+
+        def show(self) -> None:
+            self.hidden = False
+            self.calls.append(("show",))
+
+        def destroy(self) -> None:
+            self.destroyed = True
+            self.calls.append(("destroy",))
+
+    screens = [{"x": 0, "y": 0, "width": 1920, "height": 1080}]
+    monkeypatch.setattr(hud.webview, "screens", screens)
+    monkeypatch.setattr(hud, "apply_window_chrome", lambda *_a, **_kw: True)
+    monkeypatch.setattr(hud, "_set_native_min_size", lambda *_a, **_kw: None)
+    monkeypatch.setattr(hud, "_apply_native_maximized_bounds", lambda *_a, **_kw: None)
+    monkeypatch.setattr(hud, "_get_native_work_area", lambda *_a, **_kw: None)
+
+    ss.save_settings({"pill_position": "top-center"})
+    win = _FakeWin()
+    api = hud.HudApi(
+        initial_state={"width": 1100, "height": 740, "x": 410, "y": 170, "maximized": False},
+        session_token="tok_test",
+    )
+    api.attach_window(win)
+
+    assert api.get_session_token() == "tok_test"
+    assert api.get_system_theme() in ("light", "dark")
+
+    # Invalid mode fails safely without changing current mode
+    bad = api.set_hud_mode("orbital")
+    assert bad["ok"] is False
+    assert bad["mode"] == "workspace"
+    assert win.width == 1100 and win.height == 740
+
+    # Switch to Ambient Pill (380x56, always-on-top, top-center)
+    res_pill = api.set_hud_mode("pill")
+    assert res_pill["ok"] is True
+    assert res_pill["mode"] == "pill"
+    assert (win.width, win.height) == (380, 56)
+    assert win.on_top is True
+    assert win.x == (1920 - 380) // 2
+    assert win.y == hud.PILL_MARGIN
+
+    # Drag pill and verify recenter_pill snaps back to docked position
+    api.on_moved(120, 260)
+    win.move(120, 260)
+    res_rc = api.recenter_pill()
+    assert res_rc["ok"] is True
+    assert win.x == (1920 - 380) // 2
+    assert win.y == hud.PILL_MARGIN
+
+    # Bottom-center dock setting
+    ss.save_settings({"pill_position": "bottom-center"})
+    res_rc_b = api.recenter_pill()
+    assert res_rc_b["pill_position"] == "bottom-center"
+    assert win.y == 1080 - 56 - hud.PILL_MARGIN
+
+    # Quick Drawer (560x480, always-on-top, anchored to pill and clamped on-screen)
+    res_drawer = api.set_hud_mode("drawer")
+    assert res_drawer["ok"] is True
+    assert res_drawer["mode"] == "drawer"
+    assert (win.width, win.height) == (560, 480)
+    assert win.on_top is True
+    assert 0 <= win.x <= 1920 - 560
+    assert 0 <= win.y <= 1080 - 480
+
+    # Maximize is a no-op outside workspace mode
+    assert api.toggle_maximize()["maximized"] is False
+    assert win.maximized is False
+
+    # Restore Workspace (1100x740, normal z-order)
+    res_ws = api.set_hud_mode("workspace")
+    assert res_ws["ok"] is True
+    assert res_ws["mode"] == "workspace"
+    assert (win.width, win.height) == (1100, 740)
+    assert win.on_top is False
+
+    # Workspace minimize, maximize toggle, and close_to_tray (hides, never destroys)
+    assert api.toggle_maximize()["maximized"] is True
+    assert win.maximized is True
+    assert api.toggle_maximize()["maximized"] is False
+    assert win.maximized is False
+    assert api.minimize_window()["ok"] is True
+    assert win.minimized is True
+    assert api.close_to_tray() == {"ok": True, "hidden": True}
+    assert win.hidden is True
+    assert win.destroyed is False
+    assert api.show_window() == {"ok": True, "hidden": False}
+    assert win.hidden is False
+
+    # Confirm frameless config and zero pure #FFFFFF surfaces in CSS
+    root = Path(__file__).resolve().parent.parent
+    hud_src = (root / "jarvis" / "desktop" / "hud.py").read_text(encoding="utf-8")
+    css_src = (root / "ui" / "app.css").read_text(encoding="utf-8")
+    assert '"frameless": True' in hud_src
+    assert '"easy_drag": False' in hud_src
+    assert "DWMWA_WINDOW_CORNER_PREFERENCE" in hud_src
+    assert "#FFFFFF" not in css_src.upper()
+    assert "#FFF;" not in css_src.upper()
+    assert "https://" not in css_src.lower()
+
 
 

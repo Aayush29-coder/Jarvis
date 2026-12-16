@@ -1,7 +1,13 @@
 """
-hud.py — Native resizable Windows 11 PyWebView desktop shell for Jarvis.
-Loads the UI from http://127.0.0.1:8000/hud (same origin as the backend)
-and persists window geometry in DATA_DIR / "window_state.json".
+hud.py — Frameless Dual-Mode Hybrid PyWebView desktop shell for Jarvis.
+
+Supports three window modes over the same WebView2 instance:
+  - "pill"      : Ambient floating bar (380x56, always-on-top, top/bottom center)
+  - "drawer"    : Quick command palette (560x480, always-on-top, anchored to pill)
+  - "workspace" : Full editorial workspace (1100x740 resizable, normal z-order)
+
+Loads the UI from http://127.0.0.1:8000/ (same origin as the backend) and
+persists normal workspace geometry in DATA_DIR / "window_state.json".
 """
 
 from __future__ import annotations
@@ -19,7 +25,7 @@ import sys
 import threading
 import time
 import traceback
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import webview
 
@@ -45,34 +51,69 @@ SERVER_HUD_URL = "http://127.0.0.1:8000/hud"
 CREATE_NO_WINDOW = 0x08000000
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 JobObjectExtendedLimitInformation = 9
+HUD_SHOW_EVENT_NAME = r"Local\JarvisHudShowEvent"
 
-DEFAULT_WIDTH = 1280
-DEFAULT_HEIGHT = 800
+# Window geometry specs for the Dual-Mode Hybrid HUD
+HUD_MODES: Tuple[str, ...] = ("pill", "drawer", "workspace")
+
+PILL_WIDTH = 380
+PILL_HEIGHT = 56
+PILL_MARGIN = 18
+
+DRAWER_WIDTH = 560
+DRAWER_HEIGHT = 480
+DRAWER_GAP = 10
+
+WORKSPACE_WIDTH = 1100
+WORKSPACE_HEIGHT = 740
+DEFAULT_WIDTH = WORKSPACE_WIDTH
+DEFAULT_HEIGHT = WORKSPACE_HEIGHT
 MIN_WIDTH = 920
 MIN_HEIGHT = 620
-COMPACT_WIDTH = 460
-COMPACT_HEIGHT = 640
-COMPACT_MIN_WIDTH = 380
-COMPACT_MIN_HEIGHT = 500
+
+COMPACT_WIDTH = DRAWER_WIDTH
+COMPACT_HEIGHT = DRAWER_HEIGHT
+COMPACT_MIN_WIDTH = DRAWER_WIDTH
+COMPACT_MIN_HEIGHT = DRAWER_HEIGHT
+
+MODE_DIMENSIONS: Dict[str, Tuple[int, int]] = {
+    "pill": (PILL_WIDTH, PILL_HEIGHT),
+    "drawer": (DRAWER_WIDTH, DRAWER_HEIGHT),
+    "workspace": (WORKSPACE_WIDTH, WORKSPACE_HEIGHT),
+}
+
+# Surface backgrounds synced with ui/app.css (no pure white)
+BG_DARK = "#1C1B19"
+BG_LIGHT = "#F7F6F2"
+
+# Windows DWM attribute constants
+DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY = 19
+DWMWA_WINDOW_CORNER_PREFERENCE = 33
+DWMWCP_ROUND = 2
 
 _STATE_LOCK = threading.Lock()
 
-# Minimal offline splash shown while the backend boots (Python drives window.load_url once TCP opens)
+# Minimal offline splash styled in Warm Off-White / Warm Obsidian with zero external assets
 _OFFLINE_HTML = """<!DOCTYPE html>
 <html>
 <head><meta charset="UTF-8"/>
 <style>
-  body{margin:0;height:100vh;padding:24px;box-sizing:border-box;background:#131417;color:#8B929E;
-  font-family:"Segoe UI Variable Text","Segoe UI",Inter,system-ui,sans-serif;
+  :root{--bg:#F7F6F2;--fg:#1C1B19;--muted:#5F5C55;--dot:#1C1B19;--err:#B4433C;}
+  @media (prefers-color-scheme: dark){
+    :root{--bg:#1C1B19;--fg:#ECEAE4;--muted:#9E9B93;--dot:#E6E3DC;--err:#DF716A;}
+  }
+  body{margin:0;height:100vh;padding:24px;box-sizing:border-box;background:var(--bg);color:var(--muted);
+  font-family:"Segoe UI Variable","Segoe UI",system-ui,sans-serif;
   display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;}
-  .dot{width:8px;height:8px;border-radius:50%;background:#5E6AD2;
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--dot);
   animation:blink 1.2s ease infinite alternate;}
-  .dot.error{background:#F87171;animation:none;}
-  @keyframes blink{from{opacity:.35}to{opacity:1}}
-  .title{font-size:14px;font-weight:600;color:#ECEEF2;letter-spacing:-0.01em;}
-  .sub{font-size:12px;color:#8B929E;}
+  .dot.error{background:var(--err);animation:none;}
+  @keyframes blink{from{opacity:.3}to{opacity:1}}
+  .title{font-size:14px;font-weight:600;color:var(--fg);letter-spacing:-0.01em;}
+  .sub{font-size:12px;color:var(--muted);}
   .err{display:none;max-width:560px;margin-top:6px;padding:10px 12px;border-radius:8px;
-  border:1px solid rgba(248,113,113,.35);background:rgba(248,113,113,.08);color:#FCA5A5;
+  border:1px solid rgba(180,67,60,.35);background:rgba(180,67,60,.08);color:var(--err);
   font-size:12px;line-height:1.45;word-break:break-word;}
 </style></head>
 <body>
@@ -81,6 +122,32 @@ _OFFLINE_HTML = """<!DOCTYPE html>
   <div class="sub" id="msg">Starting Jarvis...</div>
   <div class="err" id="err"></div>
 </body></html>"""
+
+
+def get_system_theme() -> str:
+    """Return 'light' or 'dark' from Windows Registry AppsUseLightTheme."""
+    if sys.platform != "win32":
+        return "dark"
+    try:
+        import winreg
+
+        reg_path = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path) as key:
+            val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+            return "light" if int(val) == 1 else "dark"
+    except Exception:
+        return "dark"
+
+
+def get_pill_position_setting() -> str:
+    """Load persisted pill dock position ('top-center' or 'bottom-center')."""
+    try:
+        from jarvis.core.settings_store import load_settings
+
+        pos = str(load_settings().get("pill_position") or "top-center").strip().lower()
+        return "bottom-center" if pos in ("bottom", "bottom-center", "bottom_center") else "top-center"
+    except Exception:
+        return "top-center"
 
 
 def get_window_state_path() -> Path:
@@ -106,8 +173,108 @@ def _screen_rect(scr: Any) -> Dict[str, int]:
     }
 
 
+def _get_native_work_area(window: Any) -> Optional[Dict[str, int]]:
+    """Query WinForms Screen.WorkingArea in logical pixels when available."""
+    try:
+        native = getattr(window, "native", None)
+        if native is None:
+            return None
+        from System.Windows.Forms import Screen  # type: ignore
+
+        scr = Screen.FromHandle(native.Handle)
+        wa = scr.WorkingArea
+        scale = float(getattr(native, "_scale", 1.0) or 1.0)
+        return {
+            "x": int(round(wa.X / scale)),
+            "y": int(round(wa.Y / scale)),
+            "width": int(round(wa.Width / scale)),
+            "height": int(round(wa.Height / scale)),
+        }
+    except Exception:
+        return None
+
+
+def _pick_screen_for_point(
+    screens: Optional[List[Any]],
+    x: Optional[int] = None,
+    y: Optional[int] = None,
+    width: int = 0,
+    height: int = 0,
+) -> Dict[str, int]:
+    rects = [_screen_rect(s) for s in (screens or [])]
+    if not rects:
+        return {"x": 0, "y": 0, "width": 1280, "height": 800}
+    if x is None or y is None:
+        return rects[0]
+    cx = x + width // 2
+    cy = y + height // 2
+    target = rects[0]
+    best_area = 0
+    for r in rects:
+        if r["x"] <= cx < r["x"] + r["width"] and r["y"] <= cy < r["y"] + r["height"]:
+            return r
+        ix = max(0, min(x + width, r["x"] + r["width"]) - max(x, r["x"]))
+        iy = max(0, min(y + height, r["y"] + r["height"]) - max(y, r["y"]))
+        area = ix * iy
+        if area > best_area:
+            best_area = area
+            target = r
+    return target
+
+
+def compute_pill_geometry(
+    screens: Optional[List[Any]] = None,
+    position: str = "top-center",
+    *,
+    margin: int = PILL_MARGIN,
+    work_area: Optional[Dict[str, int]] = None,
+) -> Dict[str, int]:
+    """Compute centered docked coordinates for the Ambient Pill."""
+    pos = "bottom-center" if str(position or "").strip().lower() in ("bottom", "bottom-center", "bottom_center") else "top-center"
+    rect = dict(work_area) if work_area else _pick_screen_for_point(screens)
+    x = rect["x"] + max(0, (rect["width"] - PILL_WIDTH) // 2)
+    if pos == "bottom-center":
+        y = rect["y"] + max(0, rect["height"] - PILL_HEIGHT - margin)
+    else:
+        y = rect["y"] + max(0, margin)
+    return {"x": int(x), "y": int(y), "width": PILL_WIDTH, "height": PILL_HEIGHT}
+
+
+def compute_drawer_geometry(
+    screens: Optional[List[Any]] = None,
+    pill_x: Optional[int] = None,
+    pill_y: Optional[int] = None,
+    *,
+    position: str = "top-center",
+    gap: int = DRAWER_GAP,
+    work_area: Optional[Dict[str, int]] = None,
+) -> Dict[str, int]:
+    """Compute drawer coordinates anchored horizontally to the pill and clamped on-screen."""
+    pos = "bottom-center" if str(position or "").strip().lower() in ("bottom", "bottom-center", "bottom_center") else "top-center"
+    if pill_x is None or pill_y is None:
+        pill = compute_pill_geometry(screens=screens, position=pos, work_area=work_area)
+        pill_x = pill["x"]
+        pill_y = pill["y"]
+
+    rect = dict(work_area) if work_area else _pick_screen_for_point(screens, pill_x, pill_y, PILL_WIDTH, PILL_HEIGHT)
+    pill_cx = pill_x + PILL_WIDTH // 2
+    x = pill_cx - DRAWER_WIDTH // 2
+    if pos == "bottom-center":
+        y = (pill_y + PILL_HEIGHT) - DRAWER_HEIGHT
+        if y < rect["y"]:
+            y = pill_y - DRAWER_HEIGHT - gap
+    else:
+        y = pill_y
+
+    max_x = rect["x"] + max(0, rect["width"] - DRAWER_WIDTH)
+    max_y = rect["y"] + max(0, rect["height"] - DRAWER_HEIGHT)
+    x = max(rect["x"], min(int(x), max_x))
+    y = max(rect["y"], min(int(y), max_y))
+    return {"x": int(x), "y": int(y), "width": DRAWER_WIDTH, "height": DRAWER_HEIGHT}
+
+
 def clamp_window_geometry(raw: Optional[Dict[str, Any]], screens: Optional[List[Any]] = None) -> Dict[str, Any]:
-    """Normalize and clamp saved window bounds so the window stays on-screen."""
+    """Normalize and clamp saved workspace window bounds so the window stays on-screen."""
     data = raw if isinstance(raw, dict) else {}
     try:
         width = max(MIN_WIDTH, int(data.get("width") or DEFAULT_WIDTH))
@@ -135,25 +302,8 @@ def clamp_window_geometry(raw: Optional[Dict[str, Any]], screens: Optional[List[
     if not rects:
         return {"width": width, "height": height, "x": x, "y": y, "maximized": maximized}
 
-    # Pick the screen containing the saved center, or fall back to primary screen
-    target = rects[0]
-    if x is not None and y is not None:
-        cx = x + width // 2
-        cy = y + height // 2
-        best_area = 0
-        for r in rects:
-            if r["x"] <= cx < r["x"] + r["width"] and r["y"] <= cy < r["y"] + r["height"]:
-                target = r
-                best_area = -1
-                break
-            ix = max(0, min(x + width, r["x"] + r["width"]) - max(x, r["x"]))
-            iy = max(0, min(y + height, r["y"] + r["height"]) - max(y, r["y"]))
-            area = ix * iy
-            if area > best_area:
-                best_area = area
-                target = r
+    target = _pick_screen_for_point(screens, x, y, width, height)
 
-    # Cap dimensions to screen bounds if the display is smaller than saved size
     if target["width"] >= MIN_WIDTH:
         width = min(width, target["width"])
     if target["height"] >= MIN_HEIGHT:
@@ -172,7 +322,7 @@ def clamp_window_geometry(raw: Optional[Dict[str, Any]], screens: Optional[List[
 
 
 def load_window_state(screens: Optional[List[Any]] = None) -> Dict[str, Any]:
-    """Load and clamp persisted window bounds from DATA_DIR / 'window_state.json'."""
+    """Load and clamp persisted workspace bounds from DATA_DIR / 'window_state.json'."""
     path = get_window_state_path()
     raw: Optional[Dict[str, Any]] = None
     with _STATE_LOCK:
@@ -204,25 +354,47 @@ def save_window_state(state: Dict[str, Any]) -> Dict[str, Any]:
     return clean
 
 
-def apply_dark_titlebar(window: Any) -> bool:
-    """Enable native Windows 11/10 dark titlebar via DwmSetWindowAttribute."""
+def _get_window_hwnd(window: Any) -> Optional[int]:
     try:
-        hwnd_val: Optional[int] = None
         native = getattr(window, "native", None)
         if native is not None and hasattr(native, "Handle"):
             handle = native.Handle
-            hwnd_val = int(handle.ToInt32()) if hasattr(handle, "ToInt32") else int(handle)
-        if not hwnd_val:
-            user32 = getattr(ctypes, "windll", None)
-            if user32 is not None:
-                hwnd_val = int(user32.user32.FindWindowW(None, str(getattr(window, "title", "Jarvis"))))
+            return int(handle.ToInt32()) if hasattr(handle, "ToInt32") else int(handle)
+        windll = getattr(ctypes, "windll", None)
+        if windll is not None:
+            found = int(windll.user32.FindWindowW(None, str(getattr(window, "title", "Jarvis"))))
+            return found or None
+    except Exception:
+        return None
+    return None
+
+
+def apply_window_chrome(window: Any, *, is_dark: Optional[bool] = None) -> bool:
+    """Apply native Windows 11 rounded corners and immersive dark/light DWM frame mode."""
+    if sys.platform != "win32":
+        return False
+    try:
+        hwnd_val = _get_window_hwnd(window)
         if not hwnd_val:
             return False
 
         dwmapi = ctypes.windll.dwmapi
-        val = ctypes.c_int(1)
-        # DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win11 / Win10 20H1+), fallback 19
-        for attr in (20, 19):
+        applied = False
+
+        # Native Windows 11 rounded corners (avoids transparent WebView2 black-corner artifacts)
+        corner_pref = ctypes.c_int(DWMWCP_ROUND)
+        hr_corner = dwmapi.DwmSetWindowAttribute(
+            wintypes.HWND(hwnd_val),
+            ctypes.c_uint(DWMWA_WINDOW_CORNER_PREFERENCE),
+            ctypes.byref(corner_pref),
+            ctypes.sizeof(corner_pref),
+        )
+        if hr_corner == 0:
+            applied = True
+
+        dark_flag = (get_system_theme() == "dark") if is_dark is None else bool(is_dark)
+        val = ctypes.c_int(1 if dark_flag else 0)
+        for attr in (DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY):
             hr = dwmapi.DwmSetWindowAttribute(
                 wintypes.HWND(hwnd_val),
                 ctypes.c_uint(attr),
@@ -230,14 +402,40 @@ def apply_dark_titlebar(window: Any) -> bool:
                 ctypes.sizeof(val),
             )
             if hr == 0:
-                return True
+                applied = True
+                break
+        return applied
     except Exception:
         return False
-    return False
+
+
+def apply_dark_titlebar(window: Any) -> bool:
+    """Backwards-compatible wrapper applying rounded corners and current system theme."""
+    return apply_window_chrome(window, is_dark=(get_system_theme() == "dark"))
+
+
+def _set_native_back_color(window: Any, hex_color: str) -> None:
+    """Update WinForms host BackColor on the UI thread to prevent theme-switch flicker."""
+    try:
+        native = getattr(window, "native", None)
+        if native is None:
+            return
+        from System import Func, Type  # type: ignore
+        from System.Drawing import ColorTranslator  # type: ignore
+
+        def _apply() -> None:
+            native.BackColor = ColorTranslator.FromHtml(hex_color)
+
+        if getattr(native, "InvokeRequired", False):
+            native.Invoke(Func[Type](_apply))
+        else:
+            _apply()
+    except Exception:
+        pass
 
 
 def _set_native_min_size(window: Any, min_w: int, min_h: int) -> None:
-    """Safely update WinForms MinimumSize on UI thread so compact mode can shrink below 920x620."""
+    """Safely update WinForms MinimumSize on the UI thread across pill/drawer/workspace modes."""
     try:
         native = getattr(window, "native", None)
         if native is None:
@@ -257,20 +455,54 @@ def _set_native_min_size(window: Any, min_w: int, min_h: int) -> None:
         pass
 
 
+def _apply_native_maximized_bounds(window: Any) -> None:
+    """Constrain frameless maximize bounds to the active monitor WorkingArea (preserves taskbar)."""
+    try:
+        native = getattr(window, "native", None)
+        if native is None:
+            return
+        from System import Func, Type  # type: ignore
+        from System.Drawing import Rectangle  # type: ignore
+        from System.Windows.Forms import Screen  # type: ignore
+
+        def _apply() -> None:
+            wa = Screen.FromHandle(native.Handle).WorkingArea
+            native.MaximizedBounds = Rectangle(wa.X, wa.Y, wa.Width, wa.Height)
+
+        if getattr(native, "InvokeRequired", False):
+            native.Invoke(Func[Type](_apply))
+        else:
+            _apply()
+    except Exception:
+        pass
+
+
 class HudApi:
-    """Lightweight pywebview JS-bridge for desktop window controls."""
+    """JS-to-Python bridge exposed on window.pywebview.api."""
 
     def __init__(self, initial_state: Optional[Dict[str, Any]] = None, session_token: str = "") -> None:
-        self._on_top = False
-        self._compact = False
-        self._fullscreen = False
+        self._mode: str = "workspace"
+        self._on_top: bool = False
+        self._compact: bool = False
+        self._fullscreen: bool = False
+        self._hidden: bool = False
         self._session_token = str(session_token or "").strip()
         self._normal_state: Dict[str, Any] = dict(
-            initial_state or {"width": DEFAULT_WIDTH, "height": DEFAULT_HEIGHT, "x": None, "y": None, "maximized": False}
+            initial_state
+            or {
+                "width": WORKSPACE_WIDTH,
+                "height": WORKSPACE_HEIGHT,
+                "x": None,
+                "y": None,
+                "maximized": False,
+            }
         )
-        self._is_minimized = False
+        self._is_maximized: bool = bool(self._normal_state.get("maximized", False))
+        self._is_minimized: bool = False
+        self._pill_pos: Optional[Tuple[int, int]] = None
         self._save_timer: Optional[threading.Timer] = None
         self._lock = threading.Lock()
+        self._win: Any = None
 
     def get_session_token(self) -> str:
         """Return the ephemeral per-launch HUD session token."""
@@ -285,12 +517,242 @@ class HudApi:
             return win
         return webview.windows[0] if webview.windows else None
 
-    def get_window_mode(self) -> Dict[str, bool]:
+    def _get_screens(self) -> List[Any]:
+        try:
+            return list(webview.screens) if webview.screens else []
+        except Exception:
+            return []
+
+    def get_system_theme(self) -> str:
+        """Return 'dark' or 'light' from Windows Registry."""
+        return get_system_theme()
+
+    def apply_theme_chrome(self, theme: str = "auto") -> bool:
+        """Sync Windows DWM frame mode and host background color with active UI theme."""
+        norm = str(theme or "auto").strip().lower()
+        resolved = get_system_theme() if norm == "auto" else ("light" if norm == "light" else "dark")
+        win = self._window()
+        if win is None:
+            return False
+        _set_native_back_color(win, BG_LIGHT if resolved == "light" else BG_DARK)
+        return apply_window_chrome(win, is_dark=(resolved == "dark"))
+
+    def get_hud_mode(self) -> Dict[str, Any]:
         return {
-            "compact": self._compact,
+            "mode": self._mode,
+            "compact": self._mode != "workspace",
             "fullscreen": self._fullscreen,
-            "on_top": self._on_top,
+            "maximized": self._is_maximized,
+            "on_top": self._mode in ("pill", "drawer") or self._on_top,
+            "hidden": self._hidden,
+            "pill_position": get_pill_position_setting(),
         }
+
+    def get_window_mode(self) -> Dict[str, Any]:
+        return self.get_hud_mode()
+
+    def _capture_workspace_state(self, win: Any) -> None:
+        try:
+            if not self._is_maximized and not self._is_minimized:
+                cur_w, cur_h = int(win.width), int(win.height)
+                cur_x, cur_y = int(win.x), int(win.y)
+                if cur_w >= MIN_WIDTH and cur_h >= MIN_HEIGHT and cur_x > -10000 and cur_y > -10000:
+                    self._normal_state.update({"width": cur_w, "height": cur_h, "x": cur_x, "y": cur_y})
+            self._normal_state["maximized"] = self._is_maximized
+            save_window_state(self._normal_state)
+        except Exception:
+            pass
+
+    def _exit_maximized_or_fullscreen(self, win: Any) -> None:
+        if self._fullscreen:
+            self.toggle_fullscreen()
+        if self._is_maximized:
+            try:
+                win.restore()
+                self._is_maximized = False
+            except Exception:
+                pass
+
+    def set_hud_mode(self, mode: str) -> Dict[str, Any]:
+        """Switch HUD between 'pill' (380x56), 'drawer' (560x480), and 'workspace' (1100x740)."""
+        target = str(mode or "").strip().lower()
+        if target not in HUD_MODES:
+            return {
+                "ok": False,
+                "error": f"Invalid HUD mode '{mode}'. Expected one of: {', '.join(HUD_MODES)}.",
+                "mode": self._mode,
+            }
+
+        prev_mode = self._mode
+        win = self._window()
+        screens = self._get_screens()
+        work_area = _get_native_work_area(win) if win is not None else None
+        dock_pos = get_pill_position_setting()
+
+        if prev_mode == "workspace" and target != "workspace" and win is not None:
+            self._capture_workspace_state(win)
+
+        if target == "pill":
+            if win is not None:
+                self._exit_maximized_or_fullscreen(win)
+                if prev_mode == "pill":
+                    try:
+                        px, py = int(win.x), int(win.y)
+                        if px > -10000 and py > -10000:
+                            self._pill_pos = (px, py)
+                    except Exception:
+                        pass
+            if self._pill_pos is not None:
+                tx, ty = self._pill_pos
+                pill_rect = _pick_screen_for_point(screens, tx, ty, PILL_WIDTH, PILL_HEIGHT)
+                rect = work_area or pill_rect
+                tx = max(rect["x"], min(tx, rect["x"] + max(0, rect["width"] - PILL_WIDTH)))
+                ty = max(rect["y"], min(ty, rect["y"] + max(0, rect["height"] - PILL_HEIGHT)))
+            else:
+                geom = compute_pill_geometry(screens=screens, position=dock_pos, work_area=work_area)
+                tx, ty = geom["x"], geom["y"]
+                self._pill_pos = (tx, ty)
+
+            self._mode = "pill"
+            self._compact = True
+            self._on_top = True
+            if win is not None:
+                _set_native_min_size(win, PILL_WIDTH, PILL_HEIGHT)
+                win.on_top = True
+                try:
+                    win.resize(PILL_WIDTH, PILL_HEIGHT)
+                    win.move(tx, ty)
+                except Exception:
+                    pass
+                apply_window_chrome(win)
+            return {
+                "ok": True,
+                "mode": "pill",
+                "width": PILL_WIDTH,
+                "height": PILL_HEIGHT,
+                "x": tx,
+                "y": ty,
+                "on_top": True,
+                "pill_position": dock_pos,
+            }
+
+        if target == "drawer":
+            if prev_mode == "pill" and win is not None:
+                try:
+                    px, py = int(win.x), int(win.y)
+                    if px > -10000 and py > -10000:
+                        self._pill_pos = (px, py)
+                except Exception:
+                    pass
+
+            if self._pill_pos is None:
+                pill_geom = compute_pill_geometry(screens=screens, position=dock_pos, work_area=work_area)
+                self._pill_pos = (pill_geom["x"], pill_geom["y"])
+
+            if win is not None:
+                self._exit_maximized_or_fullscreen(win)
+
+            drawer_geom = compute_drawer_geometry(
+                screens=screens,
+                pill_x=self._pill_pos[0],
+                pill_y=self._pill_pos[1],
+                position=dock_pos,
+                work_area=work_area,
+            )
+            tx, ty = drawer_geom["x"], drawer_geom["y"]
+
+            self._mode = "drawer"
+            self._compact = True
+            self._on_top = True
+            if win is not None:
+                _set_native_min_size(win, DRAWER_WIDTH, DRAWER_HEIGHT)
+                win.on_top = True
+                try:
+                    win.resize(DRAWER_WIDTH, DRAWER_HEIGHT)
+                    win.move(tx, ty)
+                except Exception:
+                    pass
+                apply_window_chrome(win)
+            return {
+                "ok": True,
+                "mode": "drawer",
+                "width": DRAWER_WIDTH,
+                "height": DRAWER_HEIGHT,
+                "x": tx,
+                "y": ty,
+                "on_top": True,
+                "pill_position": dock_pos,
+            }
+
+        # target == "workspace"
+        self._mode = "workspace"
+        self._compact = False
+        self._on_top = False
+        restored = clamp_window_geometry(self._normal_state, screens=screens)
+        self._is_maximized = bool(restored.get("maximized", False))
+        if win is not None:
+            win.on_top = False
+            _set_native_min_size(win, MIN_WIDTH, MIN_HEIGHT)
+            try:
+                win.resize(restored["width"], restored["height"])
+                if restored.get("x") is not None and restored.get("y") is not None:
+                    win.move(restored["x"], restored["y"])
+                if restored.get("maximized"):
+                    _apply_native_maximized_bounds(win)
+                    win.maximize()
+            except Exception:
+                pass
+            apply_window_chrome(win)
+        return {
+            "ok": True,
+            "mode": "workspace",
+            "width": restored["width"],
+            "height": restored["height"],
+            "x": restored.get("x"),
+            "y": restored.get("y"),
+            "on_top": False,
+            "maximized": self._is_maximized,
+        }
+
+    def recenter_pill(self) -> Dict[str, Any]:
+        """Snap the pill (or anchored drawer) back to top-center / bottom-center."""
+        win = self._window()
+        screens = self._get_screens()
+        work_area = _get_native_work_area(win) if win is not None else None
+        dock_pos = get_pill_position_setting()
+        pill_geom = compute_pill_geometry(screens=screens, position=dock_pos, work_area=work_area)
+        self._pill_pos = (pill_geom["x"], pill_geom["y"])
+
+        if self._mode == "pill":
+            tx, ty = pill_geom["x"], pill_geom["y"]
+            if win is not None:
+                try:
+                    win.move(tx, ty)
+                except Exception:
+                    pass
+            return {"ok": True, "mode": "pill", "x": tx, "y": ty, "pill_position": dock_pos}
+
+        if self._mode == "drawer":
+            d_geom = compute_drawer_geometry(
+                screens=screens,
+                pill_x=pill_geom["x"],
+                pill_y=pill_geom["y"],
+                position=dock_pos,
+                work_area=work_area,
+            )
+            if win is not None:
+                try:
+                    win.move(d_geom["x"], d_geom["y"])
+                except Exception:
+                    pass
+            return {"ok": True, "mode": "drawer", "x": d_geom["x"], "y": d_geom["y"], "pill_position": dock_pos}
+
+        return {"ok": True, "mode": self._mode, "x": pill_geom["x"], "y": pill_geom["y"], "pill_position": dock_pos}
+
+    def toggle_compact_mode(self) -> Dict[str, Any]:
+        """Backwards-compatible toggle between workspace and quick drawer."""
+        target = "workspace" if self._mode != "workspace" else "drawer"
+        return self.set_hud_mode(target)
 
     def toggle_on_top(self) -> bool:
         self._on_top = not self._on_top
@@ -310,67 +772,91 @@ class HudApi:
             pass
         return self._fullscreen
 
-    def toggle_compact_mode(self) -> Dict[str, Any]:
-        """Switch smoothly between full workspace and compact 460x640 always-on-top side panel."""
+    def minimize_window(self) -> Dict[str, Any]:
+        win = self._window()
+        if win is not None:
+            try:
+                win.minimize()
+                self._is_minimized = True
+            except Exception:
+                return {"ok": False}
+        return {"ok": True}
+
+    def minimize(self) -> None:
+        self.minimize_window()
+
+    def toggle_maximize(self) -> Dict[str, Any]:
+        if self._mode != "workspace":
+            return {"ok": True, "maximized": False, "mode": self._mode}
         win = self._window()
         if win is None:
-            return {"compact": self._compact}
+            self._is_maximized = not self._is_maximized
+            return {"ok": True, "maximized": self._is_maximized, "mode": self._mode}
+        try:
+            if self._is_maximized:
+                win.restore()
+                self._is_maximized = False
+            else:
+                self._capture_workspace_state(win)
+                _apply_native_maximized_bounds(win)
+                win.maximize()
+                self._is_maximized = True
+            self._normal_state["maximized"] = self._is_maximized
+            self._schedule_save()
+            return {"ok": True, "maximized": self._is_maximized, "mode": self._mode}
+        except Exception:
+            return {"ok": False, "maximized": self._is_maximized, "mode": self._mode}
 
-        if not self._compact:
-            # Capture normal workspace geometry before shrinking
+    def resize_window(self, width: int, height: int) -> Dict[str, Any]:
+        """Resize frameless workspace window safely within minimum bounds."""
+        if self._mode != "workspace" or self._is_maximized:
+            return {"ok": False, "mode": self._mode}
+        win = self._window()
+        if win is None:
+            return {"ok": False, "mode": self._mode}
+        try:
+            w = max(MIN_WIDTH, int(width))
+            h = max(MIN_HEIGHT, int(height))
+            win.resize(w, h)
+            self._normal_state["width"] = w
+            self._normal_state["height"] = h
+            self._schedule_save()
+            return {"ok": True, "width": w, "height": h}
+        except Exception:
+            return {"ok": False, "mode": self._mode}
+
+    def close_to_tray(self) -> Dict[str, Any]:
+        """Hide HUD window to system tray without terminating the backend process."""
+        win = self._window()
+        if self._mode == "workspace" and win is not None:
+            self._capture_workspace_state(win)
+        else:
             try:
-                was_max = bool(self._normal_state.get("maximized", False))
-                if not was_max and not self._is_minimized:
-                    cur_w, cur_h = int(win.width), int(win.height)
-                    cur_x, cur_y = int(win.x), int(win.y)
-                    if cur_w >= MIN_WIDTH and cur_h >= MIN_HEIGHT:
-                        self._normal_state.update({"width": cur_w, "height": cur_h, "x": cur_x, "y": cur_y})
                 save_window_state(self._normal_state)
             except Exception:
                 pass
-
-            if self._fullscreen:
-                self.toggle_fullscreen()
-            if self._normal_state.get("maximized"):
-                try:
-                    win.restore()
-                except Exception:
-                    pass
-
-            self._compact = True
-            _set_native_min_size(win, COMPACT_MIN_WIDTH, COMPACT_MIN_HEIGHT)
-            win.on_top = True
+        if win is not None:
             try:
-                screens = list(webview.screens) if webview.screens else []
-                scr = _screen_rect(screens[0]) if screens else {"x": 0, "y": 0, "width": 1280, "height": 800}
-                target_x = scr["x"] + max(0, scr["width"] - COMPACT_WIDTH - 20)
-                target_y = scr["y"] + max(0, min(48, scr["height"] - COMPACT_HEIGHT))
-                win.resize(COMPACT_WIDTH, COMPACT_HEIGHT)
-                win.move(target_x, target_y)
+                win.hide()
             except Exception:
-                pass
-            return {"compact": True}
+                return {"ok": False, "hidden": self._hidden}
+        self._hidden = True
+        return {"ok": True, "hidden": True}
 
-        # Exiting compact mode -> restore workspace bounds
-        self._compact = False
-        win.on_top = self._on_top
-        _set_native_min_size(win, MIN_WIDTH, MIN_HEIGHT)
-        try:
-            screens = list(webview.screens) if webview.screens else []
-            restored = clamp_window_geometry(self._normal_state, screens=screens)
-            win.resize(restored["width"], restored["height"])
-            if restored.get("x") is not None and restored.get("y") is not None:
-                win.move(restored["x"], restored["y"])
-            if restored.get("maximized"):
-                win.maximize()
-        except Exception:
-            pass
-        return {"compact": False}
-
-    def minimize(self) -> None:
+    def show_window(self) -> Dict[str, Any]:
+        """Restore a hidden HUD window from the system tray."""
         win = self._window()
         if win is not None:
-            win.minimize()
+            try:
+                win.show()
+                if self._is_minimized:
+                    win.restore()
+                    self._is_minimized = False
+                apply_window_chrome(win)
+            except Exception:
+                return {"ok": False, "hidden": self._hidden}
+        self._hidden = False
+        return {"ok": True, "hidden": False}
 
     def close(self) -> None:
         win = self._window()
@@ -388,7 +874,7 @@ class HudApi:
             self._save_timer.start()
 
     def on_resized(self, width: int, height: int) -> None:
-        if self._compact or self._fullscreen or self._is_minimized or self._normal_state.get("maximized"):
+        if self._mode != "workspace" or self._fullscreen or self._is_minimized or self._is_maximized:
             return
         if width >= MIN_WIDTH and height >= MIN_HEIGHT:
             self._normal_state["width"] = int(width)
@@ -396,16 +882,21 @@ class HudApi:
             self._schedule_save()
 
     def on_moved(self, x: int, y: int) -> None:
-        if self._compact or self._fullscreen or self._is_minimized or self._normal_state.get("maximized"):
+        if x <= -10000 or y <= -10000:
             return
-        if x > -10000 and y > -10000:
-            self._normal_state["x"] = int(x)
-            self._normal_state["y"] = int(y)
-            self._schedule_save()
+        if self._mode == "pill":
+            self._pill_pos = (int(x), int(y))
+            return
+        if self._mode != "workspace" or self._fullscreen or self._is_minimized or self._is_maximized:
+            return
+        self._normal_state["x"] = int(x)
+        self._normal_state["y"] = int(y)
+        self._schedule_save()
 
     def on_maximized(self) -> None:
         self._is_minimized = False
-        if not self._compact:
+        if self._mode == "workspace":
+            self._is_maximized = True
             self._normal_state["maximized"] = True
             self._schedule_save()
 
@@ -414,7 +905,8 @@ class HudApi:
 
     def on_restored(self) -> None:
         self._is_minimized = False
-        if not self._compact:
+        if self._mode == "workspace":
+            self._is_maximized = False
             self._normal_state["maximized"] = False
             self._schedule_save()
 
@@ -423,10 +915,10 @@ class HudApi:
             if self._save_timer is not None:
                 self._save_timer.cancel()
                 self._save_timer = None
-        if not self._compact:
+        if self._mode == "workspace":
             try:
                 win = self._window()
-                if win is not None and not self._is_minimized and not self._normal_state.get("maximized"):
+                if win is not None and not self._is_minimized and not self._is_maximized:
                     cur_w, cur_h = int(win.width), int(win.height)
                     cur_x, cur_y = int(win.x), int(win.y)
                     if cur_w >= MIN_WIDTH and cur_h >= MIN_HEIGHT and cur_x > -10000 and cur_y > -10000:
@@ -439,11 +931,40 @@ class HudApi:
             pass
 
 
+def _start_show_event_watcher(api: HudApi, stop_evt: threading.Event) -> Optional[int]:
+    """Listen on Local\\JarvisHudShowEvent so tray 'Open HUD' reveals a hidden window."""
+    if sys.platform != "win32":
+        return None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateEventW.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        h_event = kernel32.CreateEventW(None, False, False, HUD_SHOW_EVENT_NAME)
+        if not h_event:
+            return None
+
+        def _watch() -> None:
+            WAIT_OBJECT_0 = 0
+            while not stop_evt.is_set():
+                res = kernel32.WaitForSingleObject(wintypes.HANDLE(h_event), 400)
+                if res == WAIT_OBJECT_0 and not stop_evt.is_set():
+                    api.show_window()
+
+        t = threading.Thread(target=_watch, daemon=True, name="hud-show-watcher")
+        t.start()
+        return int(h_event)
+    except Exception:
+        return None
+
+
 def _resolve_data_dir() -> Path:
     override = os.environ.get("JARVIS_DATA_DIR", "").strip()
     if override:
         return Path(override)
     from jarvis.core import paths
+
     return Path(paths.DATA_DIR)
 
 
@@ -703,6 +1224,8 @@ def _run_startup_worker(
 def main() -> None:
     core_proc: Optional[subprocess.Popen] = None
     job_handle: Optional[int] = None
+    show_event_handle: Optional[int] = None
+    stop_watcher = threading.Event()
     cleaned_up = False
     cleanup_lock = threading.Lock()
 
@@ -716,15 +1239,23 @@ def main() -> None:
             job_handle = jh
 
     def _cleanup_backend() -> None:
-        nonlocal cleaned_up, core_proc, job_handle
+        nonlocal cleaned_up, core_proc, job_handle, show_event_handle
+        stop_watcher.set()
         with cleanup_lock:
             if cleaned_up:
                 return
             cleaned_up = True
             proc = core_proc
             jh = job_handle
+            ev_h = show_event_handle
             core_proc = None
             job_handle = None
+            show_event_handle = None
+        if sys.platform == "win32" and ev_h:
+            try:
+                ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(ev_h))
+            except Exception:
+                pass
         _terminate_proc_and_job(proc, jh)
 
     atexit.register(_cleanup_backend)
@@ -740,6 +1271,7 @@ def main() -> None:
         if not session_token:
             if already_ready:
                 from jarvis.security.secrets_manager import read_session_token_file
+
                 session_token = read_session_token_file()
             else:
                 session_token = secrets.token_urlsafe(32)
@@ -747,7 +1279,10 @@ def main() -> None:
         screens = list(webview.screens) if webview.screens else []
         geom = load_window_state(screens=screens)
         api = HudApi(initial_state=geom, session_token=session_token)
+        sys_theme = get_system_theme()
+        bg_hex = BG_LIGHT if sys_theme == "light" else BG_DARK
 
+        # Frameless native shell with Windows 11 DWM rounded corners (transparent=False avoids black-corner artifacts)
         common_kwargs: Dict[str, Any] = {
             "title": "Jarvis",
             "width": geom["width"],
@@ -756,10 +1291,13 @@ def main() -> None:
             "y": geom["y"],
             "min_size": (MIN_WIDTH, MIN_HEIGHT),
             "resizable": True,
-            "frameless": False,
+            "frameless": True,
+            "easy_drag": False,
+            "shadow": True,
+            "transparent": False,
             "maximized": bool(geom.get("maximized", False)),
             "on_top": False,
-            "background_color": "#131417",
+            "background_color": bg_hex,
             "text_select": True,
             "js_api": api,
         }
@@ -771,7 +1309,8 @@ def main() -> None:
 
         if win is not None:
             api.attach_window(win)
-            win.events.shown += lambda: apply_dark_titlebar(win)
+            show_event_handle = _start_show_event_watcher(api, stop_watcher)
+            win.events.shown += lambda: apply_window_chrome(win, is_dark=(get_system_theme() == "dark"))
             win.events.resized += api.on_resized
             win.events.moved += api.on_moved
             win.events.maximized += api.on_maximized

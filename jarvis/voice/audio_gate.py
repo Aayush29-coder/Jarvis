@@ -8,6 +8,7 @@ import numpy as np
 import sounddevice as sd
 
 from main import JarvisCore, Priority
+from jarvis.audio.device_watcher import is_audio_disconnect_error, reinitialize_sounddevice
 from jarvis.voice.voice_offline import resolve_input_microphone
 
 
@@ -170,12 +171,30 @@ async def start_audio_gate(jarvis: JarvisCore):
 
     def _mic_worker():
         stream: Optional[sd.InputStream] = None
+        stream_lock = threading.Lock()
+        hotswap_paused = threading.Event()
         last_wake_ts = 0.0
         was_suppressed = False
-        active_mic_name: Optional[str] = None
+        last_settings_mic: Optional[str] = None
+        watcher = getattr(jarvis, "audio_device_watcher", None)
+        audio_lock = getattr(jarvis, "audio_lock", None) or threading.RLock()
 
-        def _open_input_stream(mic_name: str) -> sd.InputStream:
-            dev_idx = resolve_input_microphone(mic_name)
+        def _close_stream_locked() -> None:
+            nonlocal stream
+            s = stream
+            stream = None
+            if s is not None:
+                try:
+                    s.stop()
+                except Exception:
+                    pass
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+        def _open_input_stream(mic_name: str, *, force_default: bool = False) -> sd.InputStream:
+            dev_idx = None if force_default else resolve_input_microphone(mic_name)
             try:
                 s = sd.InputStream(
                     samplerate=sample_rate,
@@ -203,26 +222,93 @@ async def start_audio_gate(jarvis: JarvisCore):
                     return s
                 raise
 
+        def _hotswap_stop() -> None:
+            hotswap_paused.set()
+            with stream_lock:
+                _close_stream_locked()
+            _flush_mic_queue(jarvis)
+
+        def _hotswap_reopen() -> None:
+            nonlocal stream
+            if stop_flag.is_set():
+                return
+            try:
+                with stream_lock:
+                    _close_stream_locked()
+                    # Reopen using system default (device=None) after OS default change
+                    stream = _open_input_stream("", force_default=True)
+                jarvis.voice_listener_active = True
+            except Exception as exc:
+                jarvis.voice_listener_active = False
+                jarvis.log_and_broadcast("AudioGate", f"Audio hot-swap mic reopen failed: {exc}")
+            finally:
+                hotswap_paused.clear()
+
+        if watcher is not None and hasattr(watcher, "register_stream_handler"):
+            watcher.register_stream_handler(
+                "audio_gate",
+                stop_fn=_hotswap_stop,
+                reopen_fn=_hotswap_reopen,
+            )
+
         try:
-            active_mic_name = str(getattr(jarvis, "settings", {}).get("microphone_device_name") or "").strip()
-            stream = _open_input_stream(active_mic_name)
+            last_settings_mic = str(getattr(jarvis, "settings", {}).get("microphone_device_name") or "").strip()
+            with audio_lock:
+                with stream_lock:
+                    stream = _open_input_stream(last_settings_mic)
             jarvis.voice_listener_active = True
             while not stop_flag.is_set():
+                if hotswap_paused.is_set():
+                    time.sleep(0.05)
+                    continue
+
                 desired_mic = str(getattr(jarvis, "settings", {}).get("microphone_device_name") or "").strip()
-                if desired_mic != active_mic_name:
-                    try:
-                        if stream is not None:
-                            stream.stop()
-                            stream.close()
-                    except Exception:
-                        pass
-                    active_mic_name = desired_mic
-                    stream = _open_input_stream(active_mic_name)
+                if desired_mic != last_settings_mic:
+                    last_settings_mic = desired_mic
+                    with audio_lock:
+                        with stream_lock:
+                            _close_stream_locked()
+                            try:
+                                stream = _open_input_stream(desired_mic)
+                                jarvis.voice_listener_active = True
+                            except Exception as exc:
+                                jarvis.voice_listener_active = False
+                                jarvis.log_and_broadcast("AudioGate", f"Microphone switch error: {exc}")
+                                time.sleep(0.2)
+                                continue
+
+                with stream_lock:
+                    cur_stream = stream
+                if cur_stream is None:
+                    time.sleep(0.05)
+                    continue
 
                 try:
-                    frames, _ = stream.read(chunk_samples)
+                    frames, _ = cur_stream.read(chunk_samples)
                     audio_np = np.asarray(frames, dtype=np.int16).reshape(-1).copy()
-                except Exception:
+                except Exception as exc:
+                    if hotswap_paused.is_set() or stop_flag.is_set():
+                        time.sleep(0.03)
+                        continue
+                    if is_audio_disconnect_error(exc):
+                        jarvis.log_and_broadcast("AudioGate", f"Mic stream disconnected ({exc}); recovering...")
+                        with stream_lock:
+                            _close_stream_locked()
+                        if watcher is not None and hasattr(watcher, "notify_disconnect"):
+                            watcher.notify_disconnect(exc, source="audio_gate")
+                            time.sleep(0.15)
+                            continue
+                        with audio_lock:
+                            reinitialize_sounddevice(sd, audio_lock=audio_lock)
+                            try:
+                                with stream_lock:
+                                    stream = _open_input_stream("", force_default=True)
+                                jarvis.voice_listener_active = True
+                            except Exception as reopen_exc:
+                                jarvis.voice_listener_active = False
+                                jarvis.log_and_broadcast("AudioGate", f"Mic recovery failed: {reopen_exc}")
+                        time.sleep(0.2)
+                        continue
                     time.sleep(0.05)
                     continue
 
@@ -247,13 +333,11 @@ async def start_audio_gate(jarvis: JarvisCore):
         except Exception as exc:
             jarvis.log_and_broadcast("AudioGate", f"Microphone stream error: {exc}")
         finally:
+            if watcher is not None and hasattr(watcher, "unregister_stream_handler"):
+                watcher.unregister_stream_handler("audio_gate")
             jarvis.voice_listener_active = False
-            if stream is not None:
-                try:
-                    stream.stop()
-                    stream.close()
-                except Exception:
-                    pass
+            with stream_lock:
+                _close_stream_locked()
 
     worker_thread = threading.Thread(target=_mic_worker, daemon=True)
     worker_thread.start()

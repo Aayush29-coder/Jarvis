@@ -288,6 +288,7 @@ def create_app(jarvis) -> FastAPI:
             "muted": jarvis.muted,
             "live_active": jarvis.live_active,
             "camera_live": jarvis.camera_live_enabled,
+            "active_session_id": jarvis.get_active_chat_id() if hasattr(jarvis, "get_active_chat_id") else getattr(jarvis, "active_chat_session_id", None),
             "tool_count": len(jarvis.tool_registry),
             "tools_loaded": sorted(jarvis.tool_registry.keys()),
             "gestures_active": bool(getattr(jarvis, "gesture_controller", None) and jarvis.gesture_controller.active),
@@ -376,8 +377,9 @@ def create_app(jarvis) -> FastAPI:
         if not txt:
             return {"status": "ignored"}
         jarvis.log_and_broadcast("UserText", txt)
-        await jarvis.emit(Priority.USER_WAKE, "TEXT_COMMAND", {"prompt": txt})
-        return {"status": "queued", "text": txt}
+        sid = jarvis.get_active_chat_id() if hasattr(jarvis, "get_active_chat_id") else None
+        await jarvis.emit(Priority.USER_WAKE, "TEXT_COMMAND", {"prompt": txt, "session_id": sid})
+        return {"status": "queued", "text": txt, "session_id": sid}
 
     def _handle_ws_incoming(raw_msg: str) -> Optional[Dict[str, Any]]:
         try:
@@ -453,6 +455,7 @@ def create_app(jarvis) -> FastAPI:
     class CreateChatPayload(BaseModel):
         title: Optional[str] = None
         mode: Optional[str] = None
+        activate: Optional[bool] = False
 
     class RenameChatPayload(BaseModel):
         title: str
@@ -462,7 +465,8 @@ def create_app(jarvis) -> FastAPI:
         from jarvis.memory.memory import list_chat_sessions
 
         sessions = await asyncio.to_thread(list_chat_sessions, limit)
-        return {"ok": True, "sessions": sessions}
+        active_sid = jarvis.get_active_chat_id() if hasattr(jarvis, "get_active_chat_id") else getattr(jarvis, "active_chat_session_id", None)
+        return {"ok": True, "active_session_id": active_sid, "sessions": sessions}
 
     @app.post("/api/chats", dependencies=[Depends(verify_hud_session)])
     async def api_create_chat(payload: Optional[CreateChatPayload] = Body(default=None)):
@@ -471,8 +475,28 @@ def create_app(jarvis) -> FastAPI:
         title = (payload.title if payload and payload.title else "New Chat").strip() or "New Chat"
         default_mode = "local" if getattr(jarvis, "offline_mode", False) else "cloud"
         mode = (payload.mode if payload and payload.mode else default_mode).strip().lower()
-        sess = await asyncio.to_thread(create_chat_session, title=title, mode=mode)
+        activate = bool(payload and payload.activate)
+        if activate and hasattr(jarvis, "start_new_chat_session"):
+            sess = await asyncio.to_thread(jarvis.start_new_chat_session, title=title, mode=mode)
+        else:
+            sess = await asyncio.to_thread(create_chat_session, title=title, mode=mode)
+            if activate and hasattr(jarvis, "set_active_chat_session"):
+                jarvis.set_active_chat_session(sess["id"])
         return {"ok": True, **sess}
+
+    @app.post("/api/chats/{session_id}/activate", dependencies=[Depends(verify_hud_session)])
+    async def api_activate_chat(session_id: str):
+        from jarvis.memory.memory import get_chat_session_messages
+
+        data = await asyncio.to_thread(get_chat_session_messages, session_id)
+        if data is None:
+            return JSONResponse({"ok": False, "error": "Chat session not found."}, status_code=404)
+        if hasattr(jarvis, "set_active_chat_session"):
+            active_sid = jarvis.set_active_chat_session(session_id)
+        else:
+            active_sid = session_id
+            jarvis.active_chat_session_id = session_id
+        return {"ok": True, "active_session_id": active_sid}
 
     @app.get("/api/chats/{session_id}", dependencies=[Depends(verify_hud_session)])
     async def api_get_chat(session_id: str):
@@ -502,6 +526,14 @@ def create_app(jarvis) -> FastAPI:
         res = await asyncio.to_thread(delete_chat_session, session_id)
         if not res.get("ok"):
             return JSONResponse(res, status_code=404)
+        if getattr(jarvis, "active_chat_session_id", None) == session_id:
+            if hasattr(jarvis, "_generate_chat_session_id"):
+                jarvis.active_chat_session_id = jarvis._generate_chat_session_id()
+            else:
+                jarvis.active_chat_session_id = None
+            jarvis.live_resumption_handle = None
+            jarvis.live_resumption_chat_id = None
+            jarvis.live_resumption_handle_ts = 0.0
         return res
 
     @app.post("/api/hud/command", dependencies=[Depends(verify_hud_session)])
@@ -515,7 +547,9 @@ def create_app(jarvis) -> FastAPI:
         txt = (payload.text or "").strip()
         if not txt:
             return {"ok": False, "error": "Empty command"}
-        req_sid = (payload.session_id or "").strip() or None
+        req_sid = (payload.session_id or "").strip() or (
+            jarvis.get_active_chat_id() if hasattr(jarvis, "get_active_chat_id") else None
+        )
         is_offline = bool(getattr(jarvis, "offline_mode", False))
         mode = "local" if is_offline else "cloud"
 
@@ -883,6 +917,9 @@ def create_app(jarvis) -> FastAPI:
                 "doc_search_root",
                 "doc_search_folders",
                 "auto_open_hud",
+                "theme_mode",
+                "accent_color",
+                "pill_position",
                 "enabled_plugins",
             ):
                 if k in payload:
@@ -1144,6 +1181,11 @@ def create_app(jarvis) -> FastAPI:
                     "MemoryBridge",
                     f"Synced {res['inserted']} message(s) from {payload.get('provider', 'external')}.",
                 )
+            try:
+                from jarvis.memory.waterfall import sync_external_file_logs_to_fts
+                await asyncio.to_thread(sync_external_file_logs_to_fts)
+            except Exception:
+                pass
             return {"ok": True, **res}
         except PayloadTooLargeError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=413)
@@ -1206,6 +1248,11 @@ def create_app(jarvis) -> FastAPI:
                 f"Imported {res['threads_imported']} {res['provider']} thread(s) "
                 f"({res['messages_inserted']} added, {res['messages_skipped']} skipped).",
             )
+            try:
+                from jarvis.memory.waterfall import sync_external_file_logs_to_fts
+                await asyncio.to_thread(sync_external_file_logs_to_fts)
+            except Exception:
+                pass
             return {"ok": True, **res}
         except PayloadTooLargeError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=413)

@@ -177,11 +177,37 @@ def prepare_for_speech(text: str) -> List[str]:
 class OfflineSTT:
     """CPU int8 faster-whisper speech-to-text with RMS silence auto-stop."""
 
-    def __init__(self, model_size: str = "base.en") -> None:
+    def __init__(
+        self,
+        model_size: str = "base.en",
+        *,
+        audio_lock: Optional[threading.RLock] = None,
+        on_audio_disconnect: Optional[Callable[[BaseException], Any]] = None,
+    ) -> None:
         self.model_size = (model_size or "base.en").strip() or "base.en"
         self._model: Any = None
         self._lock = threading.Lock()
+        self._audio_lock = audio_lock or threading.RLock()
+        self._on_audio_disconnect = on_audio_disconnect
+        self._stream_lock = threading.Lock()
+        self._active_stream: Any = None
+        self._abort_stream_event = threading.Event()
         self.last_stt_meta: Dict[str, Any] = {}
+
+    def abort_active_stream(self) -> None:
+        """Cleanly stop and close any active STT capture stream (used during audio hot-swap)."""
+        self._abort_stream_event.set()
+        with self._stream_lock:
+            stream = self._active_stream
+            self._active_stream = None
+        if stream is not None:
+            for meth in ("stop", "abort", "close"):
+                fn = getattr(stream, meth, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
 
     def _ensure_model(self) -> Any:
         with self._lock:
@@ -286,6 +312,7 @@ class OfflineSTT:
             self.model_size = model_size.strip()
 
         import sounddevice as sd
+        from jarvis.audio.device_watcher import is_audio_disconnect_error, reinitialize_sounddevice
 
         block_sec = 0.1
         block_samples = int(sample_rate * block_sec)
@@ -294,6 +321,7 @@ class OfflineSTT:
         speech_elapsed = 0.0
         silence_elapsed = 0.0
         total_elapsed = 0.0
+        self._abort_stream_event.clear()
 
         dev_idx = resolve_input_microphone(microphone_name)
 
@@ -306,37 +334,13 @@ class OfflineSTT:
                 device=device,
             )
 
-        try:
-            ctx = _open_stream(dev_idx)
-        except Exception:
-            ctx = _open_stream(None)
-
-        try:
-            stream_cm = ctx
+        def _record_loop(stream_cm: Any) -> None:
+            nonlocal heard_speech, speech_elapsed, silence_elapsed, total_elapsed
             with stream_cm as stream:
-                while total_elapsed < max_seconds:
-                    data, _ = stream.read(block_samples)
-                    mono = np.asarray(data, dtype=np.float32).reshape(-1).copy()
-                    chunks.append(mono)
-                    total_elapsed += block_sec
-
-                    rms = float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0
-                    if rms >= rms_threshold:
-                        heard_speech = True
-                        speech_elapsed += block_sec
-                        silence_elapsed = 0.0
-                    elif heard_speech:
-                        silence_elapsed += block_sec
-                        if silence_elapsed >= silence_sec:
-                            break
-                    elif total_elapsed >= 4.0:
-                        # No speech started within initial window
-                        break
-        except Exception:
-            if dev_idx is not None:
-                # Retry cleanly with system default if selected mic vanished mid-open
-                with _open_stream(None) as stream:
-                    while total_elapsed < max_seconds:
+                with self._stream_lock:
+                    self._active_stream = stream
+                try:
+                    while total_elapsed < max_seconds and not self._abort_stream_event.is_set():
                         data, _ = stream.read(block_samples)
                         mono = np.asarray(data, dtype=np.float32).reshape(-1).copy()
                         chunks.append(mono)
@@ -352,7 +356,41 @@ class OfflineSTT:
                             if silence_elapsed >= silence_sec:
                                 break
                         elif total_elapsed >= 4.0:
+                            # No speech started within initial window
                             break
+                finally:
+                    with self._stream_lock:
+                        if self._active_stream is stream:
+                            self._active_stream = None
+
+        try:
+            ctx = _open_stream(dev_idx)
+        except Exception as exc:
+            if is_audio_disconnect_error(exc) and self._on_audio_disconnect is not None:
+                try:
+                    self._on_audio_disconnect(exc)
+                except Exception:
+                    pass
+            if is_audio_disconnect_error(exc):
+                reinitialize_sounddevice(sd, audio_lock=self._audio_lock)
+            ctx = _open_stream(None)
+
+        try:
+            _record_loop(ctx)
+        except Exception as exc:
+            if self._abort_stream_event.is_set():
+                return ""
+            if is_audio_disconnect_error(exc):
+                if self._on_audio_disconnect is not None:
+                    try:
+                        self._on_audio_disconnect(exc)
+                    except Exception:
+                        pass
+                reinitialize_sounddevice(sd, audio_lock=self._audio_lock)
+                _record_loop(_open_stream(None))
+            elif dev_idx is not None:
+                # Retry cleanly with system default if selected mic vanished mid-open
+                _record_loop(_open_stream(None))
             else:
                 raise
 
@@ -366,15 +404,39 @@ class OfflineSTT:
 class OfflineTTS:
     """CPU streaming Kyutai Pocket TTS with custom .wav cloning cache and barge-in."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        audio_lock: Optional[threading.RLock] = None,
+        on_audio_disconnect: Optional[Callable[[BaseException], Any]] = None,
+    ) -> None:
         self._model: Any = None
         self._load_lock = threading.Lock()
         self._synth_lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._audio_lock = audio_lock or threading.RLock()
+        self._on_audio_disconnect = on_audio_disconnect
+        self._stream_lock = threading.Lock()
+        self._active_stream: Any = None
         self._voice_cache: Dict[str, Any] = {}
         self.is_speaking: bool = False
         self.last_speaking_ts: float = 0.0
         self._thread: Optional[threading.Thread] = None
+
+    def abort_active_stream(self) -> None:
+        """Stop active TTS playback and close its OutputStream (for hot-swap or barge-in)."""
+        self._stop_event.set()
+        with self._stream_lock:
+            stream = self._active_stream
+            self._active_stream = None
+        if stream is not None:
+            for meth in ("stop", "abort", "close"):
+                fn = getattr(stream, meth, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
 
     def _ensure_model(self) -> Any:
         with self._load_lock:
@@ -473,6 +535,7 @@ class OfflineTTS:
         import time
         import traceback
         import sounddevice as sd
+        from jarvis.audio.device_watcher import is_audio_disconnect_error, reinitialize_sounddevice
 
         with self._synth_lock:
             self._stop_event.clear()
@@ -489,20 +552,46 @@ class OfflineTTS:
                     except Exception:
                         pass
 
-                with sd.OutputStream(samplerate=sample_rate, channels=1, dtype="float32") as stream:
-                    for sentence in sentences:
+                retried_after_disconnect = False
+                sentence_idx = 0
+                while sentence_idx < len(sentences) and not self._stop_event.is_set():
+                    try:
+                        with sd.OutputStream(samplerate=sample_rate, channels=1, dtype="float32") as stream:
+                            with self._stream_lock:
+                                self._active_stream = stream
+                            try:
+                                while sentence_idx < len(sentences):
+                                    if self._stop_event.is_set():
+                                        break
+                                    sentence = sentences[sentence_idx]
+                                    for chunk in model.generate_audio_stream(voice_state, sentence):
+                                        if self._stop_event.is_set():
+                                            break
+                                        if hasattr(chunk, "detach"):
+                                            arr = chunk.detach().cpu().numpy()
+                                        else:
+                                            arr = np.asarray(chunk)
+                                        arr = np.asarray(arr, dtype=np.float32).reshape(-1)
+                                        if arr.size:
+                                            stream.write(arr)
+                                    sentence_idx += 1
+                            finally:
+                                with self._stream_lock:
+                                    if self._active_stream is stream:
+                                        self._active_stream = None
+                    except Exception as stream_exc:
                         if self._stop_event.is_set():
                             break
-                        for chunk in model.generate_audio_stream(voice_state, sentence):
-                            if self._stop_event.is_set():
-                                break
-                            if hasattr(chunk, "detach"):
-                                arr = chunk.detach().cpu().numpy()
-                            else:
-                                arr = np.asarray(chunk)
-                            arr = np.asarray(arr, dtype=np.float32).reshape(-1)
-                            if arr.size:
-                                stream.write(arr)
+                        if is_audio_disconnect_error(stream_exc) and not retried_after_disconnect:
+                            retried_after_disconnect = True
+                            if self._on_audio_disconnect is not None:
+                                try:
+                                    self._on_audio_disconnect(stream_exc)
+                                except Exception:
+                                    pass
+                            reinitialize_sounddevice(sd, audio_lock=self._audio_lock)
+                            continue
+                        raise
             except Exception as exc:
                 from jarvis.security.secrets_manager import redact_secrets
 

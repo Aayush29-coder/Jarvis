@@ -22,12 +22,49 @@
     return (d || new Date()).toTimeString().slice(0, 8);
   }
 
+  function formatShortTime(d) {
+    return (d || new Date()).toTimeString().slice(0, 5);
+  }
+
   function formatBytes(bytes) {
     var b = Number(bytes || 0);
     if (!b) return '0 B';
     if (b < 1024) return b + ' B';
     if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
     return (b / (1024 * 1024)).toFixed(2) + ' MB';
+  }
+
+  function createSvgEl(size, viewBox, paths, strokeWidth) {
+    var ns = 'http://www.w3.org/2000/svg';
+    var svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('viewBox', viewBox || '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', String(strokeWidth || 1.9));
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    paths.forEach(function (d) {
+      var p = document.createElementNS(ns, 'path');
+      p.setAttribute('d', d);
+      svg.appendChild(p);
+    });
+    return svg;
+  }
+
+  // ── Non-Blocking Toast ───────────────────────────────────────
+  var _toastTimer = null;
+  function showToast(msg) {
+    var box = qs('toastBox');
+    var txt = qs('toastText');
+    if (!box || !txt) return;
+    txt.textContent = String(msg || '');
+    box.classList.add('visible');
+    if (_toastTimer) clearTimeout(_toastTimer);
+    _toastTimer = setTimeout(function () {
+      box.classList.remove('visible');
+    }, 2000);
   }
 
   // ── Ephemeral Session Auth & API Fetch ───────────────────────
@@ -252,10 +289,13 @@
 
   function copyToClipboard(text, btn) {
     function markCopied() {
-      if (!btn) return;
-      var orig = btn.textContent;
-      btn.textContent = 'Copied';
-      setTimeout(function () { btn.textContent = orig; }, 1200);
+      if (btn) {
+        var orig = btn.textContent;
+        btn.textContent = 'Copied';
+        setTimeout(function () { btn.textContent = orig; }, 1200);
+      } else {
+        showToast('Copied');
+      }
     }
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(markCopied).catch(function () {
@@ -287,31 +327,201 @@
     }
   });
 
-  // ── Layout / Navigation / Window Shell ───────────────────────
+  // ── Theme, Accent & Pill Position Engine ─────────────────────
+  var systemDarkQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+  var themeMode = 'auto';        // 'auto' | 'light' | 'dark'
+  var resolvedTheme = 'dark';    // 'light' | 'dark'
+  var accentColor = 'mono';      // 'mono' | 'terracotta' | 'slate' | 'sage'
+  var pillPosition = 'top-center'; // 'top-center' | 'bottom-center'
+  var _registryThemeCache = null;
+
+  var THEME_ICON_PATHS = {
+    auto: ['M9 17.25v1.007a3 3 0 01-.879 2.122L7.5 21h9l-.621-.621A3 3 0 0115 18.257V17.25m6-12V15a2.25 2.25 0 01-2.25 2.25H5.25A2.25 2.25 0 013 15V5.25m18 0A2.25 2.25 0 0018.75 3H5.25A2.25 2.25 0 003 5.25m18 0V12a2.25 2.25 0 01-2.25 2.25H5.25A2.25 2.25 0 013 12V5.25'],
+    light: ['M12 3v2.25m6.364.386l-1.591 1.591M21 12h-2.25m-.386 6.364l-1.591-1.591M12 18.75V21m-4.773-4.227l-1.591 1.591M5.25 12H3m4.227-4.773L5.636 5.636M15.75 12a3.75 3.75 0 11-7.5 0 3.75 3.75 0 017.5 0z'],
+    dark: ['M21.752 15.002A9.718 9.718 0 0118 15.75c-5.385 0-9.75-4.365-9.75-9.75 0-1.33.266-2.597.748-3.752A9.753 9.753 0 003 11.25C3 16.635 7.365 21 12.75 21a9.753 9.753 0 009.002-5.998z']
+  };
+
+  function resolveAutoTheme() {
+    if (_registryThemeCache === 'light' || _registryThemeCache === 'dark') {
+      return _registryThemeCache;
+    }
+    if (systemDarkQuery && typeof systemDarkQuery.matches === 'boolean') {
+      return systemDarkQuery.matches ? 'dark' : 'light';
+    }
+    return 'dark';
+  }
+
+  function refreshRegistrySystemTheme() {
+    if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.get_system_theme === 'function') {
+      return Promise.resolve(window.pywebview.api.get_system_theme())
+        .then(function (t) {
+          var norm = String(t || '').trim().toLowerCase();
+          if (norm === 'light' || norm === 'dark') {
+            _registryThemeCache = norm;
+            if (themeMode === 'auto') applyTheme(themeMode, false);
+          }
+          return _registryThemeCache;
+        })
+        .catch(function () { return null; });
+    }
+    return Promise.resolve(null);
+  }
+
+  function syncNativeThemeChrome(pref) {
+    if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.apply_theme_chrome === 'function') {
+      Promise.resolve(window.pywebview.api.apply_theme_chrome(pref)).catch(function () {});
+    }
+  }
+
+  function applyTheme(pref, persist) {
+    var norm = String(pref || 'auto').trim().toLowerCase();
+    if (norm !== 'light' && norm !== 'dark') norm = 'auto';
+    themeMode = norm;
+    resolvedTheme = norm === 'auto' ? resolveAutoTheme() : norm;
+
+    document.documentElement.classList.toggle('dark', resolvedTheme === 'dark');
+    document.documentElement.setAttribute('data-theme', resolvedTheme);
+
+    var sel = qs('setThemeMode');
+    if (sel) sel.value = norm;
+
+    var desc = qs('setThemeDesc');
+    if (desc) {
+      desc.textContent = norm === 'auto'
+        ? ('Matching Windows theme (currently ' + (resolvedTheme === 'dark' ? 'Warm Obsidian Dark' : 'Warm Off-White Light') + ').')
+        : ('Locked to ' + (norm === 'dark' ? 'Warm Obsidian Dark' : 'Warm Off-White Light') + ' mode.');
+    }
+
+    document.querySelectorAll('[data-theme-pick]').forEach(function (btn) {
+      btn.classList.toggle('active', btn.dataset.themePick === norm);
+    });
+
+    var iconWrap = qs('sidebarThemeIcon');
+    if (iconWrap) {
+      iconWrap.replaceChildren(createSvgEl(13, '0 0 24 24', THEME_ICON_PATHS[norm] || THEME_ICON_PATHS.auto, 1.8));
+    }
+    var txtEl = qs('sidebarThemeText');
+    if (txtEl) {
+      txtEl.textContent = norm === 'auto' ? 'Auto' : (norm === 'light' ? 'Light' : 'Dark');
+    }
+
+    syncNativeThemeChrome(norm);
+
+    if (persist) {
+      persistAppearancePatch({ theme_mode: norm });
+    }
+  }
+
+  function cycleTheme() {
+    var order = ['auto', 'light', 'dark'];
+    var next = order[(order.indexOf(themeMode) + 1) % order.length];
+    applyTheme(next, true);
+    showToast(next === 'auto' ? ('Theme: Auto (' + resolvedTheme + ')') : ('Theme: ' + next.charAt(0).toUpperCase() + next.slice(1)));
+  }
+
+  function applyAccent(name, persist) {
+    var norm = String(name || 'mono').trim().toLowerCase();
+    if (['mono', 'terracotta', 'slate', 'sage'].indexOf(norm) === -1) norm = 'mono';
+    accentColor = norm;
+    document.documentElement.setAttribute('data-accent', norm);
+
+    document.querySelectorAll('[data-accent-pick]').forEach(function (btn) {
+      btn.classList.toggle('active', btn.dataset.accentPick === norm);
+    });
+
+    if (persist) {
+      persistAppearancePatch({ accent_color: norm });
+    }
+  }
+
+  function applyPillPosition(pos, persist) {
+    var raw = String(pos || 'top-center').trim().toLowerCase().replace('_', '-');
+    var norm = (raw === 'bottom' || raw === 'bottom-center') ? 'bottom-center' : 'top-center';
+    pillPosition = norm;
+
+    document.querySelectorAll('[data-pill-pos-pick]').forEach(function (btn) {
+      btn.classList.toggle('active', btn.dataset.pillPosPick === norm);
+    });
+
+    if (persist) {
+      persistAppearancePatch({ pill_position: norm }).then(function () {
+        if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.recenter_pill === 'function') {
+          window.pywebview.api.recenter_pill().catch(function () {});
+        }
+      });
+    }
+  }
+
+  function persistAppearancePatch(patch) {
+    return apiFetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch)
+    }).catch(function () {});
+  }
+
+  if (systemDarkQuery && typeof systemDarkQuery.addEventListener === 'function') {
+    systemDarkQuery.addEventListener('change', function (ev) {
+      _registryThemeCache = ev.matches ? 'dark' : 'light';
+      if (themeMode === 'auto') applyTheme('auto', false);
+    });
+  }
+  window.addEventListener('focus', function () {
+    if (themeMode === 'auto') refreshRegistrySystemTheme();
+  });
+
+  // ── Dual-Mode Hybrid HUD State & Navigation ──────────────────
   var VIEW_TITLES = {
     chat: 'Chat',
     memory: 'Memory & Sync',
     procedures: 'Procedures',
     settings: 'Settings'
   };
+  var hudMode = 'workspace';     // 'pill' | 'drawer' | 'workspace'
   var currentView = 'chat';
   var sidebarCollapsed = false;
   var inspectorOpen = false;
-  var compactMode = false;
+  var _liveCallActive = false;
+  var _currentState = 'ASLEEP';
+  var _currentMuted = false;
+  var currentOfflineMode = false;
+  var currentCloudModelMode = 'auto';
+
+  function setHudMode(mode) {
+    var target = String(mode || 'workspace').trim().toLowerCase();
+    if (['pill', 'drawer', 'workspace'].indexOf(target) === -1) target = 'workspace';
+    hudMode = target;
+
+    var root = qs('hudRoot');
+    if (root) root.setAttribute('data-hud-mode', target);
+
+    if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.set_hud_mode === 'function') {
+      Promise.resolve(window.pywebview.api.set_hud_mode(target)).catch(function () {});
+    }
+
+    if (target === 'drawer') {
+      renderDrawerBody();
+      setTimeout(function () {
+        var inp = qs('drawerInput');
+        if (inp) inp.focus();
+      }, 45);
+    } else if (target === 'workspace') {
+      renderChatHistoryList();
+      if (currentView === 'chat') {
+        scrollChatToBottom();
+        setTimeout(function () {
+          var inp = qs('cmdInput');
+          if (inp) inp.focus();
+        }, 45);
+      }
+    }
+  }
 
   function updateShellChrome() {
     var shell = qs('appShell');
-    var narrow = window.innerWidth <= 720 || compactMode;
-    shell.classList.toggle('sidebar-collapsed', sidebarCollapsed);
-    shell.classList.toggle('compact-mode', compactMode);
-
-    qs('expandSidebarBtn').classList.toggle('hidden', !(sidebarCollapsed && !narrow));
-    qs('compactNav').classList.toggle('hidden', !narrow);
-    qs('viewTitle').classList.toggle('hidden', narrow);
-    qs('headerCompactBtn').classList.toggle('hidden', !compactMode);
-    qs('sidebarInspectorBtn').classList.toggle('active', inspectorOpen);
-    qs('headerInspectorBtn').classList.toggle('active', inspectorOpen);
-    qs('sidebarCompactBtn').classList.toggle('active', compactMode);
+    if (shell) shell.classList.toggle('sidebar-collapsed', sidebarCollapsed);
+    var inspBtn = qs('sidebarInspectorBtn');
+    if (inspBtn) inspBtn.classList.toggle('active', inspectorOpen);
   }
 
   function switchView(view) {
@@ -327,11 +537,6 @@
     document.querySelectorAll('.nav-item').forEach(function (el) {
       el.classList.toggle('active', el.dataset.view === view);
     });
-    document.querySelectorAll('.compact-tab').forEach(function (el) {
-      el.classList.toggle('active', el.dataset.view === view);
-    });
-
-    qs('viewTitle').textContent = VIEW_TITLES[view];
 
     if (view === 'procedures') loadProcedures();
     if (view === 'memory') refreshMemoryWorkspace();
@@ -344,7 +549,7 @@
       refreshHardwareMicrophones();
       refreshHardwareCameras();
     }
-    if (view === 'chat') {
+    if (view === 'chat' && hudMode === 'workspace') {
       setTimeout(function () {
         var inp = qs('cmdInput');
         if (inp) inp.focus();
@@ -359,33 +564,18 @@
 
   function toggleInspector(force) {
     inspectorOpen = typeof force === 'boolean' ? force : !inspectorOpen;
-    qs('inspector').classList.toggle('hidden', !inspectorOpen);
+    var insp = qs('inspector');
+    if (insp) insp.classList.toggle('hidden', !inspectorOpen);
     updateShellChrome();
   }
 
-  function toggleCompactMode() {
-    if (window.pywebview && window.pywebview.api && window.pywebview.api.toggle_compact_mode) {
-      window.pywebview.api.toggle_compact_mode().then(function (res) {
-        compactMode = Boolean(res && res.compact);
-        if (compactMode && inspectorOpen) toggleInspector(false);
-        updateShellChrome();
-      }).catch(function () {});
-    } else {
-      compactMode = !compactMode;
-      updateShellChrome();
-    }
-  }
-
   function toggleFullscreen() {
-    if (window.pywebview && window.pywebview.api && window.pywebview.api.toggle_fullscreen) {
+    if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.toggle_fullscreen === 'function') {
       window.pywebview.api.toggle_fullscreen().catch(function () {});
     }
   }
 
-  window.addEventListener('resize', updateShellChrome);
-  updateShellChrome();
-
-  // ── Chat State & Rendering ───────────────────────────────────
+  // ── Chat State & Editorial Turn Rendering ────────────────────
   var chatThread = qs('chatThread');
   var chatScroll = qs('chatScroll');
   var chatEmpty = qs('chatEmpty');
@@ -396,6 +586,9 @@
   var cachedChatSessions = [];
   var _chatHistoryLoaded = false;
   var _chatHistoryRetryTimer = null;
+  var _lastDrawerCard = null;
+  var _inFlightController = null;
+  var _isGenerating = false;
 
   function formatShortChatDate(tsStr) {
     var raw = String(tsStr || '').trim();
@@ -415,16 +608,16 @@
   }
 
   function formatMsgTime(tsStr) {
-    if (!tsStr) return formatTime();
+    if (!tsStr) return formatShortTime();
     var raw = String(tsStr).trim();
     if (raw.length >= 19 && raw.charAt(10) === ' ') {
-      return raw.slice(11, 19);
+      return raw.slice(11, 16);
     }
     return raw.slice(0, 16);
   }
 
   function scrollChatToBottom() {
-    chatScroll.scrollTop = chatScroll.scrollHeight;
+    if (chatScroll) chatScroll.scrollTop = chatScroll.scrollHeight;
   }
 
   function hideEmptyState() {
@@ -449,20 +642,6 @@
     }
   }
 
-  function appendUserMessage(text) {
-    hideEmptyState();
-    activeTurn = null;
-    var wrap = document.createElement('div');
-    wrap.className = 'msg-user-wrap';
-    var bubble = document.createElement('div');
-    bubble.className = 'msg-user';
-    bubble.textContent = text;
-    wrap.appendChild(bubble);
-    chatThread.appendChild(wrap);
-    trimChatNodes();
-    scrollChatToBottom();
-  }
-
   var MODEL_BADGE_LABELS = {
     'gemini-3.5-flash-lite': '3.5 Flash-Lite',
     'gemini-4-hydrogen': '4 Hydrogen',
@@ -482,6 +661,70 @@
     return raw;
   }
 
+  function formatDurationShort(totalMs) {
+    var ms = Number(totalMs || 0);
+    if (ms <= 0) return '';
+    if (ms < 1000) return ms + 'ms';
+    return (ms / 1000).toFixed(2) + 's';
+  }
+
+  function updateStepPillSummary(turn) {
+    if (!turn || !turn.stepGroup || !turn.stepList || !turn.stepSummaryText || !turn.stepIconEl) return;
+    var names = Object.keys(turn.toolRows);
+    if (!names.length) {
+      turn.stepGroup.classList.add('hidden');
+      return;
+    }
+    turn.stepGroup.classList.remove('hidden');
+
+    var running = 0;
+    var errors = 0;
+    var totalMs = 0;
+    names.forEach(function (k) {
+      var r = turn.toolRows[k];
+      if (!r) return;
+      if (r.dataset.status === 'running') running++;
+      if (r.dataset.status === 'error' || r.dataset.status === 'denied') errors++;
+      if (r.dataset.ms) totalMs += Number(r.dataset.ms) || 0;
+    });
+
+    var count = names.length;
+    var stepWord = count === 1 ? 'step' : 'steps';
+    if (running > 0) {
+      turn.stepSummaryText.textContent = 'Running ' + count + ' ' + stepWord + '...';
+      turn.stepIconEl.className = 'step-pill-icon is-running';
+      turn.stepIconEl.replaceChildren(createSvgEl(12, '0 0 24 24', ['M12 6v6l4 2'], 2.2));
+    } else if (errors > 0) {
+      var errTime = totalMs > 0 ? (' · ' + formatDurationShort(totalMs)) : '';
+      turn.stepSummaryText.textContent = 'Ran ' + count + ' ' + stepWord + ' (' + errors + ' issue)' + errTime;
+      turn.stepIconEl.className = 'step-pill-icon is-error';
+      turn.stepIconEl.replaceChildren(createSvgEl(12, '0 0 24 24', ['M12 9v4m0 4h.01'], 2.2));
+    } else {
+      var durTxt = totalMs > 0 ? (' · ' + formatDurationShort(totalMs)) : '';
+      turn.stepSummaryText.textContent = 'Ran ' + count + ' ' + stepWord + durTxt;
+      turn.stepIconEl.className = 'step-pill-icon';
+      turn.stepIconEl.replaceChildren(createSvgEl(12, '0 0 24 24', ['M4.5 12.75l6 6 9-13.5'], 2.4));
+    }
+  }
+
+  function appendUserMessage(text) {
+    hideEmptyState();
+    activeTurn = null;
+    var titleEl = qs('activeChatTitle');
+    if (titleEl && (!activeChatSessionId || titleEl.textContent === 'New Chat')) {
+      titleEl.textContent = String(text || 'New Chat').slice(0, 48);
+    }
+    var wrap = document.createElement('div');
+    wrap.className = 'msg-user-wrap fade-in';
+    var bubble = document.createElement('div');
+    bubble.className = 'msg-user';
+    bubble.textContent = text;
+    wrap.appendChild(bubble);
+    chatThread.appendChild(wrap);
+    trimChatNodes();
+    scrollChatToBottom();
+  }
+
   function ensureAssistantTurn(authorLabel, tsLabel, modelBadge) {
     hideEmptyState();
     var badgeTxt = formatModelBadge(modelBadge);
@@ -496,25 +739,39 @@
       return activeTurn;
     }
 
-    var root = document.createElement('div');
-    root.className = 'msg-assistant';
+    var root = document.createElement('article');
+    root.className = 'msg-assistant fade-in';
 
-    var meta = document.createElement('div');
-    meta.className = 'msg-meta';
-    var authorEl = document.createElement('span');
-    authorEl.className = 'msg-author';
-    authorEl.textContent = authorLabel || 'Jarvis';
-    var modelBadgeEl = document.createElement('span');
-    modelBadgeEl.className = 'msg-model-badge' + (badgeTxt ? '' : ' hidden');
-    modelBadgeEl.textContent = badgeTxt;
-    var timeEl = document.createElement('span');
-    timeEl.textContent = formatMsgTime(tsLabel);
-    meta.appendChild(authorEl);
-    meta.appendChild(modelBadgeEl);
-    meta.appendChild(timeEl);
+    // Collapsible Execution Step Pill (above reply prose)
+    var stepGroup = document.createElement('div');
+    stepGroup.className = 'step-group hidden';
 
-    var toolList = document.createElement('div');
-    toolList.className = 'tool-list hidden';
+    var stepPill = document.createElement('button');
+    stepPill.type = 'button';
+    stepPill.className = 'step-pill';
+
+    var stepIconEl = document.createElement('span');
+    stepIconEl.className = 'step-pill-icon';
+    stepIconEl.appendChild(createSvgEl(12, '0 0 24 24', ['M4.5 12.75l6 6 9-13.5'], 2.4));
+
+    var stepSummaryText = document.createElement('span');
+    stepSummaryText.textContent = 'Ran 0 steps';
+
+    var stepChev = document.createElement('span');
+    stepChev.className = 'step-pill-chev';
+    stepChev.appendChild(createSvgEl(12, '0 0 24 24', ['M19.5 8.25l-7.5 7.5-7.5-7.5'], 2));
+
+    stepPill.appendChild(stepIconEl);
+    stepPill.appendChild(stepSummaryText);
+    stepPill.appendChild(stepChev);
+    stepPill.addEventListener('click', function () {
+      stepGroup.classList.toggle('open');
+    });
+
+    var stepList = document.createElement('div');
+    stepList.className = 'step-details-panel';
+    stepGroup.appendChild(stepPill);
+    stepGroup.appendChild(stepList);
 
     var thinkingEl = document.createElement('div');
     thinkingEl.className = 'msg-thinking hidden';
@@ -522,10 +779,33 @@
     var proseEl = document.createElement('div');
     proseEl.className = 'msg-prose hidden';
 
-    root.appendChild(meta);
-    root.appendChild(toolList);
+    // Subtle footer row: accent dot · author · model badge · timestamp
+    var footer = document.createElement('div');
+    footer.className = 'msg-footer';
+
+    var dot = document.createElement('span');
+    dot.className = 'msg-footer-dot';
+
+    var authorEl = document.createElement('span');
+    authorEl.className = 'msg-author';
+    authorEl.textContent = authorLabel || 'Jarvis';
+
+    var modelBadgeEl = document.createElement('span');
+    modelBadgeEl.className = 'msg-model-badge' + (badgeTxt ? '' : ' hidden');
+    modelBadgeEl.textContent = badgeTxt;
+
+    var timeEl = document.createElement('span');
+    timeEl.textContent = formatMsgTime(tsLabel);
+
+    footer.appendChild(dot);
+    footer.appendChild(authorEl);
+    footer.appendChild(modelBadgeEl);
+    footer.appendChild(timeEl);
+
+    root.appendChild(stepGroup);
     root.appendChild(thinkingEl);
     root.appendChild(proseEl);
+    root.appendChild(footer);
     chatThread.appendChild(root);
     trimChatNodes();
     scrollChatToBottom();
@@ -534,7 +814,11 @@
       root: root,
       authorEl: authorEl,
       modelBadgeEl: modelBadgeEl,
-      toolList: toolList,
+      timeEl: timeEl,
+      stepGroup: stepGroup,
+      stepList: stepList,
+      stepSummaryText: stepSummaryText,
+      stepIconEl: stepIconEl,
       thinkingEl: thinkingEl,
       proseEl: proseEl,
       toolRows: {},
@@ -562,52 +846,72 @@
 
   function addOrUpdateToolRow(toolName, status, durationMs) {
     var turn = ensureAssistantTurn();
-    turn.toolList.classList.remove('hidden');
-
     var row = turn.toolRows[toolName];
     if (!row || (status === 'running' && row.dataset.done === '1')) {
       row = document.createElement('div');
-      row.className = 'tool-row';
-      row.innerHTML =
-        '<button class="tool-summary" type="button">' +
-          '<span class="tool-summary-left">' +
-            '<span class="tool-dot"></span>' +
-            '<span class="tool-name"></span>' +
-          '</span>' +
-          '<span class="tool-timing"></span>' +
-        '</button>' +
-        '<div class="tool-detail"></div>';
-      row.querySelector('.tool-summary').addEventListener('click', function () {
-        row.classList.toggle('open');
-      });
-      turn.toolList.appendChild(row);
+      row.className = 'step-detail-row';
+
+      var left = document.createElement('span');
+      left.className = 'step-detail-left';
+
+      var dot = document.createElement('span');
+      dot.className = 'tool-dot';
+
+      var nameEl = document.createElement('span');
+      nameEl.className = 'step-detail-name';
+
+      var msEl = document.createElement('span');
+      msEl.className = 'step-detail-ms';
+
+      left.appendChild(dot);
+      left.appendChild(nameEl);
+      row.appendChild(left);
+      row.appendChild(msEl);
+      turn.stepList.appendChild(row);
       turn.toolRows[toolName] = row;
     }
 
-    var dot = row.querySelector('.tool-dot');
-    var nameEl = row.querySelector('.tool-name');
-    var timingEl = row.querySelector('.tool-timing');
-    var detailEl = row.querySelector('.tool-detail');
+    var dotEl = row.querySelector('.tool-dot');
+    var nameNode = row.querySelector('.step-detail-name');
+    var timingEl = row.querySelector('.step-detail-ms');
 
-    nameEl.textContent = toolName;
-    dot.className = 'tool-dot ' + (status === 'running' ? 'running' : ((status === 'error' || status === 'denied') ? 'error' : 'ok'));
+    nameNode.textContent = toolName;
+    row.dataset.status = status;
+    dotEl.className = 'tool-dot ' + (status === 'running' ? 'running' : ((status === 'error' || status === 'denied') ? 'error' : 'ok'));
 
     if (status === 'running') {
       row.dataset.done = '0';
+      row.dataset.ms = '0';
       timingEl.textContent = 'running';
-      detailEl.textContent = 'Executing ' + toolName + '...';
     } else {
       row.dataset.done = '1';
-      var msTxt = durationMs != null ? durationMs + 'ms' : 'done';
-      timingEl.textContent = status === 'denied' ? 'denied' : msTxt;
-      var statusText = status === 'denied' ? 'Denied by user policy' : (status === 'error' ? 'Failed' : 'Completed');
-      detailEl.textContent = statusText + ' (' + msTxt + ')';
+      row.dataset.ms = String(durationMs != null ? durationMs : 0);
+      timingEl.textContent = status === 'denied'
+        ? 'denied'
+        : (status === 'error' ? 'failed' : (durationMs != null ? durationMs + 'ms' : 'done'));
+    }
+
+    updateStepPillSummary(turn);
+    if (_lastDrawerCard && _lastDrawerCard.steps) {
+      var found = _lastDrawerCard.steps.filter(function (s) { return s.name === toolName; })[0];
+      if (found) {
+        found.status = status;
+        found.ms = durationMs;
+      } else {
+        _lastDrawerCard.steps.push({ name: toolName, status: status, ms: durationMs });
+      }
+      if (hudMode === 'drawer') renderDrawerBody();
     }
     scrollChatToBottom();
   }
 
   function finalizeAssistantTurn(authorLabel, text, isError, tsLabel, modelBadge) {
     var turn = ensureAssistantTurn(authorLabel, tsLabel, modelBadge);
+    var stepsSnapshot = Object.keys(turn.toolRows).map(function (k) {
+      var r = turn.toolRows[k];
+      return { name: k, status: r.dataset.status || 'ok', ms: Number(r.dataset.ms || 0) || null };
+    });
+
     turn.thinkingEl.classList.add('hidden');
     turn.proseEl.classList.remove('hidden');
     if (isError) {
@@ -618,9 +922,24 @@
     } else {
       turn.proseEl.innerHTML = renderMarkdown(text);
     }
+    if (tsLabel && turn.timeEl) {
+      turn.timeEl.textContent = formatMsgTime(tsLabel);
+    }
     turn.finalized = true;
     activeTurn = null;
+    setGenerating(false);
     scrollChatToBottom();
+
+    _lastDrawerCard = {
+      type: isError ? 'error' : 'reply',
+      badge: formatModelBadge(modelBadge) || authorLabel || 'Jarvis',
+      time: formatMsgTime(tsLabel),
+      text: String(text || ''),
+      steps: stepsSnapshot
+    };
+    if (hudMode === 'drawer') {
+      renderDrawerBody();
+    }
   }
 
   function clearChatView() {
@@ -629,6 +948,8 @@
     }
     chatThread.appendChild(chatEmpty);
     chatEmpty.classList.remove('hidden');
+    var titleEl = qs('activeChatTitle');
+    if (titleEl) titleEl.textContent = 'New Chat';
     activeTurn = null;
     pendingEchoQueue = [];
   }
@@ -637,6 +958,9 @@
   function renderChatHistoryList() {
     var listEl = qs('chatHistoryList');
     if (!listEl) return;
+    var badgeEl = qs('chatCountBadge');
+    if (badgeEl) badgeEl.textContent = String(cachedChatSessions.length);
+
     var searchEl = qs('chatHistorySearch');
     var q = (searchEl ? searchEl.value : '').trim().toLowerCase();
     var items = cachedChatSessions.filter(function (s) {
@@ -682,22 +1006,7 @@
       delBtn.className = 'history-del-btn';
       delBtn.title = 'Delete chat';
       delBtn.setAttribute('aria-label', 'Delete chat');
-      var svgNs = 'http://www.w3.org/2000/svg';
-      var svg = document.createElementNS(svgNs, 'svg');
-      svg.setAttribute('width', '13');
-      svg.setAttribute('height', '13');
-      svg.setAttribute('viewBox', '0 0 24 24');
-      svg.setAttribute('fill', 'none');
-      svg.setAttribute('stroke', 'currentColor');
-      svg.setAttribute('stroke-width', '1.9');
-      svg.setAttribute('stroke-linecap', 'round');
-      svg.setAttribute('stroke-linejoin', 'round');
-      ['M3 6h18', 'M19 6l-1 14H6L5 6', 'M10 11v6', 'M14 11v6', 'M9 6V4h6v2'].forEach(function (d) {
-        var pathEl = document.createElementNS(svgNs, 'path');
-        pathEl.setAttribute('d', d);
-        svg.appendChild(pathEl);
-      });
-      delBtn.appendChild(svg);
+      delBtn.appendChild(createSvgEl(13, '0 0 24 24', ['M3 6h18', 'M19 6l-1 14H6L5 6', 'M10 11v6', 'M14 11v6', 'M9 6V4h6v2'], 1.9));
       delBtn.addEventListener('click', function (ev) {
         ev.stopPropagation();
         deleteChatSessionById(sess.id);
@@ -710,10 +1019,32 @@
   }
 
   function startNewChat() {
-    activeChatSessionId = null;
     clearChatView();
-    renderChatHistoryList();
     switchView('chat');
+    return apiFetch('/api/chats', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: currentOfflineMode ? 'local' : 'cloud',
+        activate: true
+      })
+    })
+      .then(function (r) {
+        return r && r.ok ? r.json() : null;
+      })
+      .then(function (res) {
+        if (res && res.ok && res.id) {
+          activeChatSessionId = String(res.id);
+        } else {
+          activeChatSessionId = null;
+        }
+        renderChatHistoryList();
+        loadChatSessions({ autoSelectLatest: false });
+      })
+      .catch(function () {
+        activeChatSessionId = null;
+        renderChatHistoryList();
+      });
   }
 
   function selectChatSession(sessionId) {
@@ -729,14 +1060,18 @@
       .then(function (data) {
         if (!data || !data.ok) return;
         activeChatSessionId = String(data.id || sid);
+        apiFetch('/api/chats/' + encodeURIComponent(activeChatSessionId) + '/activate', { method: 'POST' })
+          .catch(function () {});
         clearChatView();
+        var titleEl = qs('activeChatTitle');
+        if (titleEl) titleEl.textContent = String(data.title || 'Chat');
         var msgs = Array.isArray(data.messages) ? data.messages : [];
         var author = String(data.mode || '').toLowerCase() === 'local' ? 'Local · Qwen' : 'Jarvis';
         msgs.forEach(function (m) {
           if (m.role === 'user') {
             appendUserMessage(String(m.content || ''));
           } else {
-            finalizeAssistantTurn(author, String(m.content || ''), false, m.timestamp || '');
+            finalizeAssistantTurn(author, String(m.content || ''), false, m.timestamp || '', m.model_used || '');
           }
         });
         renderChatHistoryList();
@@ -758,6 +1093,7 @@
         if (activeChatSessionId === sid) {
           activeChatSessionId = null;
           clearChatView();
+          loadChatSessions({ autoSelectLatest: false });
         }
         renderChatHistoryList();
       })
@@ -780,6 +1116,9 @@
       .then(function (data) {
         _chatHistoryLoaded = true;
         cachedChatSessions = (data && Array.isArray(data.sessions)) ? data.sessions : [];
+        if (!activeChatSessionId && data && data.active_session_id) {
+          activeChatSessionId = String(data.active_session_id);
+        }
         renderChatHistoryList();
         if (autoSelect && !activeChatSessionId && cachedChatSessions.length > 0) {
           return selectChatSession(cachedChatSessions[0].id);
@@ -794,11 +1133,273 @@
       });
   }
 
+  // ── Quick Drawer Slash Launcher & Output Card ────────────────
+  var SLASH_COMMANDS = [
+    { cmd: '/voice', title: 'Toggle Live Voice', desc: 'Start or stop full-duplex Gemini 4 Live session', tag: 'Voice' },
+    { cmd: '/proc', title: 'Procedures', desc: 'Open saved Tier-0 local workflows', tag: 'Workspace' },
+    { cmd: '/memory', title: 'Memory & Sync', desc: 'Inspect local DB and cross-AI sync bridge', tag: 'Workspace' },
+    { cmd: '/settings', title: 'Settings', desc: 'Configure theme, accent, API keys & routing', tag: 'Workspace' }
+  ];
+  var _slashSelectedIdx = 0;
+
+  function runSlashCommand(cmd) {
+    var norm = String(cmd || '').trim().toLowerCase().split(' ')[0];
+    var inp = qs('drawerInput');
+    if (inp) inp.value = '';
+    if (norm === '/voice') {
+      action('wake_or_sleep');
+      _lastDrawerCard = {
+        type: 'reply',
+        badge: 'Voice',
+        time: formatShortTime(),
+        text: _liveCallActive ? 'Ending Live Voice session...' : 'Starting Live Voice session...',
+        steps: []
+      };
+      renderDrawerBody();
+      return true;
+    }
+    if (norm === '/proc' || norm === '/procedures') {
+      setHudMode('workspace');
+      switchView('procedures');
+      return true;
+    }
+    if (norm === '/memory') {
+      setHudMode('workspace');
+      switchView('memory');
+      return true;
+    }
+    if (norm === '/settings') {
+      setHudMode('workspace');
+      switchView('settings');
+      return true;
+    }
+    return false;
+  }
+
+  function renderDrawerApprovalCard(container, req) {
+    var isHighRisk = String(req.tier || '').toUpperCase() === 'HIGH_RISK';
+    var card = document.createElement('div');
+    card.className = 'approval-card ' + (isHighRisk ? 'tier-high-risk' : 'tier-confirm') + ' fade-in';
+
+    var head = document.createElement('div');
+    head.className = 'approval-head';
+    var hLeft = document.createElement('div');
+    hLeft.className = 'approval-head-left';
+    var badge = document.createElement('span');
+    badge.className = 'approval-badge ' + (isHighRisk ? 'high-risk' : 'confirm');
+    badge.textContent = isHighRisk ? 'HIGH_RISK' : 'CONFIRM';
+    var toolEl = document.createElement('span');
+    toolEl.className = 'approval-tool';
+    toolEl.textContent = String(req.tool_name || 'unknown');
+    hLeft.appendChild(badge);
+    hLeft.appendChild(toolEl);
+
+    var hRight = document.createElement('div');
+    hRight.className = 'approval-head-right';
+    var timerEl = document.createElement('span');
+    timerEl.className = 'approval-timer';
+    timerEl.id = 'drawerApprovalTimer';
+    timerEl.textContent = qs('approvalTimerText') ? qs('approvalTimerText').textContent : '';
+    hRight.appendChild(timerEl);
+
+    head.appendChild(hLeft);
+    head.appendChild(hRight);
+
+    var qEl = document.createElement('div');
+    qEl.className = 'approval-question';
+    qEl.textContent = String(req.question || '');
+
+    var argsEl = document.createElement('pre');
+    argsEl.className = 'approval-args';
+    argsEl.textContent = String(req.raw_args || '{}');
+
+    var track = document.createElement('div');
+    track.className = 'approval-countdown-track';
+    var fill = document.createElement('div');
+    fill.className = 'approval-countdown-fill';
+    fill.id = 'drawerApprovalBar';
+    track.appendChild(fill);
+
+    var actions = document.createElement('div');
+    actions.className = 'approval-actions';
+    var denyBtn = document.createElement('button');
+    denyBtn.type = 'button';
+    denyBtn.className = 'approval-btn-deny';
+    denyBtn.textContent = 'Deny';
+    denyBtn.addEventListener('click', function () {
+      submitApprovalDecision(false, 'user_denied');
+    });
+    var approveBtn = document.createElement('button');
+    approveBtn.type = 'button';
+    approveBtn.className = 'approval-btn-approve';
+    approveBtn.textContent = 'Approve';
+    approveBtn.addEventListener('click', function () {
+      submitApprovalDecision(true, 'user_approved');
+    });
+    actions.appendChild(denyBtn);
+    actions.appendChild(approveBtn);
+
+    card.appendChild(head);
+    card.appendChild(qEl);
+    card.appendChild(argsEl);
+    card.appendChild(track);
+    card.appendChild(actions);
+    container.appendChild(card);
+  }
+
+  function renderDrawerBody() {
+    var body = qs('drawerBody');
+    var inp = qs('drawerInput');
+    if (!body) return;
+    body.replaceChildren();
+
+    // Active PermissionBroker card takes top priority in Quick Drawer
+    if (_activeApproval) {
+      renderDrawerApprovalCard(body, _activeApproval);
+      return;
+    }
+
+    var rawVal = inp ? inp.value.trim() : '';
+    var q = rawVal.toLowerCase();
+    var showSlash = !rawVal || q.indexOf('/') === 0;
+    if (showSlash && (!_lastDrawerCard || q.indexOf('/') === 0)) {
+      var filter = q.indexOf('/') === 0 ? q : '';
+      var matches = SLASH_COMMANDS.filter(function (c) {
+        return !filter || c.cmd.indexOf(filter) !== -1 || c.title.toLowerCase().indexOf(filter.slice(1)) !== -1;
+      });
+      if (_slashSelectedIdx >= matches.length) _slashSelectedIdx = 0;
+
+      var lbl = document.createElement('div');
+      lbl.className = 'drawer-section-label';
+      lbl.textContent = 'Quick actions';
+      body.appendChild(lbl);
+
+      if (!matches.length) {
+        var none = document.createElement('div');
+        none.className = 'history-empty';
+        none.textContent = 'No matching command.';
+        body.appendChild(none);
+        return;
+      }
+
+      matches.forEach(function (item, idx) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'slash-item' + (idx === _slashSelectedIdx ? ' selected' : '');
+
+        var left = document.createElement('div');
+        left.className = 'slash-left';
+
+        var cmdPill = document.createElement('span');
+        cmdPill.className = 'slash-cmd';
+        cmdPill.textContent = item.cmd;
+
+        var meta = document.createElement('div');
+        meta.className = 'slash-meta';
+        var title = document.createElement('div');
+        title.className = 'slash-title';
+        title.textContent = item.title;
+        var desc = document.createElement('div');
+        desc.className = 'slash-desc';
+        desc.textContent = item.desc;
+        meta.appendChild(title);
+        meta.appendChild(desc);
+
+        left.appendChild(cmdPill);
+        left.appendChild(meta);
+
+        var tag = document.createElement('span');
+        tag.className = 'slash-tag';
+        tag.textContent = item.tag;
+
+        btn.appendChild(left);
+        btn.appendChild(tag);
+        btn.addEventListener('click', function () {
+          runSlashCommand(item.cmd);
+        });
+        body.appendChild(btn);
+      });
+      return;
+    }
+
+    if (_lastDrawerCard) {
+      var card = document.createElement('div');
+      card.className = 'drawer-card fade-in';
+
+      var head = document.createElement('div');
+      head.className = 'drawer-card-head';
+      var badge = document.createElement('span');
+      badge.className = 'drawer-badge';
+      badge.textContent = String(_lastDrawerCard.badge || 'Jarvis');
+      var timeEl = document.createElement('span');
+      timeEl.className = 'drawer-card-time';
+      timeEl.textContent = String(_lastDrawerCard.time || '');
+      head.appendChild(badge);
+      head.appendChild(timeEl);
+      card.appendChild(head);
+
+      if (Array.isArray(_lastDrawerCard.steps) && _lastDrawerCard.steps.length) {
+        var stepGrp = document.createElement('div');
+        stepGrp.className = 'step-group';
+        var sBtn = document.createElement('button');
+        sBtn.type = 'button';
+        sBtn.className = 'step-pill';
+        var sIcon = document.createElement('span');
+        sIcon.className = 'step-pill-icon';
+        sIcon.appendChild(createSvgEl(11, '0 0 24 24', ['M4.5 12.75l6 6 9-13.5'], 2.4));
+        var totMs = 0;
+        _lastDrawerCard.steps.forEach(function (st) { totMs += Number(st.ms || 0); });
+        var sTxt = document.createElement('span');
+        var sw = _lastDrawerCard.steps.length === 1 ? 'step' : 'steps';
+        sTxt.textContent = 'Ran ' + _lastDrawerCard.steps.length + ' ' + sw + (totMs ? (' · ' + formatDurationShort(totMs)) : '');
+        var sChev = document.createElement('span');
+        sChev.className = 'step-pill-chev';
+        sChev.appendChild(createSvgEl(11, '0 0 24 24', ['M19.5 8.25l-7.5 7.5-7.5-7.5'], 2));
+        sBtn.appendChild(sIcon);
+        sBtn.appendChild(sTxt);
+        sBtn.appendChild(sChev);
+        sBtn.addEventListener('click', function () {
+          stepGrp.classList.toggle('open');
+        });
+        var sPanel = document.createElement('div');
+        sPanel.className = 'step-details-panel';
+        _lastDrawerCard.steps.forEach(function (st) {
+          var row = document.createElement('div');
+          row.className = 'step-detail-row';
+          var nm = document.createElement('span');
+          nm.className = 'step-detail-name';
+          nm.textContent = String(st.name || '');
+          var ms = document.createElement('span');
+          ms.className = 'step-detail-ms';
+          ms.textContent = st.ms != null ? (st.ms + 'ms') : String(st.status || 'done');
+          row.appendChild(nm);
+          row.appendChild(ms);
+          sPanel.appendChild(row);
+        });
+        stepGrp.appendChild(sBtn);
+        stepGrp.appendChild(sPanel);
+        card.appendChild(stepGrp);
+      }
+
+      var content = document.createElement('div');
+      if (_lastDrawerCard.type === 'error') {
+        content.className = 'msg-error';
+        content.textContent = String(_lastDrawerCard.text || '');
+      } else {
+        content.className = 'msg-prose';
+        content.innerHTML = renderMarkdown(_lastDrawerCard.text || '');
+      }
+      card.appendChild(content);
+      body.appendChild(card);
+    }
+  }
+
   // ── Inspector Debug Stream ───────────────────────────────────
   var streamEl = qs('stream');
   var STREAM_MAX = 150;
 
   function addLogLine(src, text, ms) {
+    if (!streamEl) return;
     var wrap = document.createElement('div');
     wrap.className = 'stream-line';
 
@@ -898,54 +1499,139 @@
   }
 
   // ── State & Telemetry ────────────────────────────────────────
-  var STATE_DOT = {
-    SETUP_REQUIRED: '#F59E0B',
-    ASLEEP: '#5A616E',
-    LISTENING: '#34D399',
-    CONNECTING: '#F59E0B',
-    THINKING: '#F59E0B',
-    EXECUTING: '#5E6AD2',
-    SPEAKING: '#A78BFA',
-    MUTED: '#F87171'
-  };
-
   var STATE_LABEL = {
     SETUP_REQUIRED: 'Setup required',
-    ASLEEP: 'Standby',
+    ASLEEP: 'Ready',
     LISTENING: 'Listening',
     CONNECTING: 'Connecting',
     THINKING: 'Thinking',
-    EXECUTING: 'Executing',
+    EXECUTING: 'Running',
     SPEAKING: 'Speaking',
     MUTED: 'Muted'
   };
 
-  var currentOfflineMode = false;
+  function getStatusDotColor(effective) {
+    if (effective === 'LISTENING' || effective === 'CONNECTING' || effective === 'THINKING' || effective === 'EXECUTING' || effective === 'SPEAKING') {
+      return 'var(--accent)';
+    }
+    if (effective === 'MUTED') return 'var(--status-red-dot)';
+    if (effective === 'SETUP_REQUIRED') return 'var(--status-amber-dot)';
+    return 'var(--text-muted)';
+  }
 
-  function applyState(state, muted, offlineMode, activeBrain) {
+  function applyState(state, muted, offlineMode, activeBrain, liveActive) {
     var s = (state || 'ASLEEP').toUpperCase();
-    var effective = muted ? 'MUTED' : s;
+    var isMuted = Boolean(muted);
+    var effective = isMuted ? 'MUTED' : s;
+    _currentState = s;
+    _currentMuted = isMuted;
 
-    qs('statusDot').style.background = STATE_DOT[effective] || STATE_DOT.ASLEEP;
-    qs('stateLabel').textContent = STATE_LABEL[effective] || effective;
+    if (typeof liveActive === 'boolean') {
+      _liveCallActive = liveActive;
+    } else if (s === 'ASLEEP' || s === 'SETUP_REQUIRED') {
+      _liveCallActive = false;
+    } else if (s === 'LISTENING' || s === 'CONNECTING' || s === 'SPEAKING') {
+      _liveCallActive = !Boolean(offlineMode);
+    }
 
+    var label = STATE_LABEL[effective] || effective;
+    var sDot = qs('statusDot');
+    if (sDot) sDot.style.background = getStatusDotColor(effective);
+    var sLbl = qs('stateLabel');
+    if (sLbl) sLbl.textContent = label;
+
+    // Pill Status & Trigger
+    var pBadge = qs('pillStatusBadge');
+    var pTxt = qs('pillStatusText');
+    var pTrigTxt = qs('pillTriggerText');
+    var pVoiceBtn = qs('pillVoiceBtn');
+    var dTopStatus = qs('drawerTopStatus');
+
+    if (pTxt) pTxt.textContent = label;
+    if (dTopStatus) dTopStatus.textContent = label;
+    if (pBadge) {
+      pBadge.className = 'pill-status-badge';
+      if (_activeApproval) {
+        pBadge.classList.add('is-amber');
+        if (pTxt) pTxt.textContent = 'Approval';
+      } else if (isMuted) {
+        pBadge.classList.add('is-red');
+      } else if (s === 'LISTENING' || s === 'CONNECTING' || s === 'SPEAKING' || s === 'THINKING' || s === 'EXECUTING') {
+        pBadge.classList.add('is-accent');
+      } else if (s === 'SETUP_REQUIRED') {
+        pBadge.classList.add('is-amber');
+      }
+    }
+    if (pTrigTxt) {
+      if (_activeApproval) {
+        pTrigTxt.textContent = 'Review action...';
+        pTrigTxt.classList.remove('is-idle');
+      } else if (s === 'LISTENING' || s === 'CONNECTING') {
+        pTrigTxt.textContent = 'Listening...';
+        pTrigTxt.classList.remove('is-idle');
+      } else if (s === 'SPEAKING') {
+        pTrigTxt.textContent = 'Speaking...';
+        pTrigTxt.classList.remove('is-idle');
+      } else if (s === 'THINKING' || s === 'EXECUTING') {
+        pTrigTxt.textContent = 'Working...';
+        pTrigTxt.classList.remove('is-idle');
+      } else {
+        pTrigTxt.textContent = 'Ask Jarvis...';
+        pTrigTxt.classList.add('is-idle');
+      }
+    }
+    if (pVoiceBtn) {
+      pVoiceBtn.classList.toggle('is-active', s === 'LISTENING' || s === 'CONNECTING' || s === 'SPEAKING');
+    }
+    var dMicBtn = qs('drawerMicBtn');
+    if (dMicBtn) {
+      dMicBtn.classList.toggle('is-active', s === 'LISTENING' || s === 'CONNECTING' || s === 'SPEAKING');
+    }
+
+    // Brain mode switch & Drawer tag
     var isLocal = Boolean(offlineMode) || activeBrain === 'local' || activeBrain === 'Local Ollama';
     currentOfflineMode = isLocal;
-    qs('brainCloudBtn').classList.toggle('active', !isLocal);
-    qs('brainLocalBtn').classList.toggle('active', isLocal);
+    var cBtn = qs('brainCloudBtn');
+    var lBtn = qs('brainLocalBtn');
+    if (cBtn) cBtn.classList.toggle('active', !isLocal);
+    if (lBtn) lBtn.classList.toggle('active', isLocal);
 
+    var hSel = qs('headerModelSelect');
+    if (hSel) {
+      hSel.disabled = isLocal;
+      hSel.value = currentCloudModelMode;
+    }
+
+    var modeMap = { auto: 'Auto', fast: '3.5 Flash-Lite', balanced: '4 Hydrogen', deep: '4 Carbon' };
+    var tag = qs('drawerEngineTag');
+    if (tag) {
+      tag.textContent = isLocal ? 'Local · Qwen' : ('Cloud · ' + (modeMap[currentCloudModelMode] || 'Auto'));
+    }
+
+    // Live Voice Banner
+    var liveBanner = qs('wsLiveBanner');
+    if (liveBanner) liveBanner.classList.toggle('hidden', !_liveCallActive || isLocal);
+
+    var liveMuteBtn = qs('liveBannerMuteBtn');
+    if (liveMuteBtn) liveMuteBtn.textContent = isMuted ? 'Unmute' : 'Mute';
+
+    // Composer controls
     var wakeBtn = qs('dockSleep');
-    wakeBtn.classList.toggle('active-sleep', s === 'LISTENING' || s === 'CONNECTING');
-    qs('wakeBtnLabel').textContent = s === 'LISTENING' ? 'Listening' : 'Listen';
+    if (wakeBtn) wakeBtn.classList.toggle('active-sleep', s === 'LISTENING' || s === 'CONNECTING');
+    var wakeLbl = qs('wakeBtnLabel');
+    if (wakeLbl) wakeLbl.textContent = s === 'LISTENING' ? 'Listening' : 'Live Voice';
 
-    var stopBtn = qs('dockStopSpeak');
+    var stopSpeakBtn = qs('dockStopSpeak');
     var isSpeaking = s === 'SPEAKING';
-    stopBtn.classList.toggle('hidden', !isSpeaking);
-    stopBtn.classList.toggle('active-speak', isSpeaking);
+    if (stopSpeakBtn) {
+      stopSpeakBtn.classList.toggle('hidden', !isSpeaking);
+      stopSpeakBtn.classList.toggle('active-speak', isSpeaking);
+    }
 
     var muteBtn = qs('dockMute');
-    muteBtn.classList.toggle('active-mute', Boolean(muted));
-    qs('muteBtnLabel').textContent = muted ? 'Muted' : 'Mute';
+    if (muteBtn) muteBtn.classList.toggle('active-mute', isMuted);
+    var muteLbl = qs('muteBtnLabel');
+    if (muteLbl) muteLbl.textContent = isMuted ? 'Muted' : 'Mute';
   }
 
   function applyTelemetry(d) {
@@ -957,7 +1643,7 @@
     qs('cpuVal').textContent = cpu.toFixed(0) + '%';
     var cpuBar = qs('cpuBar');
     cpuBar.style.width = clamp(cpu, 0, 100) + '%';
-    cpuBar.style.background = cpu > 80 ? '#F87171' : cpu > 60 ? '#F59E0B' : '#8B929E';
+    cpuBar.style.background = cpu > 80 ? 'var(--status-red-dot)' : cpu > 60 ? 'var(--status-amber-dot)' : 'var(--text-secondary)';
 
     var ramUsed = Number(hw.ram_used_gb || 0);
     var ramTot = Number(hw.ram_total_gb || 0);
@@ -966,7 +1652,7 @@
     qs('ramSub').textContent = ramUsed.toFixed(1) + ' / ' + ramTot.toFixed(1) + ' GB';
     var ramBar = qs('ramBar');
     ramBar.style.width = clamp(ramPct, 0, 100) + '%';
-    ramBar.style.background = ramPct > 85 ? '#F87171' : ramPct > 70 ? '#F59E0B' : '#8B929E';
+    ramBar.style.background = ramPct > 85 ? 'var(--status-red-dot)' : ramPct > 70 ? 'var(--status-amber-dot)' : 'var(--text-secondary)';
 
     if (hw.gpu) {
       var gpuUtil = Number(hw.gpu.utilization_pct || 0);
@@ -985,13 +1671,13 @@
       qs('gpuSub').textContent = hw.gpu.temp_c != null ? hw.gpu.temp_c + ' °C' : '—';
       var gpuBar = qs('gpuBar');
       gpuBar.style.width = clamp(gpuUtil, 0, 100) + '%';
-      gpuBar.style.background = gpuUtil > 80 ? '#F87171' : gpuUtil > 60 ? '#F59E0B' : '#8B929E';
+      gpuBar.style.background = gpuUtil > 80 ? 'var(--status-red-dot)' : gpuUtil > 60 ? 'var(--status-amber-dot)' : 'var(--text-secondary)';
 
       qs('vramVal').textContent = vUsed.toFixed(2) + ' GB';
       qs('vramSub').textContent = vUsed.toFixed(2) + ' / ' + vTot.toFixed(1) + ' GB';
       var vBar = qs('vramBar');
       vBar.style.width = clamp(vPct, 0, 100) + '%';
-      vBar.style.background = vPct > 85 ? '#F87171' : vPct > 70 ? '#F59E0B' : '#8B929E';
+      vBar.style.background = vPct > 85 ? 'var(--status-red-dot)' : vPct > 70 ? 'var(--status-amber-dot)' : 'var(--text-secondary)';
     } else {
       qs('gpuCell').classList.add('hidden');
       qs('vramCell').classList.add('hidden');
@@ -1010,7 +1696,7 @@
         : 'On Battery';
       var bBar = qs('battBar');
       bBar.style.width = clamp(bp, 0, 100) + '%';
-      bBar.style.background = bp < 20 && !hw.battery.plugged ? '#F87171' : '#8B929E';
+      bBar.style.background = bp < 20 && !hw.battery.plugged ? 'var(--status-red-dot)' : 'var(--text-secondary)';
     } else {
       qs('battVal').textContent = 'AC';
       qs('battSub').textContent = 'Plugged in';
@@ -1020,6 +1706,7 @@
     var active = 0;
     function modSet(id, on, label) {
       var el = qs(id);
+      if (!el) return;
       el.textContent = label || (on ? 'Active' : 'Off');
       el.className = 'mod-val ' + (on ? 'on' : 'off');
       if (on) active++;
@@ -1042,8 +1729,7 @@
     var gActive = Boolean(j.gestures_active);
     var gmRaw = String(j.gesture_mode || 'desktop').toLowerCase();
     var gmLbl = gmRaw === 'media' ? 'Media' : (gmRaw === 'cad' ? 'CAD' : 'Desktop');
-    var gestTxt = gActive ? ('Active · ' + gmLbl) : 'Off';
-    qs('mGestures').textContent = gestTxt;
+    qs('mGestures').textContent = gActive ? ('Active · ' + gmLbl) : 'Off';
     qs('mGestures').className = 'mod-val ' + (gActive ? 'on' : 'off');
     var mPill = qs('mGestureModePill');
     if (mPill) {
@@ -1054,8 +1740,7 @@
     if (gActive) active++;
 
     qs('modCount').textContent = String(active);
-
-    applyState(j.state, j.muted, j.offline_mode, j.active_brain);
+    applyState(j.state, j.muted, j.offline_mode, j.active_brain, typeof j.live_active === 'boolean' ? j.live_active : undefined);
   }
 
   function toggleModules() {
@@ -1072,7 +1757,102 @@
     c.classList.toggle('open', !collapsed);
   }
 
-  // ── Actions & Command Sending ────────────────────────────────
+  // ── Reactive 4-Bar Pill Equalizer & 14-Bar Live Waveform ─────
+  var _animTime = 0;
+
+  function getCssVar(name) {
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  }
+
+  function setupCanvasHiDPI(canvas) {
+    if (!canvas) return null;
+    var rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    var tw = Math.round(rect.width * dpr);
+    var th = Math.round(rect.height * dpr);
+    if (canvas.width !== tw || canvas.height !== th) {
+      canvas.width = tw;
+      canvas.height = th;
+    }
+    var ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { ctx: ctx, w: rect.width, h: rect.height };
+  }
+
+  function drawRoundedBar(ctx, x, y, w, h, r) {
+    if (typeof ctx.roundRect === 'function') {
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, r);
+      ctx.fill();
+    } else {
+      ctx.fillRect(x, y, w, h);
+    }
+  }
+
+  function renderVisualizers() {
+    _animTime += 0.045;
+    var accent = getCssVar('--accent') || '#1C1B19';
+    var primary = getCssVar('--text-primary') || '#ECEAE4';
+
+    var barColor = primary;
+    if (_activeApproval) barColor = getCssVar('--status-amber-dot') || '#D9A04A';
+    else if (_currentMuted) barColor = getCssVar('--status-red-dot') || '#D96B63';
+    else if (_currentState === 'LISTENING' || _currentState === 'CONNECTING' || _currentState === 'SPEAKING' || _currentState === 'THINKING' || _currentState === 'EXECUTING') {
+      barColor = accent;
+    }
+
+    if (hudMode === 'pill') {
+      var pillMeta = setupCanvasHiDPI(qs('pillVisualizer'));
+      if (pillMeta) {
+        var ctx = pillMeta.ctx;
+        var w = pillMeta.w;
+        var h = pillMeta.h;
+        ctx.clearRect(0, 0, w, h);
+
+        var bars = 4;
+        var barW = 2.6;
+        var gap = 2.8;
+        var totalW = bars * barW + (bars - 1) * gap;
+        var startX = (w - totalW) / 2;
+
+        var activeVoice = _currentState === 'LISTENING' || _currentState === 'SPEAKING' || _currentState === 'CONNECTING';
+        var energy = activeVoice ? 1.0 : ((_currentState === 'THINKING' || _currentState === 'EXECUTING') ? 0.65 : 0.22);
+        var speed = activeVoice ? 3.2 : 1.15;
+
+        ctx.fillStyle = barColor;
+        for (var i = 0; i < bars; i++) {
+          var centerWeight = (i === 1 || i === 2) ? 1.0 : 0.78;
+          var wave = Math.sin(_animTime * speed + i * 1.15) * 0.5 + 0.5;
+          var barH = Math.max(4, (4.5 + wave * 12.5 * energy) * centerWeight);
+          drawRoundedBar(ctx, startX + i * (barW + gap), (h - barH) / 2, barW, barH, 2);
+        }
+      }
+    }
+
+    if (_liveCallActive && hudMode === 'workspace' && currentView === 'chat') {
+      var liveMeta = setupCanvasHiDPI(qs('wsLiveCanvas'));
+      if (liveMeta) {
+        var lCtx = liveMeta.ctx;
+        var lw = liveMeta.w;
+        var lh = liveMeta.h;
+        lCtx.clearRect(0, 0, lw, lh);
+        var count = 14;
+        var bw = 2.6;
+        var step = lw / count;
+        lCtx.fillStyle = accent;
+        for (var j = 0; j < count; j++) {
+          var amp = Math.sin(_animTime * 3.1 + j * 0.72) * Math.cos(_animTime * 1.3 - j * 0.3);
+          var bh = Math.max(4, Math.abs(amp) * (lh - 4));
+          drawRoundedBar(lCtx, j * step + 2, (lh - bh) / 2, bw, bh, 2);
+        }
+      }
+    }
+
+    window.requestAnimationFrame(renderVisualizers);
+  }
+
+  // ── Actions, Command Sending & AbortController Stop ──────────
   function action(act) {
     return apiFetch('/api/hud/action', {
       method: 'POST',
@@ -1088,43 +1868,98 @@
     }
   }
 
+  function setGenerating(active) {
+    _isGenerating = Boolean(active);
+    var sendBtn = qs('sendBtn');
+    var stopBtn = qs('stopBtn');
+    var dSub = qs('drawerSubmitBtn');
+    var dStop = qs('drawerStopBtn');
+    if (sendBtn) sendBtn.classList.toggle('hidden', _isGenerating);
+    if (stopBtn) stopBtn.classList.toggle('hidden', !_isGenerating);
+    if (dSub) dSub.classList.toggle('hidden', _isGenerating);
+    if (dStop) dStop.classList.toggle('hidden', !_isGenerating);
+  }
+
+  function cancelInFlightRequest() {
+    if (_inFlightController) {
+      try { _inFlightController.abort(); } catch (e) {}
+      _inFlightController = null;
+    }
+    if (_currentState === 'SPEAKING') {
+      action('stop_speaking');
+    }
+    if (activeTurn && !activeTurn.finalized) {
+      finalizeAssistantTurn('Jarvis', 'Request cancelled.', false);
+    } else {
+      setGenerating(false);
+    }
+    showToast('Stopped');
+  }
+
   var cmdInput = qs('cmdInput');
 
   function autoResizeComposer() {
+    if (!cmdInput) return;
     cmdInput.style.height = 'auto';
-    cmdInput.style.height = Math.min(cmdInput.scrollHeight, 180) + 'px';
+    cmdInput.style.height = Math.min(cmdInput.scrollHeight, 160) + 'px';
   }
 
-  cmdInput.addEventListener('input', autoResizeComposer);
-  cmdInput.addEventListener('keydown', function (ev) {
-    if (ev.key === 'Enter' && !ev.shiftKey) {
-      ev.preventDefault();
-      sendCmd();
-    }
-  });
+  if (cmdInput) {
+    cmdInput.addEventListener('input', autoResizeComposer);
+    cmdInput.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter' && !ev.shiftKey) {
+        ev.preventDefault();
+        sendCmd();
+      }
+    });
+  }
 
-  function sendCmd() {
-    var txt = (cmdInput.value || '').trim();
+  function sendPromptText(rawText, fromDrawer) {
+    var txt = String(rawText || '').trim();
     if (!txt) return;
-    cmdInput.value = '';
-    autoResizeComposer();
+
+    if (fromDrawer && txt.indexOf('/') === 0 && runSlashCommand(txt)) {
+      return;
+    }
+
+    if (_inFlightController) {
+      try { _inFlightController.abort(); } catch (e) {}
+    }
+    var ctrl = (typeof AbortController === 'function') ? new AbortController() : null;
+    _inFlightController = ctrl;
+    setGenerating(true);
+
     pendingEchoQueue.push(txt);
     appendUserMessage(txt);
     if (currentOfflineMode) {
       setTurnThinking('Thinking locally...');
+    } else {
+      setTurnThinking('Thinking...');
+    }
+    if (fromDrawer) {
+      _lastDrawerCard = {
+        type: 'reply',
+        badge: currentOfflineMode ? 'Local · Qwen' : 'Cloud',
+        time: formatShortTime(),
+        text: currentOfflineMode ? 'Thinking locally...' : 'Thinking...',
+        steps: []
+      };
+      renderDrawerBody();
     }
 
     apiFetch('/api/hud/command', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: txt, session_id: activeChatSessionId || null })
+      body: JSON.stringify({ text: txt, session_id: activeChatSessionId || null }),
+      signal: ctrl ? ctrl.signal : undefined
     })
       .then(function (r) {
-        return r.text().then(function (rawText) {
-          return { ok: r.ok, status: r.status, statusText: r.statusText, data: parseJsonSafe(rawText), rawText: rawText };
+        return r.text().then(function (rawBody) {
+          return { ok: r.ok, status: r.status, statusText: r.statusText, data: parseJsonSafe(rawBody), rawText: rawBody };
         });
       })
       .then(function (resp) {
+        if (_inFlightController === ctrl) _inFlightController = null;
         var res = resp.data;
         if (!resp.ok || !res || !res.ok) {
           var fallbackMsg = (!resp.ok && resp.statusText) ? resp.statusText : 'Command failed.';
@@ -1144,22 +1979,42 @@
         } else if (modelBadge && !res.reply) {
           setTurnModelBadge(modelBadge);
         }
-        // Fallback render if WebSocket was disconnected
-        if (res.reply && (!ws || ws.readyState !== 1) && activeTurn && !activeTurn.finalized) {
+        // Fallback render if WebSocket disconnected or direct reply returned (e.g., Tier-0 procedure)
+        if (res.reply && ((!ws || ws.readyState !== 1) || res.source === 'procedure_cache') && activeTurn && !activeTurn.finalized) {
           var label = res.source === 'procedure_cache' ? 'Procedure Cache' : (modelBadge ? 'Jarvis' : 'Local · Qwen');
           finalizeAssistantTurn(label, res.reply, false, '', modelBadge);
+        } else if (!res.reply && activeTurn && !activeTurn.finalized) {
+          // Keep Stop active briefly until WS delivers final turn
+        } else {
+          setGenerating(false);
         }
       })
-      .catch(function () {
+      .catch(function (err) {
+        if (_inFlightController === ctrl) _inFlightController = null;
+        if (err && err.name === 'AbortError') {
+          setGenerating(false);
+          return;
+        }
         finalizeAssistantTurn('System', 'Failed to reach local backend.', true);
       });
   }
 
+  function sendCmd() {
+    if (!cmdInput) return;
+    var txt = (cmdInput.value || '').trim();
+    if (!txt) return;
+    cmdInput.value = '';
+    autoResizeComposer();
+    sendPromptText(txt, false);
+  }
+
   function useStarter(text) {
     switchView('chat');
-    cmdInput.value = text;
-    autoResizeComposer();
-    sendCmd();
+    if (cmdInput) {
+      cmdInput.value = text;
+      autoResizeComposer();
+    }
+    sendPromptText(text, false);
   }
 
   // ── Procedures View ──────────────────────────────────────────
@@ -1565,9 +2420,7 @@
     apiFetch('/api/memory/threads/' + encodeURIComponent(threadId), { method: 'DELETE' })
       .then(function (r) { return r.json(); })
       .then(function (res) {
-        if (res && res.ok) {
-          refreshMemoryWorkspace();
-        }
+        if (res && res.ok) refreshMemoryWorkspace();
       })
       .catch(function () {});
   }
@@ -1682,19 +2535,12 @@
     apiFetch('/api/hardware/microphones')
       .then(function (r) { return r.json(); })
       .then(function (res) {
-        if (!res || !res.ok) {
-          if (res && (res.error || res.detail)) {
-            addLogLine('Hardware', 'Microphones: ' + (res.error || res.detail));
-          }
-          return;
-        }
+        if (!res || !res.ok) return;
         detectedMicrophones = Array.isArray(res.microphones) ? res.microphones.slice() : [];
         var sel = overrideSelected !== undefined ? overrideSelected : (res.selected || '');
         populateMicSelect(detectedMicrophones, sel);
       })
-      .catch(function (err) {
-        addLogLine('Hardware', 'Microphones request failed: ' + (err && err.message ? err.message : 'network error'));
-      });
+      .catch(function () {});
   }
 
   function populateCameraSelect(cams, selectedName) {
@@ -1732,19 +2578,12 @@
     apiFetch(url)
       .then(function (r) { return r.json(); })
       .then(function (res) {
-        if (!res || !res.ok) {
-          if (res && (res.error || res.detail)) {
-            addLogLine('Hardware', 'Cameras: ' + (res.error || res.detail));
-          }
-          return;
-        }
+        if (!res || !res.ok) return;
         var selObj = res.selected || {};
         var wantName = overrideSelected !== undefined ? overrideSelected : (selObj.name || '');
         populateCameraSelect(res.cameras || [], wantName);
       })
-      .catch(function (err) {
-        addLogLine('Hardware', 'Cameras request failed: ' + (err && err.message ? err.message : 'network error'));
-      });
+      .catch(function () {});
   }
 
   function renderDocFolders() {
@@ -1887,13 +2726,21 @@
     var s = (data && data.settings) || {};
     var models = (data && data.installed_models) || [];
     var activeModel = s.local_model || s.ollama_model || 'qwen3.5:4b';
+
+    applyTheme(s.theme_mode || 'auto', false);
+    applyAccent(s.accent_color || 'mono', false);
+    applyPillPosition(s.pill_position || 'top-center', false);
+
     qs('setUserName').value = s.user_name || '';
     qs('setUserContext').value = s.user_context || '';
     setDefaultMode(s.default_mode || 'cloud');
-    if (qs('setCloudModelMode')) {
-      var cmm = String(s.cloud_model_mode || 'auto').toLowerCase();
-      qs('setCloudModelMode').value = ['auto', 'fast', 'balanced', 'deep'].indexOf(cmm) !== -1 ? cmm : 'auto';
-    }
+
+    var cmm = String(s.cloud_model_mode || 'auto').toLowerCase();
+    currentCloudModelMode = ['auto', 'fast', 'balanced', 'deep'].indexOf(cmm) !== -1 ? cmm : 'auto';
+    if (qs('setCloudModelMode')) qs('setCloudModelMode').value = currentCloudModelMode;
+    if (qs('headerModelSelect')) qs('headerModelSelect').value = currentCloudModelMode;
+    applyState(_currentState, _currentMuted, currentOfflineMode, currentOfflineMode ? 'local' : 'cloud', _liveCallActive);
+
     if (qs('setResponseStyle')) qs('setResponseStyle').value = s.response_style === 'concise' ? 'concise' : 'detailed';
     populateModelSelect(qs('setOllamaSelect'), models, activeModel);
     qs('setOllamaCustom').value = activeModel;
@@ -1976,6 +2823,7 @@
     populateModelSelect(qs('wizOllamaSelect'), models, activeModel);
     if (data && data.needs_setup) {
       qs('onboardingView').classList.remove('hidden');
+      if (hudMode !== 'workspace') setHudMode('workspace');
     } else {
       qs('onboardingView').classList.add('hidden');
     }
@@ -2145,6 +2993,9 @@
       default_mode: setDefaultModeVal,
       cloud_model_mode: qs('setCloudModelMode') ? (qs('setCloudModelMode').value || 'auto') : 'auto',
       response_style: qs('setResponseStyle') ? (qs('setResponseStyle').value || 'detailed') : 'detailed',
+      theme_mode: themeMode,
+      accent_color: accentColor,
+      pill_position: pillPosition,
       local_model: chosenModel,
       ollama_model: chosenModel,
       offline_tts_voice: qs('setOfflineVoice').value || 'alba',
@@ -2202,116 +3053,33 @@
       .catch(function () { setInlineMsg('saveMsg', 'Failed to save settings.', 'err'); });
   }
 
-  // ── Command Palette (Ctrl+K) & Keyboard Shortcuts ────────────
-  var COMMANDS = [
-    { label: 'New Chat', hint: 'Chat', run: function () { startNewChat(); } },
-    { label: 'Go to Chat', hint: 'View', run: function () { switchView('chat'); } },
-    { label: 'Go to Memory & Sync', hint: 'View', run: function () { switchView('memory'); } },
-    { label: 'Go to Procedures', hint: 'View', run: function () { switchView('procedures'); } },
-    { label: 'Open Settings', hint: 'Ctrl+,', run: function () { switchView('settings'); } },
-    { label: 'Toggle Cloud / Local Brain', hint: 'Mode', run: function () { action('toggle_offline_mode'); } },
-    { label: 'Toggle Sidebar', hint: 'Ctrl+B', run: function () { toggleSidebar(); } },
-    { label: 'Toggle Inspector', hint: 'Ctrl+I', run: function () { toggleInspector(); } },
-    { label: 'Toggle Compact Mode', hint: 'Window', run: function () { toggleCompactMode(); } },
-    { label: 'Toggle Fullscreen', hint: 'F11', run: function () { toggleFullscreen(); } },
-    { label: 'Toggle Hand Gestures', hint: 'Input', run: function () { action('toggle_gestures'); } },
-    { label: 'Toggle Mic Mute', hint: 'Audio', run: function () { action('toggle_mute'); } },
-    { label: 'Stop Speaking', hint: 'Audio', run: function () { action('stop_speaking'); } },
-    { label: 'Clear Chat View', hint: 'Chat', run: function () { clearChatView(); } }
-  ];
-  var paletteOpen = false;
-  var paletteFiltered = [];
-  var paletteIndex = 0;
-
-  function renderPalette() {
-    var q = (qs('paletteInput').value || '').trim().toLowerCase();
-    paletteFiltered = COMMANDS.filter(function (c) {
-      return !q || c.label.toLowerCase().indexOf(q) !== -1 || c.hint.toLowerCase().indexOf(q) !== -1;
-    });
-    if (paletteIndex >= paletteFiltered.length) paletteIndex = 0;
-    var list = qs('paletteList');
-    list.replaceChildren();
-    paletteFiltered.forEach(function (cmd, idx) {
-      var btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'palette-item' + (idx === paletteIndex ? ' selected' : '');
-      var lblSpan = document.createElement('span');
-      lblSpan.textContent = String(cmd.label || '');
-      var kbdEl = document.createElement('kbd');
-      kbdEl.textContent = String(cmd.hint || '');
-      btn.appendChild(lblSpan);
-      btn.appendChild(kbdEl);
-      btn.addEventListener('click', function () {
-        closeCommandPalette();
-        cmd.run();
-      });
-      list.appendChild(btn);
-    });
-  }
-
-  function openCommandPalette() {
-    paletteOpen = true;
-    paletteIndex = 0;
-    qs('paletteBackdrop').classList.remove('hidden');
-    var inp = qs('paletteInput');
-    inp.value = '';
-    renderPalette();
-    inp.focus();
-  }
-
-  function closeCommandPalette() {
-    paletteOpen = false;
-    qs('paletteBackdrop').classList.add('hidden');
-  }
-
-  qs('paletteInput').addEventListener('input', function () {
-    paletteIndex = 0;
-    renderPalette();
-  });
-
-  qs('paletteInput').addEventListener('keydown', function (ev) {
-    if (ev.key === 'ArrowDown') {
-      ev.preventDefault();
-      if (paletteFiltered.length) {
-        paletteIndex = (paletteIndex + 1) % paletteFiltered.length;
-        renderPalette();
-      }
-    } else if (ev.key === 'ArrowUp') {
-      ev.preventDefault();
-      if (paletteFiltered.length) {
-        paletteIndex = (paletteIndex - 1 + paletteFiltered.length) % paletteFiltered.length;
-        renderPalette();
-      }
-    } else if (ev.key === 'Enter') {
-      ev.preventDefault();
-      var chosen = paletteFiltered[paletteIndex];
-      if (chosen) {
-        closeCommandPalette();
-        chosen.run();
-      }
-    }
-  });
-
+  // ── Keyboard Shortcuts (Ctrl+K, Escape, Ctrl+B, Ctrl+I, Ctrl+,, F11) ──
   document.addEventListener('keydown', function (ev) {
     var ctrl = ev.ctrlKey || ev.metaKey;
     if (ctrl && ev.key.toLowerCase() === 'k') {
       ev.preventDefault();
-      if (paletteOpen) closeCommandPalette();
-      else openCommandPalette();
+      if (hudMode === 'pill') {
+        setHudMode('drawer');
+      } else if (hudMode === 'drawer') {
+        setHudMode('pill');
+      } else {
+        setHudMode('drawer');
+      }
       return;
     }
-    if (ctrl && ev.key.toLowerCase() === 'b') {
+    if (ctrl && ev.key.toLowerCase() === 'b' && hudMode === 'workspace') {
       ev.preventDefault();
       toggleSidebar();
       return;
     }
-    if (ctrl && ev.key.toLowerCase() === 'i') {
+    if (ctrl && ev.key.toLowerCase() === 'i' && hudMode === 'workspace') {
       ev.preventDefault();
       toggleInspector();
       return;
     }
     if (ctrl && ev.key === ',') {
       ev.preventDefault();
+      if (hudMode !== 'workspace') setHudMode('workspace');
       switchView('settings');
       return;
     }
@@ -2323,15 +3091,17 @@
     if (ev.key === 'Escape') {
       if (_activeApproval) {
         submitApprovalDecision(false, 'user_denied_esc');
-      } else if (paletteOpen) {
-        closeCommandPalette();
-      } else if (inspectorOpen) {
+      } else if (hudMode === 'workspace' && inspectorOpen) {
         toggleInspector(false);
+      } else if (hudMode === 'workspace') {
+        setHudMode('drawer');
+      } else if (hudMode === 'drawer') {
+        setHudMode('pill');
       }
     }
   });
 
-  // ── Permission Broker Approval Queue UI ─────────────────────
+  // ── Permission Broker Approval Queue UI ──────────────────────
   var _approvalQueue = [];
   var _activeApproval = null;
   var _approvalCountdownTimer = null;
@@ -2384,12 +3154,19 @@
       _activeApproval = null;
       _updateQueueBadge();
       if (backdrop) backdrop.classList.add('hidden');
+      if (hudMode === 'drawer') renderDrawerBody();
+      applyState(_currentState, _currentMuted, currentOfflineMode, currentOfflineMode ? 'local' : 'cloud', _liveCallActive);
       return;
     }
 
     var req = _approvalQueue.shift();
     _activeApproval = req;
     _updateQueueBadge();
+
+    // Auto-open Quick Drawer from Pill so approval prompt is immediately actionable
+    if (hudMode === 'pill') {
+      setHudMode('drawer');
+    }
 
     var isHighRisk = String(req.tier || '').toUpperCase() === 'HIGH_RISK';
     var card = qs('approvalCard');
@@ -2422,6 +3199,10 @@
       var pct = Math.max(0, Math.min(100, (remMs / totalMs) * 100));
       if (timerEl) timerEl.textContent = remSec + 's';
       if (barEl) barEl.style.width = pct.toFixed(1) + '%';
+      var dTimer = qs('drawerApprovalTimer');
+      var dBar = qs('drawerApprovalBar');
+      if (dTimer) dTimer.textContent = remSec + 's';
+      if (dBar) dBar.style.width = pct.toFixed(1) + '%';
       if (remMs <= 0) {
         submitApprovalDecision(false, 'client_timeout');
       }
@@ -2431,6 +3212,9 @@
     _approvalCountdownTimer = setInterval(tickCountdown, 100);
 
     if (backdrop) backdrop.classList.remove('hidden');
+    if (hudMode === 'drawer') renderDrawerBody();
+    applyState(_currentState, _currentMuted, currentOfflineMode, currentOfflineMode ? 'local' : 'cloud', _liveCallActive);
+
     var denyBtn = qs('approvalDenyBtn');
     if (denyBtn && typeof document.hasFocus === 'function' && document.hasFocus()) {
       setTimeout(function () {
@@ -2561,21 +3345,20 @@
       sock.onmessage = function (ev) {
         try {
           var msg = JSON.parse(ev.data);
-          // Only clear reconnect backoff/banner once an authenticated frame arrives
           if (!wsAuthed) {
             wsAuthed = true;
             _hasConnectedOnce = true;
             backoff = 500;
-            banner.classList.remove('visible');
+            if (banner) banner.classList.remove('visible');
           }
           if (msg.type === 'pong') {
             return;
           } else if (msg.type === 'telemetry') {
             applyTelemetry(msg.data);
           } else if (msg.type === 'state') {
-            applyState(msg.state, msg.muted, currentOfflineMode);
+            applyState(msg.state, msg.muted, currentOfflineMode, currentOfflineMode ? 'local' : 'cloud');
           } else if (msg.type === 'logs_init' && Array.isArray(msg.logs)) {
-            streamEl.innerHTML = '';
+            if (streamEl) streamEl.textContent = '';
             msg.logs.slice(-60).forEach(function (line) {
               var p = parseLogLine(line);
               addLogLine(p.rawSource, p.text);
@@ -2595,7 +3378,7 @@
             addLogLine('Jarvis', (badgeLbl ? '[' + badgeLbl + '] ' : '') + msg.text);
             finalizeAssistantTurn('Jarvis', msg.text, false, '', badgeLbl);
           } else if (msg.type === 'local_reply' && msg.text) {
-            finalizeAssistantTurn('Local · Qwen', msg.text, false);
+            finalizeAssistantTurn('Local · Qwen', msg.text, false, '', 'Local · Qwen');
           } else if (msg.type === 'gesture_mode_changed' && msg.mode) {
             var newGm = String(msg.mode).toLowerCase();
             var newLbl = newGm === 'media' ? 'Media' : (newGm === 'cad' ? 'CAD' : 'Desktop');
@@ -2628,11 +3411,11 @@
         var reason = (ev && ev.reason) ? (' ' + ev.reason) : '';
         var waitSec = (backoff / 1000).toFixed(1);
         if (inGrace) {
-          banner.classList.remove('visible');
+          if (banner) banner.classList.remove('visible');
         } else {
           addLogLine('WebSocket', 'Disconnected (code=' + code + reason + ') — retry in ' + waitSec + 's');
-          banner.classList.add('visible');
-          bannerText.textContent = 'Backend offline (WS ' + code + ') — reconnecting in ' + waitSec + 's...';
+          if (banner) banner.classList.add('visible');
+          if (bannerText) bannerText.textContent = 'Backend offline (WS ' + code + ') — reconnecting in ' + waitSec + 's...';
         }
         if (!reconnectTimer) {
           var delay = inGrace ? 500 : backoff;
@@ -2651,27 +3434,161 @@
     });
   }
 
+  // ── Frameless Bottom-Right Resize Grip ───────────────────────
+  function wireResizeGrip() {
+    var grip = qs('resizeHandleSe');
+    if (!grip) return;
+    var resizing = false;
+    var startX = 0;
+    var startY = 0;
+    var startW = 0;
+    var startH = 0;
+    var rafId = 0;
+    var pendingW = 0;
+    var pendingH = 0;
+
+    grip.addEventListener('mousedown', function (ev) {
+      if (hudMode !== 'workspace') return;
+      ev.preventDefault();
+      resizing = true;
+      startX = ev.screenX;
+      startY = ev.screenY;
+      startW = window.innerWidth;
+      startH = window.innerHeight;
+    });
+
+    window.addEventListener('mousemove', function (ev) {
+      if (!resizing) return;
+      pendingW = Math.max(920, startW + (ev.screenX - startX));
+      pendingH = Math.max(620, startH + (ev.screenY - startY));
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(function () {
+          rafId = 0;
+          if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.resize_window === 'function') {
+            window.pywebview.api.resize_window(pendingW, pendingH).catch(function () {});
+          }
+        });
+      }
+    });
+
+    window.addEventListener('mouseup', function () {
+      resizing = false;
+    });
+  }
+
   // ── CSP-Safe DOM Event Bindings ──────────────────────────────
   function onClick(el, fn) {
     if (el) el.addEventListener('click', fn);
   }
 
   function bindUiEvents() {
-    onClick(qs('collapseSidebarBtn'), toggleSidebar);
-    onClick(qs('expandSidebarBtn'), toggleSidebar);
-    onClick(qs('sidebarInspectorBtn'), function () { toggleInspector(); });
-    onClick(qs('headerInspectorBtn'), function () { toggleInspector(); });
-    onClick(qs('closeInspectorBtn'), function () { toggleInspector(false); });
-    onClick(qs('sidebarCompactBtn'), toggleCompactMode);
-    onClick(qs('headerCompactBtn'), toggleCompactMode);
-    onClick(qs('cmdPaletteBtn'), openCommandPalette);
+    // Mode 1: Ambient Pill
+    var pillGrip = qs('pillDragHandle');
+    if (pillGrip) {
+      pillGrip.addEventListener('dblclick', function () {
+        if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.recenter_pill === 'function') {
+          window.pywebview.api.recenter_pill().then(function () {
+            showToast('Pill recentered');
+          }).catch(function () {});
+        }
+      });
+    }
+    onClick(qs('pillVoiceBtn'), function () { action('wake_or_sleep'); });
+    onClick(qs('pillTriggerBtn'), function () { setHudMode('drawer'); });
+    onClick(qs('pillExpandBtn'), function () { setHudMode('workspace'); });
 
-    var backdrop = qs('paletteBackdrop');
-    onClick(backdrop, function (ev) {
-      if (ev.target === backdrop) closeCommandPalette();
+    // Mode 2: Quick Drawer
+    onClick(qs('drawerToPillBtn'), function () { setHudMode('pill'); });
+    onClick(qs('drawerTopExpandBtn'), function () { setHudMode('workspace'); });
+    onClick(qs('drawerContinueBtn'), function () {
+      setHudMode('workspace');
+      switchView('chat');
     });
+    onClick(qs('drawerCommandsBtn'), function () {
+      _lastDrawerCard = null;
+      var dInp = qs('drawerInput');
+      if (dInp) {
+        dInp.value = '';
+        dInp.focus();
+      }
+      renderDrawerBody();
+    });
+    onClick(qs('drawerMicBtn'), function () { action('wake_or_sleep'); });
+    onClick(qs('drawerStopBtn'), cancelInFlightRequest);
 
-    document.querySelectorAll('.nav-item[data-view], .compact-tab[data-view]').forEach(function (btn) {
+    var dForm = qs('drawerForm');
+    if (dForm) {
+      dForm.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        var dInp = qs('drawerInput');
+        var val = dInp ? dInp.value.trim() : '';
+        if (!val) {
+          var matches = SLASH_COMMANDS;
+          if (matches[_slashSelectedIdx]) runSlashCommand(matches[_slashSelectedIdx].cmd);
+          return;
+        }
+        if (dInp) dInp.value = '';
+        sendPromptText(val, true);
+      });
+    }
+    var dInput = qs('drawerInput');
+    if (dInput) {
+      dInput.addEventListener('input', function () {
+        _slashSelectedIdx = 0;
+        renderDrawerBody();
+      });
+      dInput.addEventListener('keydown', function (ev) {
+        var val = dInput.value.trim().toLowerCase();
+        if (!val || val.indexOf('/') === 0) {
+          var matches = SLASH_COMMANDS.filter(function (c) {
+            return !val || c.cmd.indexOf(val) !== -1 || c.title.toLowerCase().indexOf(val.slice(1)) !== -1;
+          });
+          if (ev.key === 'ArrowDown' && matches.length) {
+            ev.preventDefault();
+            _slashSelectedIdx = (_slashSelectedIdx + 1) % matches.length;
+            renderDrawerBody();
+          } else if (ev.key === 'ArrowUp' && matches.length) {
+            ev.preventDefault();
+            _slashSelectedIdx = (_slashSelectedIdx - 1 + matches.length) % matches.length;
+            renderDrawerBody();
+          }
+        }
+      });
+    }
+
+    // Mode 3: Custom Frameless Title Bar Controls
+    onClick(qs('collapseSidebarBtn'), toggleSidebar);
+    onClick(qs('collapseToPillBtn'), function () { setHudMode('pill'); });
+    onClick(qs('winMinimizeBtn'), function () {
+      if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.minimize_window === 'function') {
+        window.pywebview.api.minimize_window().catch(function () {});
+      }
+    });
+    onClick(qs('winMaximizeBtn'), function () {
+      if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.toggle_maximize === 'function') {
+        window.pywebview.api.toggle_maximize().catch(function () {});
+      }
+    });
+    onClick(qs('winCloseBtn'), function () {
+      if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.close_to_tray === 'function') {
+        window.pywebview.api.close_to_tray().catch(function () {});
+      }
+    });
+    var tbDrag = qs('titlebarDragBrand');
+    if (tbDrag) {
+      tbDrag.addEventListener('dblclick', function () {
+        if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.toggle_maximize === 'function') {
+          window.pywebview.api.toggle_maximize().catch(function () {});
+        }
+      });
+    }
+
+    // Inspector & Theme Cycle
+    onClick(qs('sidebarInspectorBtn'), function () { toggleInspector(); });
+    onClick(qs('closeInspectorBtn'), function () { toggleInspector(false); });
+    onClick(qs('sidebarThemeToggleBtn'), cycleTheme);
+
+    document.querySelectorAll('.nav-item[data-view]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         switchView(btn.dataset.view);
       });
@@ -2679,6 +3596,18 @@
 
     onClick(qs('brainCloudBtn'), function () { setBrainMode('cloud'); });
     onClick(qs('brainLocalBtn'), function () { setBrainMode('local'); });
+
+    var headerModelSel = qs('headerModelSelect');
+    if (headerModelSel) {
+      headerModelSel.addEventListener('change', function () {
+        var nextMode = headerModelSel.value || 'auto';
+        currentCloudModelMode = nextMode;
+        if (qs('setCloudModelMode')) qs('setCloudModelMode').value = nextMode;
+        applyState(_currentState, _currentMuted, currentOfflineMode, currentOfflineMode ? 'local' : 'cloud', _liveCallActive);
+        persistAppearancePatch({ cloud_model_mode: nextMode });
+        showToast('Routing: ' + nextMode);
+      });
+    }
 
     document.querySelectorAll('.starter-chip').forEach(function (btn) {
       btn.addEventListener('click', function () {
@@ -2697,6 +3626,9 @@
     if (chatHistSearch) chatHistSearch.addEventListener('input', renderChatHistoryList);
 
     onClick(qs('sendBtn'), sendCmd);
+    onClick(qs('stopBtn'), cancelInFlightRequest);
+
+    // Memory & Sync
     onClick(qs('refreshMemoryBtn'), refreshMemoryWorkspace);
     onClick(qs('copyBridgeTokenBtn'), copyBridgeToken);
     onClick(qs('rotateBridgeTokenBtn'), rotateBridgeToken);
@@ -2719,13 +3651,33 @@
     var memSearch = qs('memSearchInput');
     if (memSearch) memSearch.addEventListener('input', onMemorySearchInput);
 
+    // Procedures
     var procSearch = qs('procSearch');
     if (procSearch) procSearch.addEventListener('input', renderProcedures);
     onClick(qs('refreshProceduresBtn'), loadProcedures);
 
+    // Settings
     document.querySelectorAll('.set-nav-btn[data-pane]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         switchSettingsPane(btn.dataset.pane);
+      });
+    });
+
+    document.querySelectorAll('[data-theme-pick]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        applyTheme(btn.dataset.themePick, true);
+      });
+    });
+    document.querySelectorAll('[data-accent-pick]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        applyAccent(btn.dataset.accentPick, true);
+        showToast('Accent: ' + btn.dataset.accentPick.charAt(0).toUpperCase() + btn.dataset.accentPick.slice(1));
+      });
+    });
+    document.querySelectorAll('[data-pill-pos-pick]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        applyPillPosition(btn.dataset.pillPosPick, true);
+        showToast('Pill dock: ' + (btn.dataset.pillPosPick === 'bottom-center' ? 'Bottom Center' : 'Top Center'));
       });
     });
 
@@ -2808,18 +3760,26 @@
     onClick(qs('debugStreamToggleRow'), toggleDebugStream);
     onClick(qs('approvalApproveBtn'), function () { submitApprovalDecision(true); });
     onClick(qs('approvalDenyBtn'), function () { submitApprovalDecision(false); });
+
+    wireResizeGrip();
   }
 
   bindUiEvents();
+  applyTheme('auto', false);
+  applyAccent('mono', false);
+  applyPillPosition('top-center', false);
+  updateShellChrome();
+  renderVisualizers();
 
   var _bootStarted = false;
   function bootHud() {
     if (_bootStarted) return;
     _bootStarted = true;
     resolveSessionToken().then(function () {
+      refreshRegistrySystemTheme();
       connect();
       loadSettingsState();
-      loadChatSessions({ autoSelectLatest: true });
+      loadChatSessions({ autoSelectLatest: false });
     });
   }
 

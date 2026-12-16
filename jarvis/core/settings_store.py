@@ -41,6 +41,9 @@ _VALID_MEDIA_SEEK_STYLES = ("arrows", "tracks")
 _VALID_GESTURE_CURSOR_MODES = ("relative", "absolute")
 _VALID_RESPONSE_STYLES = ("detailed", "concise")
 _VALID_CLOUD_MODEL_MODES = ("auto", "fast", "balanced", "deep")
+_VALID_THEME_MODES = ("auto", "light", "dark")
+_VALID_ACCENT_COLORS = ("mono", "terracotta", "slate", "sage")
+_VALID_PILL_POSITIONS = ("top-center", "bottom-center")
 
 
 def _normalize_folder_list(raw_list: Any) -> list[str]:
@@ -92,6 +95,9 @@ def default_settings() -> Dict[str, Any]:
         "doc_search_root": str(Path.home() / "Documents"),
         "doc_search_folders": [],
         "auto_open_hud": True,
+        "theme_mode": "auto",
+        "accent_color": "mono",
+        "pill_position": "top-center",
         "enabled_plugins": plugins,
     }
 
@@ -175,6 +181,22 @@ def _normalize_settings(raw: Any) -> Dict[str, Any]:
         base["doc_search_folders"] = _normalize_folder_list(raw.get("doc_search_folders"))
     if "auto_open_hud" in raw:
         base["auto_open_hud"] = bool(raw["auto_open_hud"])
+
+    tmode = str(raw.get("theme_mode") or "").strip().lower()
+    if tmode in _VALID_THEME_MODES:
+        base["theme_mode"] = tmode
+
+    accent = str(raw.get("accent_color") or "").strip().lower()
+    if accent in _VALID_ACCENT_COLORS:
+        base["accent_color"] = accent
+
+    ppos = str(raw.get("pill_position") or "").strip().lower().replace("_", "-")
+    if ppos in ("top", "top-center"):
+        base["pill_position"] = "top-center"
+    elif ppos in ("bottom", "bottom-center"):
+        base["pill_position"] = "bottom-center"
+    elif ppos in _VALID_PILL_POSITIONS:
+        base["pill_position"] = ppos
 
     raw_plugins = raw.get("enabled_plugins")
     if isinstance(raw_plugins, dict):
