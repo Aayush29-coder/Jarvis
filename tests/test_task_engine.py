@@ -25,8 +25,10 @@ from jarvis.engine.interactions_client import (
     DEFAULT_SDK_RETRY_ATTEMPTS,
     DEFAULT_SDK_RETRY_STATUS_CODES,
     DEFAULT_STEP_TIMEOUT_S,
+    EXECUTOR_CHAIN,
     ExpiredInteractionError,
     InteractionsClient,
+    PLANNER_CHAIN,
     build_interactions_client,
     build_response_format,
     is_interactions_available,
@@ -111,14 +113,22 @@ class _DummySchema(BaseModel):
 def test_sdk_available_and_thinking_router_guardrails() -> None:
     assert is_interactions_available() is True
 
-    # Default failover chain order
-    assert DEFAULT_FAILOVER_CHAIN == (
+    # Role-based chains
+    assert PLANNER_CHAIN == (
+        "gemini-4-hydrogen",
         "gemini-3.8-flash",
         "gemini-3.6-flash",
         "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite",
+    )
+    assert EXECUTOR_CHAIN == (
+        "gemini-3.6-flash",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
         "gemini-4-hydrogen",
     )
+    assert DEFAULT_FAILOVER_CHAIN == PLANNER_CHAIN
 
     # Models that forbid "minimal" must NEVER receive it
     for restricted_model in ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"):
@@ -146,28 +156,23 @@ def test_sdk_available_and_thinking_router_guardrails() -> None:
             assert lvl in {"low", "medium", "high"}, f"Invalid level {lvl!r} for {restricted_model}/{phase!r}"
             assert lvl != "minimal"
 
-    # Two-speed mapping: medium for initial planning on 3.8/3.6 flash, high for replan, low for ACT & VERIFY
-    assert select_thinking_level("plan", "gemini-3.8-flash") == "medium"
-    assert select_thinking_level("plan", "gemini-3.6-flash") == "medium"
-    assert select_thinking_level("replan", "gemini-3.8-flash") == "high"
-    assert select_thinking_level("replan", "gemini-3.6-flash") == "high"
-    assert select_thinking_level("verify", "gemini-3.8-flash") == "low"
-    assert select_thinking_level("act", "gemini-3.8-flash") == "low"
+    # Quality-preserving role-based thinking mapping:
+    # high for initial plan AND replan, low for routine ACT, medium for VERIFY
+    for m in ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"):
+        assert select_thinking_level("plan", m) == "high"
+        assert select_thinking_level("replan", m) == "high"
+        assert select_thinking_level("recovery", m) == "high"
+        assert select_thinking_level("act", m) == "low"
+        assert select_thinking_level("tool_execution", m) == "low"
+        assert select_thinking_level("routine", m) == "low"
+        assert select_thinking_level("verify", m) == "medium"
+        assert select_thinking_level("synthesis", m) == "medium"
 
-    assert select_thinking_level("act", "gemini-4-hydrogen") == "low"
-    assert select_thinking_level("tool_execution", "gemini-4-hydrogen") == "low"
-    assert select_thinking_level("routine", "gemini-4-hydrogen") == "low"
-    assert select_thinking_level("verify", "gemini-4-hydrogen") == "low"
-    assert select_thinking_level("synthesis", "gemini-4-hydrogen") == "medium"
-    assert select_thinking_level("plan", "gemini-4-hydrogen") == "high"
-    assert select_thinking_level("replan", "gemini-4-hydrogen") == "high"
-    assert select_thinking_level("recovery", "gemini-4-hydrogen") == "high"
-
-    # Per-call phase timeouts
+    # Per-call phase timeouts: 120s for plan/replan, 45s for act/verify
     assert timeout_for_phase("plan") == DEFAULT_PLAN_TIMEOUT_S == 120.0
     assert timeout_for_phase("replan") == DEFAULT_PLAN_TIMEOUT_S == 120.0
-    assert timeout_for_phase("act") == DEFAULT_STEP_TIMEOUT_S == 60.0
-    assert timeout_for_phase("verify") == DEFAULT_STEP_TIMEOUT_S == 60.0
+    assert timeout_for_phase("act") == DEFAULT_STEP_TIMEOUT_S == 45.0
+    assert timeout_for_phase("verify") == DEFAULT_STEP_TIMEOUT_S == 45.0
 
     # Structured output format contract
     fmt = build_response_format(_DummySchema)
@@ -555,14 +560,14 @@ def test_double_verification_failure_triggers_bounded_replan(isolated_data_dir: 
             return _make_interaction(f"plan_{len(plan_calls)}", output_text=plan.model_dump_json())
 
         if not rf:
-            if "Original step 0" in inp:
-                return _make_interaction("act_s0", output_text="s0 done")
-            if "Flaky step 1" in inp:
-                act_attempts["orig_s1"] += 1
-                return _make_interaction(f"act_s1_{act_attempts['orig_s1']}", output_text="missing file")
-            if "Revised fallback step 1" in inp:
+            if "CURRENT STEP (1): Revised fallback step 1" in inp:
                 act_attempts["revised_s1"] += 1
                 return _make_interaction("act_rev_s1", output_text="revised output created")
+            if "CURRENT STEP (1): Flaky step 1" in inp:
+                act_attempts["orig_s1"] += 1
+                return _make_interaction(f"act_s1_{act_attempts['orig_s1']}", output_text="missing file")
+            if "CURRENT STEP (0): Original step 0" in inp:
+                return _make_interaction("act_s0", output_text="s0 done")
 
         if rf and "verified" in json.dumps(rf):
             if "Flaky step 1" in inp:
@@ -918,7 +923,7 @@ def test_cli_entrypoint_no_runpy_warning_and_log_format(isolated_data_dir: Path)
 def test_resume_from_last_model_rotates_full_chain(isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(time, "sleep", lambda _s: None)
     store = CheckpointStore(isolated_data_dir / "jarvis_memory.db")
-    last_model = DEFAULT_FAILOVER_CHAIN[-1]  # gemini-4-hydrogen
+    last_model = EXECUTOR_CHAIN[-1]  # gemini-4-hydrogen
     task = store.create_task("Resume tail model rotation", active_model=last_model)
     tid = task["task_id"]
     store.replace_plan(
@@ -952,7 +957,7 @@ def test_resume_from_last_model_rotates_full_chain(isolated_data_dir: Path, monk
     out = runner.resume_task(tid)
     assert out["status"] == "completed"
     assert tried_models[0] == last_model
-    assert out["active_model"] == DEFAULT_FAILOVER_CHAIN[0]
+    assert out["active_model"] == EXECUTOR_CHAIN[0]
 
 
 def test_daily_429_puts_model_on_cooldown_for_rest_of_run(isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1026,6 +1031,7 @@ def test_transient_503_retries_once_after_2_5s_before_advancing(
     runner = TaskRunner(
         interactions_client=InteractionsClient(client=fake_client),
         store=store,
+        model_chain=("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"),
         enable_local_fallback=False,
     )
     out = runner.start_task("Transient 503 retry progression")
@@ -1175,3 +1181,162 @@ def test_planner_and_actor_prompts_enforce_windows_and_step_scoping(isolated_dat
         assert "Avoid Unix-only commands" in sys_txt
         assert "ONLY the current step_index" in sys_txt
         assert "status=denied" in sys_txt
+
+
+def test_role_based_routing_uses_planner_and_executor_chains(isolated_data_dir: Path) -> None:
+    store = CheckpointStore(isolated_data_dir / "jarvis_memory.db")
+    call_log: List[Dict[str, Any]] = []
+    event_order: List[str] = []
+    verify_calls = 0
+
+    def handler(kwargs: Dict[str, Any], idx: int) -> Any:
+        nonlocal verify_calls
+        call_log.append(kwargs)
+        rf = kwargs.get("response_format")
+        if rf and "steps" in json.dumps(rf):
+            event_order.append(f"api_plan:{kwargs['model']}:{kwargs['generation_config']['thinking_level']}")
+            assert kwargs["model"] == PLANNER_CHAIN[0] == "gemini-4-hydrogen"
+            assert kwargs["generation_config"]["thinking_level"] == "high"
+            assert kwargs["timeout"] == 120.0
+            is_replan = len([c for c in call_log if c.get("response_format") and "steps" in json.dumps(c["response_format"])]) > 1
+            if is_replan:
+                plan = PlanOutput(steps=[{"description": "Recovered step", "phase": "act", "expected_postcondition": "done"}])
+            else:
+                plan = PlanOutput(steps=[{"description": "Flaky routine step", "phase": "act", "expected_postcondition": "done"}])
+            return _make_interaction(f"rb_plan_{idx}", output_text=plan.model_dump_json())
+
+        if rf and "verified" in json.dumps(rf):
+            verify_calls += 1
+            assert kwargs["model"] == EXECUTOR_CHAIN[0] == "gemini-3.6-flash"
+            assert kwargs["generation_config"]["thinking_level"] == "medium"
+            assert kwargs["timeout"] == 45.0
+            if verify_calls <= 2:
+                return _make_interaction(f"rb_ver_{idx}", output_text=VerificationOutput(verified=False, reason="retry needed").model_dump_json())
+            return _make_interaction(f"rb_ver_{idx}", output_text=VerificationOutput(verified=True, reason="ok").model_dump_json())
+
+        # ACT turn must switch to EXECUTOR_CHAIN[0] (gemini-3.6-flash), never inherit Hydrogen's interaction ID
+        assert kwargs["model"] == EXECUTOR_CHAIN[0] == "gemini-3.6-flash"
+        assert kwargs["generation_config"]["thinking_level"] == "low"
+        assert kwargs["timeout"] == 45.0
+        if "Flaky routine step" in str(kwargs["input"]) and kwargs.get("previous_interaction_id"):
+            assert not str(kwargs["previous_interaction_id"]).startswith("rb_plan_")
+        return _make_interaction(f"rb_act_{idx}", output_text="act done")
+
+    def on_event(evt: Dict[str, Any]) -> None:
+        if evt.get("type") == "planning_started":
+            event_order.append(f"log_planning:{evt['model']}:{evt['thinking_level']}")
+            formatted = _format_cli_event(evt)
+            assert f"[PLANNING] model={evt['model']} thinking={evt['thinking_level']}" in formatted
+
+    fake_client, _api = _make_fake_client(handler)
+    runner = TaskRunner(
+        interactions_client=InteractionsClient(client=fake_client),
+        store=store,
+        enable_local_fallback=False,
+        on_event=on_event,
+    )
+    out = runner.start_task("Verify role-based routing")
+    assert out["status"] == "completed"
+    # Pre-call [PLANNING] log MUST fire BEFORE each planner API call
+    assert event_order == [
+        "log_planning:gemini-4-hydrogen:high",
+        "api_plan:gemini-4-hydrogen:high",
+        "log_planning:gemini-4-hydrogen:high",
+        "api_plan:gemini-4-hydrogen:high",
+    ]
+
+
+def test_empty_search_files_does_not_auto_verify(isolated_data_dir: Path, tmp_path: Path) -> None:
+    workspace = tmp_path / "empty_ws"
+    workspace.mkdir(parents=True, exist_ok=True)
+    tools = build_default_tool_map(base_dir=workspace, allowed_write_roots=(workspace,))
+    verify_thinking_levels: List[str] = []
+
+    def handler(kwargs: Dict[str, Any], idx: int) -> Any:
+        rf = kwargs.get("response_format")
+        inp = kwargs.get("input")
+        if rf and "steps" in json.dumps(rf):
+            plan = PlanOutput(
+                steps=[
+                    {
+                        "description": "Search missing files",
+                        "phase": "act",
+                        "tool_name": "search_files",
+                        "tool_args": {"root": ".", "pattern": "*.nonexistent"},
+                        "expected_postcondition": "matching files found",
+                    }
+                ]
+            )
+            return _make_interaction("es_plan", output_text=plan.model_dump_json())
+        if rf and "verified" in json.dumps(rf):
+            verify_thinking_levels.append(kwargs["generation_config"]["thinking_level"])
+            return _make_interaction("es_ver", output_text=VerificationOutput(verified=True, reason="confirmed empty").model_dump_json())
+        if isinstance(inp, list):
+            assert inp[0]["result"]["ok"] is True
+            assert inp[0]["result"]["matches"] == []
+            assert inp[0]["result"]["count"] == 0
+            return _make_interaction("es_done", output_text="no matches")
+        return _make_interaction("es_call", steps=[_fn_call_step("ec_1", "search_files", {"root": ".", "pattern": "*.nonexistent"})])
+
+    fake_client, _api = _make_fake_client(handler)
+    store = CheckpointStore(isolated_data_dir / "jarvis_memory.db")
+    runner = TaskRunner(
+        interactions_client=InteractionsClient(client=fake_client),
+        store=store,
+        tool_map=tools,
+        enable_local_fallback=False,
+    )
+    out = runner.start_task("Check empty search does not auto-verify")
+    assert out["status"] == "completed"
+    assert verify_thinking_levels == ["medium"]
+
+
+def test_write_file_always_triggers_medium_llm_verification(isolated_data_dir: Path, tmp_path: Path) -> None:
+    workspace = tmp_path / "write_ws"
+    workspace.mkdir(parents=True, exist_ok=True)
+    tools = build_default_tool_map(base_dir=workspace, allowed_write_roots=(workspace,))
+    broker = CliPermissionBroker(
+        auto_approve_safe=True,
+        interactive=False,
+        audit_log_path=isolated_data_dir / "wf_audit.jsonl",
+    )
+    verify_thinking_levels: List[str] = []
+
+    def handler(kwargs: Dict[str, Any], idx: int) -> Any:
+        rf = kwargs.get("response_format")
+        inp = kwargs.get("input")
+        if rf and "steps" in json.dumps(rf):
+            # Even with phase="verification", a mutation tool (write_file) MUST still trigger LLM VERIFY
+            plan = PlanOutput(
+                steps=[
+                    {
+                        "description": "Write verification file",
+                        "phase": "verification",
+                        "tool_name": "write_file",
+                        "tool_args": {"path": "check.txt", "content": "verified"},
+                        "expected_postcondition": "check.txt contains verified",
+                    }
+                ]
+            )
+            return _make_interaction("wf_plan", output_text=plan.model_dump_json())
+        if rf and "verified" in json.dumps(rf):
+            verify_thinking_levels.append(kwargs["generation_config"]["thinking_level"])
+            return _make_interaction("wf_ver", output_text=VerificationOutput(verified=True, reason="file written").model_dump_json())
+        if isinstance(inp, list):
+            assert inp[0]["result"]["ok"] is True
+            return _make_interaction("wf_done", output_text="wrote check.txt")
+        return _make_interaction("wf_call", steps=[_fn_call_step("wc_1", "write_file", {"path": "check.txt", "content": "verified"})])
+
+    fake_client, _api = _make_fake_client(handler)
+    store = CheckpointStore(isolated_data_dir / "jarvis_memory.db")
+    runner = TaskRunner(
+        interactions_client=InteractionsClient(client=fake_client, permission_broker=broker),
+        store=store,
+        tool_map=tools,
+        permission_broker=broker,
+        enable_local_fallback=False,
+    )
+    out = runner.start_task("Ensure write_file always triggers LLM verify")
+    assert out["status"] == "completed"
+    assert (workspace / "check.txt").read_text(encoding="utf-8") == "verified"
+    assert verify_thinking_levels == ["medium"]

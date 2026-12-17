@@ -3,8 +3,11 @@
 Features:
   - Durable SQLite checkpointing via ``CheckpointStore`` after every planned
     step, tool execution, and verification check.
-  - Explicit Free-Tier model failover chain:
-    ``["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-hydrogen"]``
+  - Role-based cloud failover chains (preserving ``--model`` override first):
+    - ``PLANNER_CHAIN`` (``plan`` / ``replan``):
+      ``["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]``
+    - ``EXECUTOR_CHAIN`` (routine ``act`` / ``verify``):
+      ``["gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-hydrogen"]``
     followed by Jarvis's local Ollama Qwen provider when reachable with the model installed.
   - Full-chain rotation on resume (``[active_model, *all_other_chain_models]``),
     per-process daily-quota ``429`` cooldown skipping, and 1 short ``2.5s`` retry
@@ -38,9 +41,11 @@ import requests
 from jarvis.engine.checkpoint_store import CheckpointStore, get_checkpoint_store
 from jarvis.engine.interactions_client import (
     DEFAULT_FAILOVER_CHAIN,
+    EXECUTOR_CHAIN,
     ExpiredInteractionError,
     InteractionResult,
     InteractionsClient,
+    PLANNER_CHAIN,
     ToolCallEvent,
     build_tool_declarations,
     extract_http_status,
@@ -50,6 +55,7 @@ from jarvis.engine.interactions_client import (
     select_thinking_level,
 )
 from jarvis.engine.tools_adapter import (
+    BUILTIN_GATED_WRITE_TOOLS,
     BUILTIN_SAFE_READ_TOOLS,
     CliPermissionBroker,
     build_default_tool_map,
@@ -208,31 +214,65 @@ def _is_ok_tool_result(result: Any) -> bool:
     return isinstance(result, Mapping) and result.get("ok") is True and not result.get("error")
 
 
-def _has_nonempty_read_output(ev: ToolCallEvent) -> bool:
-    if not _is_ok_tool_result(ev.result):
-        return False
+def _has_nonempty_payload(ev: ToolCallEvent) -> bool:
+    """Return True only when a tool returned actual non-empty data (not just ok=True)."""
     res = ev.result
+    if isinstance(res, str):
+        return bool(res.strip())
+    if not _is_ok_tool_result(res):
+        return False
+
     if ev.name == "read_file":
-        return bool(str(res.get("content") or ""))
+        return bool(str(res.get("content") or "").strip())
     if ev.name == "list_directory":
-        return isinstance(res.get("entries"), list) and len(res) > 1
+        entries = res.get("entries")
+        count = int(res.get("count", len(entries) if isinstance(entries, list) else 0) or 0)
+        return isinstance(entries, list) and len(entries) > 0 and count > 0
     if ev.name == "search_files":
-        return isinstance(res.get("matches"), list) and len(res) > 1
-    return len(res) > 1
+        matches = res.get("matches")
+        count = int(res.get("count", len(matches) if isinstance(matches, list) else 0) or 0)
+        return isinstance(matches, list) and len(matches) > 0 and count > 0
+
+    # Generic non-mutation verification tool payload check
+    for key in ("content", "entries", "matches", "output", "data", "items", "results"):
+        val = res.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+        if isinstance(val, (list, dict)) and len(val) > 0:
+            return True
+    if isinstance(res.get("count"), int) and res["count"] > 0:
+        return True
+    return any(k != "ok" and bool(v) for k, v in res.items())
 
 
 def _should_skip_verify_llm(step: Mapping[str, Any], act_res: InteractionResult) -> bool:
-    """Return True when ACT already produced deterministic ok=True evidence."""
+    """Allow skipping LLM VERIFY ONLY for clean non-mutation read/verification steps with real data.
+
+    Always returns False (forcing real LLM verification at thinking_level='medium') for:
+      - mutations (``write_file``, ``run_shell_command``)
+      - any denied or errored tool call
+      - empty search/read/list results (e.g., ``matches=[]`` / ``count=0``)
+      - multi-tool synthesis steps (``len(events) > 1``)
+    """
     events = act_res.tool_events
     if not events or any(ev.denied or ev.is_error for ev in events):
         return False
-    if not all(_is_ok_tool_result(ev.result) for ev in events):
+    # Never auto-verify mutations (write_file, run_shell_command)
+    if any(ev.name in BUILTIN_GATED_WRITE_TOOLS for ev in events):
         return False
+    # Multi-tool synthesis steps always need a real LLM verification turn
+    if len(events) != 1:
+        return False
+
+    ev = events[0]
+    if not _is_ok_tool_result(ev.result):
+        return False
+
     step_phase = str(step.get("phase") or "").strip().lower()
     if step_phase == "verification":
-        return True
-    if all(ev.name in BUILTIN_SAFE_READ_TOOLS for ev in events):
-        return all(_has_nonempty_read_output(ev) for ev in events)
+        return _has_nonempty_payload(ev)
+    if ev.name in BUILTIN_SAFE_READ_TOOLS:
+        return _has_nonempty_payload(ev)
     return False
 
 
@@ -292,6 +332,8 @@ class TaskRunner:
         allowed_write_roots: Optional[Sequence[Path]] = None,
         permission_broker: Optional[PermissionBroker] = None,
         model_chain: Optional[Sequence[str]] = None,
+        planner_chain: Optional[Sequence[str]] = None,
+        executor_chain: Optional[Sequence[str]] = None,
         max_replans: int = DEFAULT_MAX_REPLANS,
         max_step_attempts: int = DEFAULT_MAX_STEP_ATTEMPTS,
         max_tool_rounds: int = DEFAULT_MAX_TOOL_ROUNDS,
@@ -316,11 +358,33 @@ class TaskRunner:
             )
         else:
             self.tool_map = {}
-        self.model_chain: Tuple[str, ...] = tuple(
-            str(m).strip() for m in (model_chain or DEFAULT_FAILOVER_CHAIN) if str(m).strip()
-        )
-        if not self.model_chain:
-            raise ValueError("model_chain must contain at least one model ID.")
+        if planner_chain is not None:
+            self.planner_chain: Tuple[str, ...] = tuple(
+                dict.fromkeys(str(m).strip() for m in planner_chain if str(m).strip())
+            )
+        elif model_chain is not None:
+            self.planner_chain = tuple(
+                dict.fromkeys(str(m).strip() for m in model_chain if str(m).strip())
+            )
+        else:
+            self.planner_chain = PLANNER_CHAIN
+
+        if executor_chain is not None:
+            self.executor_chain: Tuple[str, ...] = tuple(
+                dict.fromkeys(str(m).strip() for m in executor_chain if str(m).strip())
+            )
+        elif model_chain is not None:
+            self.executor_chain = tuple(
+                dict.fromkeys(str(m).strip() for m in model_chain if str(m).strip())
+            )
+        else:
+            self.executor_chain = EXECUTOR_CHAIN
+
+        if not self.planner_chain or not self.executor_chain:
+            raise ValueError("planner_chain and executor_chain must each contain at least one model ID.")
+        # Keep model_chain attribute pointing to planner_chain for backwards compatibility
+        self.model_chain: Tuple[str, ...] = self.planner_chain
+        self._last_turn_role_by_task: Dict[str, str] = {}
         self.max_replans = max(0, int(max_replans))
         self.max_step_attempts = max(1, int(max_step_attempts))
         self.max_tool_rounds = max(1, int(max_tool_rounds))
@@ -358,11 +422,23 @@ class TaskRunner:
         task = self.store.get_task(task_id, include_steps=False)
         return bool(task and task.get("status") == "paused")
 
-    def _ordered_models_starting_from(self, preferred_model: Optional[str]) -> List[str]:
-        """Put ``preferred_model`` first and rotate through all other chain models."""
-        if preferred_model and preferred_model in self.model_chain:
-            return [preferred_model, *(m for m in self.model_chain if m != preferred_model)]
-        return list(self.model_chain)
+    def _is_planner_phase(self, phase: str) -> bool:
+        norm = str(phase or "").strip().lower()
+        return norm in ("plan", "planning", "initial_plan", "replan", "re_plan", "re-plan", "recovery", "recover")
+
+    def _chain_for_phase(self, phase: str) -> Tuple[str, ...]:
+        return self.planner_chain if self._is_planner_phase(phase) else self.executor_chain
+
+    def _ordered_models_starting_from(
+        self,
+        preferred_model: Optional[str],
+        chain: Optional[Sequence[str]] = None,
+    ) -> List[str]:
+        """Put ``preferred_model`` first and rotate through all other models in ``chain``."""
+        target_chain = tuple(chain) if chain is not None else self.model_chain
+        if preferred_model and preferred_model in target_chain:
+            return [preferred_model, *(m for m in target_chain if m != preferred_model)]
+        return list(target_chain)
 
     def _is_model_on_cooldown(self, model_name: str) -> bool:
         return model_name in self._daily_cooldown_models or _is_process_daily_cooldown(model_name)
@@ -494,9 +570,28 @@ class TaskRunner:
         task = self.store.get_task(task_id, include_steps=False) or {}
         persisted_model = str(task.get("active_model") or "").strip()
         persisted_prev_id = task.get("last_interaction_id")
-        # Never carry a local provider model ID into cloud model ordering
-        preferred_cloud = persisted_model if persisted_model in self.model_chain else self.model_chain[0]
-        candidate_models = self._ordered_models_starting_from(preferred_cloud)
+        role = "planner" if self._is_planner_phase(phase) else "executor"
+        role_chain = self._chain_for_phase(phase)
+        last_role = self._last_turn_role_by_task.get(task_id)
+
+        if role == "planner":
+            # Planning & re-planning always prefer the top of PLANNER_CHAIN (gemini-4-hydrogen first).
+            preferred_cloud = role_chain[0]
+        elif (
+            last_role == "planner"
+            and self.executor_chain != self.planner_chain
+            and not self._is_model_on_cooldown(self.executor_chain[0])
+        ):
+            # Transitioning from planner -> executor under role-based routing: start at EXECUTOR_CHAIN[0] (gemini-3.6-flash).
+            preferred_cloud = role_chain[0]
+        elif not persisted_model or persisted_model not in role_chain:
+            preferred_cloud = role_chain[0]
+        else:
+            # Resuming, staying within executor turns, or using a single explicit model_chain override:
+            # rotate starting from persisted active_model so we do not jump back onto a failing model.
+            preferred_cloud = persisted_model
+
+        candidate_models = self._ordered_models_starting_from(preferred_cloud, role_chain)
         active_candidates = [m for m in candidate_models if not self._is_model_on_cooldown(m)]
         skipped_cooldown = [m for m in candidate_models if self._is_model_on_cooldown(m)]
         for skipped in skipped_cooldown:
@@ -525,15 +620,16 @@ class TaskRunner:
                 )
                 turn_input = f"{checkpoint_ctx}\n\n---\n{prompt}"
                 self.store.update_task(task_id, active_model=model_name, last_interaction_id=None)
-                err_status = extract_http_status(last_error) if last_error is not None else None
-                self._emit(
-                    "model_failover",
-                    task_id,
-                    model=model_name,
-                    previous_model=persisted_model,
-                    status_code=err_status,
-                    reason=redact_secrets(str(last_error))[:180] if last_error else "",
-                )
+                if last_error is not None:
+                    err_status = extract_http_status(last_error)
+                    self._emit(
+                        "model_failover",
+                        task_id,
+                        model=model_name,
+                        previous_model=persisted_model,
+                        status_code=err_status,
+                        reason=redact_secrets(str(last_error))[:180],
+                    )
             else:
                 turn_input = prompt
 
@@ -541,6 +637,14 @@ class TaskRunner:
             expired_replayed = False
             retried_503 = False
             while True:
+                if role == "planner":
+                    self._emit(
+                        "planning_started",
+                        task_id,
+                        model=model_name,
+                        thinking_level=select_thinking_level(phase, model_name),
+                        phase=phase,
+                    )
                 try:
                     result = self.interactions.run_with_tools(
                         input_payload=turn_input,
@@ -558,6 +662,7 @@ class TaskRunner:
                     if response_schema is not None and result.parsed is None:
                         result.parsed = _parse_json_model(result.text, response_schema)
 
+                    self._last_turn_role_by_task[task_id] = role
                     self.store.update_task(
                         task_id,
                         active_model=model_name,
@@ -785,7 +890,20 @@ class TaskRunner:
                     self._emit("missing_tool", task_id, step_index=sidx, reason=msg)
                     return self.store.update_task(task_id, status="failed", error_summary=msg)
 
-                active_model = str((self.store.get_task(task_id, include_steps=False) or {}).get("active_model") or self.model_chain[0])
+                persisted_act_model = str(
+                    (self.store.get_task(task_id, include_steps=False) or {}).get("active_model")
+                    or self.executor_chain[0]
+                )
+                if (
+                    self._last_turn_role_by_task.get(task_id) == "planner"
+                    or persisted_act_model not in self.executor_chain
+                ):
+                    active_model = next(
+                        (m for m in self.executor_chain if not self._is_model_on_cooldown(m)),
+                        self.executor_chain[0],
+                    )
+                else:
+                    active_model = persisted_act_model
                 act_phase = str(step.get("phase") or "act")
                 act_thinking = select_thinking_level(act_phase, active_model)
 
@@ -1112,6 +1230,8 @@ def _format_cli_event(evt: Dict[str, Any]) -> str:
     lat = evt.get("latency_ms")
     lat_str = f" latency={int(lat)}ms" if lat is not None else ""
 
+    if etype == "planning_started":
+        return f"[{ts}] [PLANNING] model={model} thinking={thinking}"
     if etype == "plan_saved":
         phase = "REPLAN" if evt.get("is_replan") else "PLAN"
         return (
@@ -1209,13 +1329,16 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
         interactive=False if args.non_interactive else None,
     )
     tool_map = build_default_tool_map(base_dir=workspace_path)
-    chain = (
-        tuple(dict.fromkeys([args.model.strip(), *DEFAULT_FAILOVER_CHAIN]))
-        if args.model and args.model.strip()
-        else DEFAULT_FAILOVER_CHAIN
-    )
+    if args.model and args.model.strip():
+        override = args.model.strip()
+        p_chain = tuple(dict.fromkeys([override, *PLANNER_CHAIN]))
+        e_chain = tuple(dict.fromkeys([override, *EXECUTOR_CHAIN]))
+    else:
+        p_chain = PLANNER_CHAIN
+        e_chain = EXECUTOR_CHAIN
     runner = TaskRunner(
-        model_chain=chain,
+        planner_chain=p_chain,
+        executor_chain=e_chain,
         tool_map=tool_map,
         permission_broker=broker,
         max_replans=args.max_replans,

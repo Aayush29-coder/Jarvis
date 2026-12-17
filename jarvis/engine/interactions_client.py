@@ -87,14 +87,25 @@ logger = logging.getLogger(__name__)
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
-# Free-Tier friendly failover chain
-DEFAULT_FAILOVER_CHAIN: Tuple[str, ...] = (
+# Role-Based Routing chains (Free-Tier friendly + preserves planning depth)
+PLANNER_CHAIN: Tuple[str, ...] = (
+    COMPLEX_MODEL,
     "gemini-3.8-flash",
     "gemini-3.6-flash",
     FAST_MODEL,
     "gemini-3.1-flash-lite",
+)
+
+EXECUTOR_CHAIN: Tuple[str, ...] = (
+    "gemini-3.6-flash",
+    "gemini-3.8-flash",
+    FAST_MODEL,
+    "gemini-3.1-flash-lite",
     COMPLEX_MODEL,
 )
+
+# Backwards-compatible default alias (planner-first order)
+DEFAULT_FAILOVER_CHAIN: Tuple[str, ...] = PLANNER_CHAIN
 
 # SDK retry cap for google-genai==2.34.0 (prevents Issue #3260 / Retry-After sleeps).
 # _gaos._translate_retry_config treats `http_status_codes=[]` as falsy (falling back
@@ -107,7 +118,7 @@ DEFAULT_SDK_RETRY_STATUS_CODES: Tuple[int, ...] = (408,)
 DEFAULT_SDK_INITIAL_DELAY_S = 0.5
 DEFAULT_SDK_MAX_DELAY_S = 2.0
 DEFAULT_PLAN_TIMEOUT_S = 120.0
-DEFAULT_STEP_TIMEOUT_S = 60.0
+DEFAULT_STEP_TIMEOUT_S = 45.0
 DEFAULT_INTERACTION_TIMEOUT_S = DEFAULT_PLAN_TIMEOUT_S
 DEFAULT_INTERACTION_TIMEOUT_MS = int(DEFAULT_PLAN_TIMEOUT_S * 1000)
 
@@ -338,7 +349,7 @@ def _forbids_minimal_thinking(model: str) -> bool:
 
 
 def timeout_for_phase(phase: str) -> float:
-    """Return per-call timeout: 120s for planning/re-planning, 60s for ACT/VERIFY."""
+    """Return per-call timeout: 120s for planning/re-planning, 45s for ACT/VERIFY."""
     norm = re.sub(r"\s+", "_", str(phase or "default").strip().lower())
     if norm in _PLANNING_PHASES or any(tok in norm for tok in ("plan", "replan", "recover")):
         return DEFAULT_PLAN_TIMEOUT_S
@@ -346,36 +357,26 @@ def timeout_for_phase(phase: str) -> float:
 
 
 def select_thinking_level(phase: str, model: str) -> str:
-    """Two-speed reasoning router enforcing model-specific guardrails.
+    """Role-based reasoning router enforcing model-specific guardrails.
 
     Rules:
-      - Re-planning / recovery / tough reasoning -> ``"high"``.
-      - Initial planning: ``"medium"`` on ``gemini-3.8-flash`` / ``gemini-3.6-flash``
-        (and other fast models); ``"high"`` on ``gemini-4-hydrogen`` / ``gemini-4-carbon``.
-      - Routine ACT / tool execution and VERIFY calls -> ``"low"``.
-      - Standard synthesis / review -> ``"medium"``.
+      - Initial ``plan`` and ``replan`` / recovery / tough reasoning -> ``"high"``.
+      - Routine ACT / tool execution -> ``"low"``.
+      - Verification / synthesis / review -> ``"medium"``.
       - NEVER returns ``"minimal"`` for ``gemini-4-hydrogen``, ``gemini-4-carbon``,
         ``gemini-3.8-flash``, or ``gemini-3.6-flash``.
     """
     norm_phase = re.sub(r"\s+", "_", str(phase or "default").strip().lower())
-    low_model = str(model or "").strip().lower()
-    is_g4 = is_gemini_4_text_model(low_model) or any(
-        low_model == m or low_model.startswith(f"{m}-") for m in _HIGH_ONLY_PLAN_MODELS
-    )
 
-    if norm_phase in _REPLAN_PHASES:
+    if norm_phase in _PLANNING_PHASES:
         desired = "high"
-    elif norm_phase in _INITIAL_PLAN_PHASES:
-        desired = "high" if is_g4 else "medium"
-    elif norm_phase in _ROUTINE_PHASES or norm_phase in _VERIFY_PHASES:
+    elif norm_phase in _ROUTINE_PHASES:
         desired = "low"
-    elif norm_phase in _SYNTHESIS_PHASES:
+    elif norm_phase in _VERIFY_PHASES or norm_phase in _SYNTHESIS_PHASES:
         desired = "medium"
-    elif any(tok in norm_phase for tok in ("replan", "recover", "debug", "reason")):
+    elif any(tok in norm_phase for tok in ("plan", "replan", "recover", "debug", "reason")):
         desired = "high"
-    elif "plan" in norm_phase:
-        desired = "high" if is_g4 else "medium"
-    elif any(tok in norm_phase for tok in ("act", "exec", "tool", "routine", "verif")):
+    elif any(tok in norm_phase for tok in ("act", "exec", "tool", "routine")):
         desired = "low"
     else:
         desired = "medium"
@@ -1008,6 +1009,8 @@ class InteractionsClient:
 
 
 __all__ = [
+    "PLANNER_CHAIN",
+    "EXECUTOR_CHAIN",
     "DEFAULT_FAILOVER_CHAIN",
     "DEFAULT_PLANNING_MIN_OUTPUT_TOKENS",
     "DEFAULT_SDK_RETRY_ATTEMPTS",

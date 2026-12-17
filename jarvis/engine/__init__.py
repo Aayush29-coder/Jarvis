@@ -17,6 +17,8 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
     "STEP_STATUSES": ("jarvis.engine.checkpoint_store", "STEP_STATUSES"),
     "get_checkpoint_store": ("jarvis.engine.checkpoint_store", "get_checkpoint_store"),
     # interactions_client
+    "PLANNER_CHAIN": ("jarvis.engine.interactions_client", "PLANNER_CHAIN"),
+    "EXECUTOR_CHAIN": ("jarvis.engine.interactions_client", "EXECUTOR_CHAIN"),
     "DEFAULT_FAILOVER_CHAIN": ("jarvis.engine.interactions_client", "DEFAULT_FAILOVER_CHAIN"),
     "DEFAULT_PLANNING_MIN_OUTPUT_TOKENS": ("jarvis.engine.interactions_client", "DEFAULT_PLANNING_MIN_OUTPUT_TOKENS"),
     "DEFAULT_SDK_RETRY_ATTEMPTS": ("jarvis.engine.interactions_client", "DEFAULT_SDK_RETRY_ATTEMPTS"),
