@@ -229,6 +229,9 @@ def sync_external_file_logs_to_fts(*, force: bool = False) -> Dict[str, Any]:
 
     Skips unchanged files via (mtime_ns, size) recorded in `sync_meta` so startup/sync stays fast.
     """
+    from jarvis.core.reset import is_factory_resetting
+    if is_factory_resetting():
+        return {"scanned": 0, "indexed_files": 0, "messages_inserted": 0, "skipped": "factory_resetting"}
     from jarvis.memory import ai_memory_bridge as amb
 
     data_root = _data_dir()
@@ -886,6 +889,9 @@ def promote_facts_to_own_memory(
     source: str = "promoted",
 ) -> int:
     """Upsert durable facts into Tier 1 (`facts` + `facts_fts` via trigger + ChromaDB best-effort)."""
+    from jarvis.core.reset import is_factory_resetting
+    if is_factory_resetting():
+        return 0
     from jarvis.memory import memory
 
     if not facts:
@@ -966,7 +972,12 @@ def record_recalled_external_hits(
 
 def flush_pending_external_promotions(core: Any) -> int:
     """Promote queued Tier 3 recalled facts into Tier 1 `own_memory` with provider source metadata."""
+    from jarvis.core.reset import is_factory_resetting
     buf = getattr(core, "_pending_external_promotions", None)
+    if is_factory_resetting():
+        if buf is not None:
+            buf.clear()
+        return 0
     if not buf:
         return 0
     items = list(buf)

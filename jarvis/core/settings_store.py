@@ -230,6 +230,9 @@ def load_settings() -> Dict[str, Any]:
 
 def save_settings(patch: Dict[str, Any]) -> Dict[str, Any]:
     """Atomically merge `patch` into DATA_DIR / 'settings.json' and return full settings."""
+    from jarvis.core.reset import is_factory_resetting
+    if is_factory_resetting():
+        return default_settings()
     spath = _get_settings_path()
     with _LOCK:
         current = default_settings()
@@ -279,9 +282,12 @@ def save_settings(patch: Dict[str, Any]) -> Dict[str, Any]:
 
 def reset_settings() -> Dict[str, Any]:
     """Reset settings.json back to fresh default_settings() (for Factory Reset)."""
-    spath = _get_settings_path()
+    from jarvis.core.reset import is_factory_resetting
     fresh = default_settings()
     fresh["setup_completed"] = False
+    if is_factory_resetting():
+        return fresh
+    spath = _get_settings_path()
     with _LOCK:
         spath.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = spath.with_suffix(".json.tmp")

@@ -161,6 +161,9 @@ class FlightRecorder:
         turn_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Write one sanitized event record to `flight_recorder.jsonl`."""
+        from jarvis.core.reset import is_factory_resetting
+        if is_factory_resetting():
+            return {"event": str(event_type or "").strip() or "unknown", "skipped": "factory_resetting"}
         now_dt = datetime.now().astimezone()
         record: Dict[str, Any] = {
             "ts": now_dt.isoformat(timespec="milliseconds"),

@@ -289,6 +289,11 @@ class JarvisTrayApp:
 
 def main() -> None:
     """Entry point for running the JARVIS system tray controller."""
+    try:
+        from jarvis.core.reset import apply_pending_factory_reset
+        apply_pending_factory_reset()
+    except Exception:
+        pass
     if not _acquire_single_instance_mutex():
         sys.exit(0)
     JarvisTrayApp().run()

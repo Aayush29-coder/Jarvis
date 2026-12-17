@@ -47,6 +47,11 @@ def _get_conn() -> sqlite3.Connection:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.row_factory = sqlite3.Row
         _tls.conn = conn
+        try:
+            from jarvis.core.reset import register_sqlite_connection
+            register_sqlite_connection(conn)
+        except Exception:
+            pass
     return _tls.conn
 
 
@@ -452,6 +457,9 @@ def create_chat_session(
     session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create a persistent chat session row and return its metadata."""
+    from jarvis.core.reset import is_factory_resetting
+    if is_factory_resetting():
+        return {"id": "", "title": title, "created_at": "", "updated_at": "", "mode": mode, "message_count": 0}
     _init_sqlite()
     sid = (session_id or f"chat_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}").strip()
     eff_mode = "local" if str(mode or "").strip().lower() == "local" else "cloud"
@@ -476,6 +484,9 @@ def ensure_chat_session(
     first_user_text: str = "",
 ) -> Dict[str, Any]:
     """Ensure a chat session exists, auto-titling from the first user message when still 'New Chat'."""
+    from jarvis.core.reset import is_factory_resetting
+    if is_factory_resetting():
+        return {"id": (session_id or "").strip(), "title": "New Chat", "created_at": "", "updated_at": "", "mode": mode, "message_count": 0}
     _init_sqlite()
     sid = (session_id or "").strip()
     eff_mode = "local" if str(mode or "").strip().lower() == "local" else "cloud"
@@ -684,6 +695,9 @@ def append_session_turn(
     mode: str = "cloud",
 ):
     """Immediately commit a conversation turn to SQLite, update chat_sessions, and upsert into ChromaDB."""
+    from jarvis.core.reset import is_factory_resetting
+    if is_factory_resetting():
+        return
     u = (user_text or "").strip()
     j = (jarvis_text or "").strip()
     if not u and not j:
@@ -900,6 +914,9 @@ def upsert_chat_summary(
     force_deterministic: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Persist or refresh a compact summary row in chat_summaries for cross-chat recall."""
+    from jarvis.core.reset import is_factory_resetting
+    if is_factory_resetting():
+        return None
     _init_sqlite()
     sid = (session_id or "").strip()
     if not sid:
@@ -1205,6 +1222,9 @@ def check_due_reminders(mem_path: Path) -> List[str]:
 
 def _sync_reminders_to_json(mem_path: Path):
     """Write active reminders + daily_plan back to memory.json so watchdog stays happy."""
+    from jarvis.core.reset import is_factory_resetting
+    if is_factory_resetting():
+        return
     try:
         conn = _get_conn()
         rems = [dict(r) for r in conn.execute("SELECT * FROM reminders").fetchall()]
@@ -1236,6 +1256,9 @@ def _sync_reminders_to_json(mem_path: Path):
 
 def consolidate_session_memory(jarvis, mem_path: Path, session_id: str):
     """Background worker on session sleep/switch/close: refresh chat_summaries and extract facts."""
+    from jarvis.core.reset import is_factory_resetting
+    if is_factory_resetting():
+        return
     _init_sqlite()
     sid = (session_id or "").strip()
     if not sid:

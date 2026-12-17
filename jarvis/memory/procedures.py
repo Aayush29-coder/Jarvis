@@ -53,6 +53,11 @@ def _get_conn() -> sqlite3.Connection:
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.row_factory = sqlite3.Row
         _TLS.conn = conn
+        try:
+            from jarvis.core.reset import register_sqlite_connection
+            register_sqlite_connection(conn)
+        except Exception:
+            pass
     return _TLS.conn
 
 

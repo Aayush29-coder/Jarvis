@@ -34,6 +34,14 @@ if not getattr(sys, "frozen", False):
     if str(_PROJECT_ROOT) not in sys.path:
         sys.path.insert(0, str(_PROJECT_ROOT))
 
+# Run deferred Factory Reset wipe before opening any log file handler, DB, Vault, or WebView2
+if __name__ == "__main__":
+    try:
+        from jarvis.core.reset import apply_pending_factory_reset as _apply_pending_reset
+        _apply_pending_reset()
+    except Exception:
+        pass
+
 from jarvis.core.paths import APP_DIR, DATA_DIR, LOG_DIR
 
 if sys.stdout is None or sys.stderr is None:
@@ -338,7 +346,7 @@ def load_window_state(screens: Optional[List[Any]] = None) -> Dict[str, Any]:
 
 def save_window_state(state: Dict[str, Any]) -> Dict[str, Any]:
     """Atomically persist normal workspace window bounds to DATA_DIR / 'window_state.json'."""
-    path = get_window_state_path()
+    from jarvis.core.reset import is_factory_resetting
     clean = {
         "width": max(MIN_WIDTH, int(state.get("width") or DEFAULT_WIDTH)),
         "height": max(MIN_HEIGHT, int(state.get("height") or DEFAULT_HEIGHT)),
@@ -346,6 +354,9 @@ def save_window_state(state: Dict[str, Any]) -> Dict[str, Any]:
         "y": int(state["y"]) if state.get("y") is not None else None,
         "maximized": bool(state.get("maximized", False)),
     }
+    if is_factory_resetting():
+        return clean
+    path = get_window_state_path()
     with _STATE_LOCK:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".json.tmp")
@@ -503,6 +514,29 @@ class HudApi:
         self._save_timer: Optional[threading.Timer] = None
         self._lock = threading.Lock()
         self._win: Any = None
+
+    def clear_webview_data(self) -> bool:
+        """Clear WebView2 localStorage, sessionStorage, caches, IndexedDB, and cookies before reset."""
+        win = self._window()
+        if win is None:
+            return False
+        ok = True
+        try:
+            win.evaluate_js(
+                "try { localStorage.clear(); } catch (e) {} "
+                "try { sessionStorage.clear(); } catch (e) {} "
+                "try { if (window.caches && caches.keys) { caches.keys().then(function(ks){ ks.forEach(function(k){ caches.delete(k); }); }); } } catch (e) {} "
+                "try { if (window.indexedDB && indexedDB.databases) { indexedDB.databases().then(function(dbs){ dbs.forEach(function(d){ if (d && d.name) indexedDB.deleteDatabase(d.name); }); }); } } catch (e) {}"
+            )
+        except Exception:
+            ok = False
+        clear_cookies = getattr(win, "clear_cookies", None)
+        if callable(clear_cookies):
+            try:
+                clear_cookies()
+            except Exception:
+                ok = False
+        return ok
 
     def get_session_token(self) -> str:
         """Return the ephemeral per-launch HUD session token."""
@@ -915,6 +949,9 @@ class HudApi:
             if self._save_timer is not None:
                 self._save_timer.cancel()
                 self._save_timer = None
+        from jarvis.core.reset import is_factory_resetting
+        if is_factory_resetting():
+            return
         if self._mode == "workspace":
             try:
                 win = self._window()
@@ -1222,6 +1259,12 @@ def _run_startup_worker(
 
 
 def main() -> None:
+    try:
+        from jarvis.core.reset import apply_pending_factory_reset
+        apply_pending_factory_reset()
+    except Exception:
+        pass
+    webview_storage = str(DATA_DIR / "webview2")
     core_proc: Optional[subprocess.Popen] = None
     job_handle: Optional[int] = None
     show_event_handle: Optional[int] = None
@@ -1320,7 +1363,7 @@ def main() -> None:
             win.events.closed += _cleanup_backend
 
         if already_ready or win is None:
-            webview.start()
+            webview.start(storage_path=webview_storage, private_mode=True)
         else:
             webview.start(
                 func=lambda: _run_startup_worker(
@@ -1328,7 +1371,9 @@ def main() -> None:
                     session_token,
                     backend_managed=backend_managed,
                     set_proc_cb=_register_backend,
-                )
+                ),
+                storage_path=webview_storage,
+                private_mode=True,
             )
     except Exception:
         _log_hud_error(traceback.format_exc(), label="HUD crash")

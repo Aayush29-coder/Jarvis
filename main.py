@@ -11,6 +11,12 @@ if str(BASE_DIR) not in sys.path:
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
+    # Execute any deferred Factory Reset wipe BEFORE logging, SQLite, Vault, Settings, or pywebview
+    try:
+        from jarvis.core.reset import apply_pending_factory_reset as _apply_pending_reset
+        _apply_pending_reset()
+    except Exception:
+        pass
 
 try:
     import ctypes as _ctypes
@@ -470,7 +476,8 @@ class JarvisCore:
         self.settings: Dict[str, Any] = load_settings()
         self.setup_required: bool = needs_first_run_setup()
 
-        api_key = get_secret("gemini_api_key").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+        env_key = "" if self.setup_required else os.environ.get("GEMINI_API_KEY", "").strip()
+        api_key = get_secret("gemini_api_key").strip() or env_key
         self.api_key_ready = bool(api_key and "PASTE_YOUR" not in api_key)
         from jarvis.core.model_router import build_gemini_client
         self.client = build_gemini_client(api_key) if self.api_key_ready else None
@@ -891,7 +898,8 @@ class JarvisCore:
         self.settings = load_settings()
         self.setup_required = needs_first_run_setup()
         self.offline_mode = self.settings.get("default_mode") == "local"
-        api_key = get_secret("gemini_api_key").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+        env_key = "" if self.setup_required else os.environ.get("GEMINI_API_KEY", "").strip()
+        api_key = get_secret("gemini_api_key").strip() or env_key
         self.api_key_ready = bool(api_key and "PASTE_YOUR" not in api_key)
         from jarvis.core.model_router import build_gemini_client
         self.client = build_gemini_client(api_key) if self.api_key_ready else None
@@ -2291,18 +2299,21 @@ def request_graceful_shutdown(
         except Exception:
             pass
 
+    from jarvis.core.reset import is_factory_resetting
+
     active_sid = getattr(jarvis, "active_chat_session_id", None)
-    if active_sid:
+    if active_sid and not is_factory_resetting():
         try:
             from jarvis.memory.memory import upsert_chat_summary
             upsert_chat_summary(str(active_sid))
         except Exception:
             pass
-    try:
-        from jarvis.memory.waterfall import flush_pending_external_promotions
-        flush_pending_external_promotions(jarvis)
-    except Exception:
-        pass
+    if not is_factory_resetting():
+        try:
+            from jarvis.memory.waterfall import flush_pending_external_promotions
+            flush_pending_external_promotions(jarvis)
+        except Exception:
+            pass
 
     speaker = getattr(jarvis, "speaker", None)
     if speaker is not None and hasattr(speaker, "_stop"):
@@ -2385,7 +2396,11 @@ def _bind_local_server_socket(host: str, port: int) -> socket.socket:
 
 
 async def main():
+    from jarvis.core.reset import apply_pending_factory_reset, is_factory_resetting
+
+    apply_pending_factory_reset()
     jarvis = JarvisCore()
+    jarvis._is_live_server = True
     jarvis.loop = asyncio.get_running_loop()
     jarvis.load_modules()
 
@@ -2404,6 +2419,7 @@ async def main():
 
     uv_config = build_uvicorn_config(app, host=host, port=port)
     server = uvicorn.Server(uv_config)
+    jarvis._uvicorn_server = server
     bound_sock = _bind_local_server_socket(host, port)
     write_session_token_file(jarvis.hud_session_token)
     atexit.register(remove_session_token_file, jarvis.hud_session_token)
@@ -2448,15 +2464,16 @@ async def main():
     if getattr(jarvis, "audio_device_watcher", None) is not None:
         jarvis.audio_device_watcher.start()
 
-    try:
-        from jarvis.memory.waterfall import sync_external_file_logs_to_fts
-        threading.Thread(
-            target=sync_external_file_logs_to_fts,
-            daemon=True,
-            name="external-memory-fts-sync",
-        ).start()
-    except Exception:
-        pass
+    if not jarvis.setup_required:
+        try:
+            from jarvis.memory.waterfall import sync_external_file_logs_to_fts
+            threading.Thread(
+                target=sync_external_file_logs_to_fts,
+                daemon=True,
+                name="external-memory-fts-sync",
+            ).start()
+        except Exception:
+            pass
 
     try:
         await server.serve(sockets=[bound_sock])
@@ -2466,17 +2483,18 @@ async def main():
                 jarvis.audio_device_watcher.stop()
             except Exception:
                 pass
-        if getattr(jarvis, "active_chat_session_id", None):
+        if getattr(jarvis, "active_chat_session_id", None) and not is_factory_resetting():
             try:
                 from jarvis.memory.memory import upsert_chat_summary
                 upsert_chat_summary(str(jarvis.active_chat_session_id))
             except Exception:
                 pass
-        try:
-            from jarvis.memory.waterfall import flush_pending_external_promotions
-            flush_pending_external_promotions(jarvis)
-        except Exception:
-            pass
+        if not is_factory_resetting():
+            try:
+                from jarvis.memory.waterfall import flush_pending_external_promotions
+                flush_pending_external_promotions(jarvis)
+            except Exception:
+                pass
         remove_session_token_file(expected_token=jarvis.hud_session_token)
         try:
             bound_sock.close()

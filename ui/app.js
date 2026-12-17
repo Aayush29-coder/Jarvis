@@ -2899,22 +2899,46 @@
     r.readAsText(f);
   }
 
+  function _clearBrowserCaches() {
+    try { localStorage.clear(); } catch (e) {}
+    try { sessionStorage.clear(); } catch (e) {}
+    try {
+      if (window.caches && typeof caches.keys === 'function') {
+        caches.keys().then(function (ks) {
+          ks.forEach(function (k) { caches.delete(k); });
+        }).catch(function () {});
+      }
+    } catch (e) {}
+    var bridgePromise = Promise.resolve();
+    if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.clear_webview_data === 'function') {
+      bridgePromise = Promise.resolve(window.pywebview.api.clear_webview_data()).catch(function () {});
+    }
+    return bridgePromise;
+  }
+
   function triggerFactoryReset() {
     if (!resetArmed) {
       resetArmed = true;
       qs('factoryResetBtn').textContent = 'Confirm Wipe?';
-      setInlineMsg('saveMsg', 'Click "Confirm Wipe?" again to wipe vault and reset.', 'warn');
+      setInlineMsg('saveMsg', 'Click "Confirm Wipe?" again to wipe all Jarvis data and restart.', 'warn');
       return;
     }
     resetArmed = false;
-    setInlineMsg('saveMsg', 'Wiping vault and resetting...', '');
-    apiFetch('/api/settings/factory_reset', { method: 'POST' })
+    setInlineMsg('saveMsg', 'Clearing caches and scheduling factory reset...', '');
+    _clearBrowserCaches()
+      .then(function () {
+        return apiFetch('/api/factory-reset', { method: 'POST' });
+      })
       .then(function (r) { return r.json(); })
       .then(function (res) {
-        if (res.ok) {
-          applySettingsResponse(res);
-          qs('onboardingView').classList.remove('hidden');
-          switchView('chat');
+        if (res && res.ok) {
+          if (res.relaunching) {
+            setInlineMsg('saveMsg', 'Factory reset scheduled — restarting cleanly...', 'ok');
+          } else {
+            applySettingsResponse(res);
+            qs('onboardingView').classList.remove('hidden');
+            switchView('chat');
+          }
         } else {
           setInlineMsg('saveMsg', 'Factory reset failed.', 'err');
         }

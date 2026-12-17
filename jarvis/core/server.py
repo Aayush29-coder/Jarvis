@@ -962,17 +962,32 @@ def create_app(jarvis) -> FastAPI:
                 pass
             return JSONResponse({"ok": False, "error": safe_err}, status_code=500)
 
+    async def _execute_factory_reset() -> Dict[str, Any]:
+        from jarvis.core.reset import trigger_factory_reset
+        from jarvis.core.settings_store import default_settings
+
+        is_live = bool(getattr(jarvis, "_is_live_server", False))
+        # When launched directly via tray/main, relaunch cleanly after exit so Windows releases all locks
+        res = await asyncio.to_thread(
+            trigger_factory_reset,
+            jarvis=jarvis,
+            server=getattr(jarvis, "_uvicorn_server", None),
+            relaunch=is_live,
+            exit_process=is_live,
+        )
+        return {
+            **res,
+            "needs_setup": True,
+            "settings": default_settings(),
+        }
+
     @app.post("/api/settings/factory_reset", dependencies=[Depends(verify_hud_session)])
     async def factory_reset():
-        from jarvis.security.secrets_manager import wipe_all_secrets
-        from jarvis.core.settings_store import needs_first_run_setup, reset_settings
+        return await _execute_factory_reset()
 
-        wipe_all_secrets()
-        fresh = reset_settings()
-        if hasattr(jarvis, "reload_runtime_settings"):
-            jarvis.reload_runtime_settings()
-        jarvis.log_and_broadcast("Settings", "Factory reset completed. All secrets wiped.")
-        return {"ok": True, "needs_setup": needs_first_run_setup(), "settings": fresh}
+    @app.post("/api/factory-reset", dependencies=[Depends(verify_hud_session)])
+    async def factory_reset_v2():
+        return await _execute_factory_reset()
 
     @app.post("/api/settings/test", dependencies=[Depends(verify_hud_session)])
     async def test_settings_connection(payload: Dict[str, Any]):

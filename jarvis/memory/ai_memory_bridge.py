@@ -98,6 +98,11 @@ def _get_conn() -> sqlite3.Connection:
     _init_schema(conn)
     _TLS.conn = conn
     _TLS.db_path = str(db_path)
+    try:
+        from jarvis.core.reset import register_sqlite_connection
+        register_sqlite_connection(conn)
+    except Exception:
+        pass
     return conn
 
 
