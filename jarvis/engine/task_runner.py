@@ -1,0 +1,1268 @@
+"""Core Plan -> Act -> Verify -> Re-plan autonomous task engine.
+
+Features:
+  - Durable SQLite checkpointing via ``CheckpointStore`` after every planned
+    step, tool execution, and verification check.
+  - Explicit Free-Tier model failover chain:
+    ``["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-hydrogen"]``
+    followed by Jarvis's local Ollama Qwen provider when reachable with the model installed.
+  - Full-chain rotation on resume (``[active_model, *all_other_chain_models]``),
+    per-process daily-quota ``429`` cooldown skipping, and 1 short ``2.5s`` retry
+    on transient ``503`` errors only.
+  - Clean cross-model failover: clears ``previous_interaction_id`` and seeds the
+    new model with the compact SQLite checkpoint summary.
+  - Seamless ``400`` expired ``previous_interaction_id`` recovery via SQLite replay.
+  - Bounded re-planning (``max_replans``, default 2) when a step fails
+    verification twice (``max_step_attempts``, default 2).
+  - Sync & async API plus CLI harness:
+    ``python -m jarvis.engine.task_runner --goal "..."``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from datetime import datetime
+import json
+import logging
+from pathlib import Path
+import re
+import sys
+import threading
+import time
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Type, TypeVar
+
+from pydantic import BaseModel, Field, model_validator
+import requests
+
+from jarvis.engine.checkpoint_store import CheckpointStore, get_checkpoint_store
+from jarvis.engine.interactions_client import (
+    DEFAULT_FAILOVER_CHAIN,
+    ExpiredInteractionError,
+    InteractionResult,
+    InteractionsClient,
+    ToolCallEvent,
+    build_tool_declarations,
+    extract_http_status,
+    is_daily_quota_error,
+    is_failover_error,
+    is_transient_503_error,
+    select_thinking_level,
+)
+from jarvis.engine.tools_adapter import (
+    BUILTIN_SAFE_READ_TOOLS,
+    CliPermissionBroker,
+    build_default_tool_map,
+)
+from jarvis.security.permission_broker import PermissionBroker
+from jarvis.security.secrets_manager import redact_secrets
+
+logger = logging.getLogger(__name__)
+
+TModel = TypeVar("TModel", bound=BaseModel)
+
+DEFAULT_MAX_REPLANS = 2
+DEFAULT_MAX_STEP_ATTEMPTS = 2
+DEFAULT_MAX_TOOL_ROUNDS = 12
+DEFAULT_MAX_TOTAL_STEPS = 40
+TRANSIENT_503_RETRY_DELAY_S = 2.5
+OLLAMA_HEALTH_CHECK_TIMEOUT_S = 2.0
+OLLAMA_COLD_LOAD_TIMEOUT_S = 120.0
+
+_COOLDOWN_LOCK = threading.Lock()
+_PROCESS_DAILY_COOLDOWN_MODELS: set[str] = set()
+
+
+def clear_model_cooldowns() -> None:
+    """Clear the process-wide daily-quota 429 cooldown set."""
+    with _COOLDOWN_LOCK:
+        _PROCESS_DAILY_COOLDOWN_MODELS.clear()
+
+
+def _mark_process_daily_cooldown(model_name: str) -> None:
+    with _COOLDOWN_LOCK:
+        _PROCESS_DAILY_COOLDOWN_MODELS.add(str(model_name))
+
+
+def _is_process_daily_cooldown(model_name: str) -> bool:
+    with _COOLDOWN_LOCK:
+        return str(model_name) in _PROCESS_DAILY_COOLDOWN_MODELS
+
+
+_RUNTIME_RULES = (
+    "OS: Windows (PowerShell). Prefer list_directory, read_file, search_files, and "
+    "write_file over run_shell_command. Avoid Unix-only commands like head, tail, "
+    "grep, sed, or cat. "
+    "Step scoping: Execute ONLY the current step_index. Do not perform future steps "
+    "early (for example, do not write output files during an inspection step). "
+    "If a user denies a tool (status=denied), respect the denial and pivot to a safer "
+    "read-only alternative if available."
+)
+
+_PLANNER_SYSTEM_PROMPT = (
+    "You are Jarvis's autonomous task planner. Decompose the goal into concrete, "
+    "minimal, ordered executable steps. Every step MUST include a clear, testable "
+    "expected_postcondition describing how to verify success. Use ONLY tools listed "
+    "in Available tools. If accomplishing the goal requires a tool that is NOT in "
+    "Available tools (or no tools are available for a required local/external action), "
+    "do NOT invent tool names — populate missing_tools with the missing capability "
+    "names and explain why in rationale. "
+    f"{_RUNTIME_RULES} "
+    "Return strictly valid JSON matching the requested schema."
+)
+
+_ACTOR_SYSTEM_PROMPT = (
+    "You are Jarvis's autonomous task executor. Complete ONLY the current step "
+    "using ONLY the listed available tools when appropriate. Respect user approval "
+    "and safety checks; if a tool is denied or missing, report that clearly instead "
+    "of retrying it. "
+    f"{_RUNTIME_RULES} "
+    "When finished, summarize the concrete outcome observed."
+)
+
+_VERIFIER_SYSTEM_PROMPT = (
+    "You are Jarvis's strict step verifier. Compare the actual observed outcome "
+    "against expected_postcondition. Set verified=true ONLY if the evidence "
+    "clearly satisfies the postcondition; otherwise set verified=false and explain "
+    "the exact gap or error. Return strictly valid JSON matching the requested schema."
+)
+
+
+class PlanStep(BaseModel):
+    """Single planned step produced by the planner/re-planner."""
+
+    description: str = Field(..., min_length=1)
+    phase: str = Field(default="act")
+    tool_name: str = Field(default="")
+    tool_args: Dict[str, Any] = Field(default_factory=dict)
+    expected_postcondition: str = Field(..., min_length=1)
+
+
+class PlanOutput(BaseModel):
+    """Structured output returned by planning and re-planning turns."""
+
+    steps: List[PlanStep] = Field(default_factory=list)
+    rationale: str = Field(default="")
+    missing_tools: List[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _require_steps_or_missing_tools(self) -> "PlanOutput":
+        if not self.steps and not self.missing_tools:
+            raise ValueError("PlanOutput must contain at least one step or declare missing_tools.")
+        return self
+
+
+class MissingToolError(RuntimeError):
+    """Raised to abort immediately when a goal/step requires an unregistered tool."""
+
+
+class VerificationOutput(BaseModel):
+    """Structured output returned by step verification turns."""
+
+    verified: bool
+    reason: str
+    observed_outcome: str = Field(default="")
+
+
+def _strip_json_fences(raw: str) -> str:
+    s = str(raw or "").strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```(?:json)?\s*", "", s, flags=re.IGNORECASE)
+        s = re.sub(r"\s*```$", "", s)
+    return s.strip()
+
+
+def _parse_json_model(raw_text: str, schema_cls: Type[TModel]) -> TModel:
+    cleaned = _strip_json_fences(raw_text)
+    try:
+        return schema_cls.model_validate_json(cleaned)
+    except Exception:
+        return schema_cls.model_validate(json.loads(cleaned))
+
+
+def _format_tool_events(events: Sequence[ToolCallEvent]) -> str:
+    if not events:
+        return ""
+    parts: List[str] = []
+    for ev in events:
+        status = "DENIED" if ev.denied else ("ERROR" if ev.is_error else "OK")
+        try:
+            res_str = ev.result if isinstance(ev.result, str) else json.dumps(ev.result, ensure_ascii=False, default=str)
+        except Exception:
+            res_str = str(ev.result)
+        parts.append(f"[{ev.name} -> {status}] {redact_secrets(res_str)}")
+    return "\n".join(parts)
+
+
+def _format_act_outcome(result: InteractionResult) -> str:
+    chunks: List[str] = []
+    tools_text = _format_tool_events(result.tool_events)
+    if tools_text:
+        chunks.append(tools_text)
+    if result.text:
+        chunks.append(redact_secrets(result.text))
+    return "\n".join(chunks).strip()
+
+
+def _is_ok_tool_result(result: Any) -> bool:
+    return isinstance(result, Mapping) and result.get("ok") is True and not result.get("error")
+
+
+def _has_nonempty_read_output(ev: ToolCallEvent) -> bool:
+    if not _is_ok_tool_result(ev.result):
+        return False
+    res = ev.result
+    if ev.name == "read_file":
+        return bool(str(res.get("content") or ""))
+    if ev.name == "list_directory":
+        return isinstance(res.get("entries"), list) and len(res) > 1
+    if ev.name == "search_files":
+        return isinstance(res.get("matches"), list) and len(res) > 1
+    return len(res) > 1
+
+
+def _should_skip_verify_llm(step: Mapping[str, Any], act_res: InteractionResult) -> bool:
+    """Return True when ACT already produced deterministic ok=True evidence."""
+    events = act_res.tool_events
+    if not events or any(ev.denied or ev.is_error for ev in events):
+        return False
+    if not all(_is_ok_tool_result(ev.result) for ev in events):
+        return False
+    step_phase = str(step.get("phase") or "").strip().lower()
+    if step_phase == "verification":
+        return True
+    if all(ev.name in BUILTIN_SAFE_READ_TOOLS for ev in events):
+        return all(_has_nonempty_read_output(ev) for ev in events)
+    return False
+
+
+def _host_label(host: str) -> str:
+    return str(host or "http://127.0.0.1:11434").strip().rstrip("/").replace("http://", "").replace("https://", "")
+
+
+def _check_ollama_ready(timeout: float = OLLAMA_HEALTH_CHECK_TIMEOUT_S) -> Tuple[bool, str]:
+    """Run a 2s GET /api/tags check confirming Ollama is reachable and has the model."""
+    from jarvis.core.local_llm import _load_ollama_settings
+
+    cfg = _load_ollama_settings()
+    target_host = str(cfg.get("host") or "http://127.0.0.1:11434").strip().rstrip("/")
+    target_model = str(cfg.get("model") or "qwen3.5:4b").strip()
+    label = _host_label(target_host)
+
+    try:
+        resp = requests.get(f"{target_host}/api/tags", timeout=float(timeout))
+        if resp.status_code != 200:
+            return False, f"Ollama unavailable at {label} (HTTP {resp.status_code})"
+        payload = resp.json() if resp.content else {}
+    except Exception:
+        return False, f"Ollama unavailable at {label}"
+
+    raw_models = payload.get("models", []) if isinstance(payload, dict) else []
+    names = [
+        str(m.get("name") or m.get("model") or "").strip()
+        for m in raw_models
+        if isinstance(m, Mapping)
+    ]
+    found = any(
+        n == target_model or (":" not in target_model and n.startswith(f"{target_model}:"))
+        for n in names
+        if n
+    )
+    if not found:
+        return False, f"Ollama unavailable at {label} (missing model '{target_model}')"
+    return True, target_model
+
+
+def _default_local_llm_available() -> bool:
+    ok, _detail = _check_ollama_ready(timeout=OLLAMA_HEALTH_CHECK_TIMEOUT_S)
+    return ok
+
+
+class TaskRunner:
+    """Orchestrates durable multi-step autonomous tasks with failover and verification."""
+
+    def __init__(
+        self,
+        *,
+        interactions_client: Optional[InteractionsClient] = None,
+        store: Optional[CheckpointStore] = None,
+        tool_map: Optional[Mapping[str, Callable[..., Any]]] = None,
+        use_default_tools: bool = True,
+        workspace_dir: Optional[Path] = None,
+        allowed_write_roots: Optional[Sequence[Path]] = None,
+        permission_broker: Optional[PermissionBroker] = None,
+        model_chain: Optional[Sequence[str]] = None,
+        max_replans: int = DEFAULT_MAX_REPLANS,
+        max_step_attempts: int = DEFAULT_MAX_STEP_ATTEMPTS,
+        max_tool_rounds: int = DEFAULT_MAX_TOOL_ROUNDS,
+        max_total_steps: int = DEFAULT_MAX_TOTAL_STEPS,
+        enable_local_fallback: bool = True,
+        local_available_fn: Optional[Callable[[], bool]] = None,
+        local_invoke_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+        transient_503_retry_delay_s: float = TRANSIENT_503_RETRY_DELAY_S,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> None:
+        self.store = store or get_checkpoint_store()
+        self.interactions = interactions_client or InteractionsClient(
+            permission_broker=permission_broker
+        )
+        self.permission_broker = permission_broker
+        if tool_map is not None:
+            self.tool_map: Dict[str, Callable[..., Any]] = dict(tool_map)
+        elif use_default_tools:
+            self.tool_map = build_default_tool_map(
+                base_dir=workspace_dir,
+                allowed_write_roots=allowed_write_roots,
+            )
+        else:
+            self.tool_map = {}
+        self.model_chain: Tuple[str, ...] = tuple(
+            str(m).strip() for m in (model_chain or DEFAULT_FAILOVER_CHAIN) if str(m).strip()
+        )
+        if not self.model_chain:
+            raise ValueError("model_chain must contain at least one model ID.")
+        self.max_replans = max(0, int(max_replans))
+        self.max_step_attempts = max(1, int(max_step_attempts))
+        self.max_tool_rounds = max(1, int(max_tool_rounds))
+        self.max_total_steps = max(1, int(max_total_steps))
+        self.enable_local_fallback = bool(enable_local_fallback)
+        self._has_custom_local_available = local_available_fn is not None
+        self._local_available_fn = local_available_fn or _default_local_llm_available
+        self._local_invoke_fn = local_invoke_fn
+        self.transient_503_retry_delay_s = max(0.0, float(transient_503_retry_delay_s))
+        self._on_event = on_event
+
+        self._lock = threading.Lock()
+        self._pause_events: Dict[str, threading.Event] = {}
+        self._daily_cooldown_models: set[str] = set()
+
+    def _emit(self, event_type: str, task_id: str, **payload: Any) -> None:
+        if not callable(self._on_event):
+            return
+        try:
+            self._on_event({"type": event_type, "task_id": task_id, **payload})
+        except Exception:
+            pass
+
+    def _get_pause_event(self, task_id: str) -> threading.Event:
+        with self._lock:
+            ev = self._pause_events.get(task_id)
+            if ev is None:
+                ev = threading.Event()
+                self._pause_events[task_id] = ev
+            return ev
+
+    def _is_paused(self, task_id: str) -> bool:
+        if self._get_pause_event(task_id).is_set():
+            return True
+        task = self.store.get_task(task_id, include_steps=False)
+        return bool(task and task.get("status") == "paused")
+
+    def _ordered_models_starting_from(self, preferred_model: Optional[str]) -> List[str]:
+        """Put ``preferred_model`` first and rotate through all other chain models."""
+        if preferred_model and preferred_model in self.model_chain:
+            return [preferred_model, *(m for m in self.model_chain if m != preferred_model)]
+        return list(self.model_chain)
+
+    def _is_model_on_cooldown(self, model_name: str) -> bool:
+        return model_name in self._daily_cooldown_models or _is_process_daily_cooldown(model_name)
+
+    def _mark_model_daily_exhausted(self, model_name: str) -> None:
+        self._daily_cooldown_models.add(model_name)
+        _mark_process_daily_cooldown(model_name)
+
+    def _invoke_local_fallback(
+        self,
+        *,
+        task_id: str,
+        phase: str,
+        prompt: str,
+        system_instruction: str,
+        response_schema: Optional[Type[TModel]] = None,
+        with_tools: bool = False,
+    ) -> InteractionResult:
+        """Fallback to Jarvis's local Ollama Qwen provider when all cloud models fail."""
+        if self._has_custom_local_available:
+            if not self._local_available_fn():
+                raise RuntimeError("Ollama unavailable at 127.0.0.1:11434")
+        else:
+            ok, detail = _check_ollama_ready(timeout=OLLAMA_HEALTH_CHECK_TIMEOUT_S)
+            if not ok:
+                raise RuntimeError(detail)
+
+        full_sys = system_instruction
+        if response_schema is not None:
+            schema_json = json.dumps(response_schema.model_json_schema(), ensure_ascii=False)
+            full_sys = (
+                f"{system_instruction}\n\n"
+                f"Respond ONLY with valid JSON conforming to this schema:\n{schema_json}"
+            ).strip()
+
+        if callable(self._local_invoke_fn):
+            local_res = self._local_invoke_fn(
+                prompt=prompt,
+                system_instruction=full_sys,
+                tool_map=self.tool_map if with_tools else None,
+                phase=phase,
+                response_schema=response_schema,
+                task_id=task_id,
+            )
+            text = str(local_res.get("reply") or local_res.get("text") or "").strip()
+            model_name = str(local_res.get("model") or "local:qwen")
+            tools_used = local_res.get("tools_used") or []
+            events = [
+                ToolCallEvent(
+                    call_id=f"local_{i}",
+                    name=str(t.get("name") or t.get("tool") or "tool"),
+                    arguments=dict(t.get("arguments") or t.get("args") or {}),
+                    result=t.get("result", ""),
+                    is_error=bool(t.get("is_error", False)),
+                )
+                for i, t in enumerate(tools_used)
+                if isinstance(t, Mapping)
+            ]
+        else:
+            from jarvis.core.local_llm import _load_ollama_settings, local_chat, run_local_agent
+
+            ollama_cfg = _load_ollama_settings()
+            model_name = f"local:{ollama_cfg['model']}"
+            if with_tools and self.tool_map:
+                agent_res = run_local_agent(
+                    user_text=prompt,
+                    system_prompt=full_sys,
+                    tool_map=self.tool_map,
+                    max_steps=min(self.max_tool_rounds, 6),
+                    permission_broker=self.permission_broker,
+                    task_id=task_id,
+                    timeout=OLLAMA_COLD_LOAD_TIMEOUT_S,
+                )
+                text = str(agent_res.get("reply") or "").strip()
+                events = [
+                    ToolCallEvent(
+                        call_id=f"local_{i}",
+                        name=str(t.get("tool") or t.get("name") or "tool"),
+                        arguments=dict(t.get("args") or {}),
+                        result=t.get("result", ""),
+                    )
+                    for i, t in enumerate(agent_res.get("tools_used") or [])
+                    if isinstance(t, Mapping)
+                ]
+            else:
+                raw = local_chat(
+                    prompt=prompt,
+                    system=full_sys,
+                    think=False,
+                    timeout=OLLAMA_COLD_LOAD_TIMEOUT_S,
+                )
+                text = str(raw.get("content") if isinstance(raw, dict) else raw or "").strip()
+                events = []
+
+        parsed = _parse_json_model(text, response_schema) if response_schema is not None else None
+        return InteractionResult(
+            interaction=None,
+            interaction_id=None,
+            model=model_name,
+            thinking_level="local",
+            text=text,
+            parsed=parsed,
+            tool_events=events,
+            latency_ms=0,
+            rounds=1,
+        )
+
+    def _run_turn_with_resilience(
+        self,
+        *,
+        task_id: str,
+        phase: str,
+        prompt: str,
+        system_instruction: str,
+        response_schema: Optional[Type[TModel]] = None,
+        with_tools: bool = False,
+        current_failure: str = "",
+        on_tool_checkpoint: Optional[Callable[[Any, str, str, List[ToolCallEvent], int], None]] = None,
+    ) -> InteractionResult:
+        """Execute one turn with expired-ID SQLite replay and cross-model failover.
+
+        - Does NOT stack an extra per-model retry loop on top of SDK retries.
+        - On ``400`` expired ``previous_interaction_id``: clears the ID in SQLite,
+          rebuilds compact checkpoint summary, and replays ONCE on the same model.
+        - On ``503``/``429``/``504``/unavailable: clears ``last_interaction_id``,
+          rebuilds compact checkpoint summary, and fails over cleanly to the next
+          model in ``self.model_chain`` (and then Local Qwen if enabled).
+        """
+        task = self.store.get_task(task_id, include_steps=False) or {}
+        persisted_model = str(task.get("active_model") or "").strip()
+        persisted_prev_id = task.get("last_interaction_id")
+        # Never carry a local provider model ID into cloud model ordering
+        preferred_cloud = persisted_model if persisted_model in self.model_chain else self.model_chain[0]
+        candidate_models = self._ordered_models_starting_from(preferred_cloud)
+        active_candidates = [m for m in candidate_models if not self._is_model_on_cooldown(m)]
+        skipped_cooldown = [m for m in candidate_models if self._is_model_on_cooldown(m)]
+        for skipped in skipped_cooldown:
+            self._emit("model_cooldown_skip", task_id, model=skipped, reason="daily_quota_429")
+
+        tool_map = self.tool_map if with_tools else None
+        tool_decls = build_tool_declarations(self.tool_map) if (with_tools and self.tool_map) else None
+        last_error: Optional[Exception] = (
+            RuntimeError(f"All cloud models on daily-quota cooldown: {', '.join(skipped_cooldown)}")
+            if (not active_candidates and skipped_cooldown)
+            else None
+        )
+
+        for idx, model_name in enumerate(active_candidates):
+            is_model_switch = bool(idx > 0 or (persisted_model and persisted_model != model_name))
+            # Only pass previous_interaction_id when staying on the exact same model.
+            prev_id = str(persisted_prev_id) if (persisted_prev_id and not is_model_switch) else None
+            if is_model_switch and persisted_prev_id:
+                self.store.clear_interaction_id(task_id)
+                persisted_prev_id = None
+
+            if is_model_switch:
+                checkpoint_ctx = self.store.build_checkpoint_summary(
+                    task_id,
+                    current_failure=current_failure or (redact_secrets(str(last_error)) if last_error else ""),
+                )
+                turn_input = f"{checkpoint_ctx}\n\n---\n{prompt}"
+                self.store.update_task(task_id, active_model=model_name, last_interaction_id=None)
+                err_status = extract_http_status(last_error) if last_error is not None else None
+                self._emit(
+                    "model_failover",
+                    task_id,
+                    model=model_name,
+                    previous_model=persisted_model,
+                    status_code=err_status,
+                    reason=redact_secrets(str(last_error))[:180] if last_error else "",
+                )
+            else:
+                turn_input = prompt
+
+            # Track one expired-ID replay and one transient 503 retry per model.
+            expired_replayed = False
+            retried_503 = False
+            while True:
+                try:
+                    result = self.interactions.run_with_tools(
+                        input_payload=turn_input,
+                        model=model_name,
+                        phase=phase,
+                        system_instruction=system_instruction,
+                        tool_map=tool_map,
+                        tool_declarations=tool_decls,
+                        response_schema=response_schema,
+                        previous_interaction_id=prev_id,
+                        task_id=task_id,
+                        max_tool_rounds=self.max_tool_rounds,
+                        on_turn=on_tool_checkpoint,
+                    )
+                    if response_schema is not None and result.parsed is None:
+                        result.parsed = _parse_json_model(result.text, response_schema)
+
+                    self.store.update_task(
+                        task_id,
+                        active_model=model_name,
+                        last_interaction_id=result.interaction_id,
+                    )
+                    return result
+                except ExpiredInteractionError as exp_exc:
+                    last_error = exp_exc
+                    logger.warning(
+                        "Task %s previous_interaction_id expired (%s); replaying from SQLite checkpoint.",
+                        task_id,
+                        exp_exc,
+                    )
+                    self.store.clear_interaction_id(task_id)
+                    persisted_prev_id = None
+                    prev_id = None
+                    if expired_replayed:
+                        raise
+                    expired_replayed = True
+                    checkpoint_ctx = self.store.build_checkpoint_summary(
+                        task_id,
+                        current_failure=current_failure,
+                    )
+                    turn_input = f"{checkpoint_ctx}\n\n---\n{prompt}"
+                    self._emit("checkpoint_replay", task_id, model=model_name, reason="expired_interaction_id")
+                    continue
+                except Exception as exc:
+                    last_error = exc
+                    if is_daily_quota_error(exc):
+                        self._mark_model_daily_exhausted(model_name)
+                        logger.warning(
+                            "Task %s model '%s' hit daily quota 429 (%s); cooling down and advancing chain.",
+                            task_id,
+                            model_name,
+                            redact_secrets(str(exc)),
+                        )
+                        self._emit(
+                            "model_cooldown",
+                            task_id,
+                            model=model_name,
+                            status_code=429,
+                            reason="daily_quota_exhausted",
+                        )
+                        self.store.clear_interaction_id(task_id)
+                        persisted_prev_id = None
+                        persisted_model = model_name
+                        break
+                    if is_transient_503_error(exc) and not retried_503:
+                        retried_503 = True
+                        logger.warning(
+                            "Task %s model '%s' hit transient 503; retrying once after %.1fs.",
+                            task_id,
+                            model_name,
+                            self.transient_503_retry_delay_s,
+                        )
+                        self._emit(
+                            "retry_transient",
+                            task_id,
+                            model=model_name,
+                            status_code=503,
+                            delay_s=self.transient_503_retry_delay_s,
+                        )
+                        if self.transient_503_retry_delay_s > 0:
+                            time.sleep(self.transient_503_retry_delay_s)
+                        continue
+                    if is_failover_error(exc):
+                        logger.warning(
+                            "Task %s model '%s' hit failover error (%s); advancing chain.",
+                            task_id,
+                            model_name,
+                            redact_secrets(str(exc)),
+                        )
+                        self.store.clear_interaction_id(task_id)
+                        persisted_prev_id = None
+                        persisted_model = model_name
+                        break
+                    raise
+
+        # All cloud models failed with failover errors -> try Local Qwen if enabled
+        if self.enable_local_fallback:
+            logger.warning("Task %s exhausted cloud failover chain; attempting local Ollama fallback.", task_id)
+            checkpoint_ctx = self.store.build_checkpoint_summary(
+                task_id,
+                current_failure=current_failure or (redact_secrets(str(last_error)) if last_error else ""),
+            )
+            local_prompt = f"{checkpoint_ctx}\n\n---\n{prompt}"
+            self.store.clear_interaction_id(task_id)
+            local_res = self._invoke_local_fallback(
+                task_id=task_id,
+                phase=phase,
+                prompt=local_prompt,
+                system_instruction=system_instruction,
+                response_schema=response_schema,
+                with_tools=with_tools,
+            )
+            self.store.update_task(task_id, active_model=local_res.model, last_interaction_id=None)
+            self._emit("local_fallback", task_id, model=local_res.model)
+            return local_res
+
+        raise RuntimeError(
+            redact_secrets(f"All models in failover chain failed: {last_error}")
+        )
+
+    def _tools_prompt_label(self) -> str:
+        tool_names = sorted(self.tool_map.keys())
+        if tool_names:
+            return ", ".join(tool_names)
+        return "NONE (no tools are registered; do not attempt or invent tool calls)"
+
+    def _plan_steps(
+        self,
+        task_id: str,
+        goal: str,
+        *,
+        is_replan: bool = False,
+        start_step_index: int = 0,
+        failure_reason: str = "",
+    ) -> List[Dict[str, Any]]:
+        phase = "replan" if is_replan else "plan"
+        tools_hint = self._tools_prompt_label()
+
+        if is_replan:
+            summary = self.store.build_checkpoint_summary(task_id, current_failure=failure_reason)
+            prompt = (
+                f"{summary}\n\n"
+                f"A step failed verification repeatedly: {failure_reason}\n"
+                f"Revise ONLY the remaining unverified steps starting from step {start_step_index} "
+                f"to accomplish the original goal.\nAvailable tools: {tools_hint}"
+            )
+        else:
+            prompt = (
+                f"GOAL: {goal}\n"
+                f"Available tools: {tools_hint}\n"
+                "Produce an ordered step-by-step plan with a testable expected_postcondition for each step."
+            )
+
+        res = self._run_turn_with_resilience(
+            task_id=task_id,
+            phase=phase,
+            prompt=prompt,
+            system_instruction=_PLANNER_SYSTEM_PROMPT,
+            response_schema=PlanOutput,
+            with_tools=False,
+            current_failure=failure_reason,
+        )
+        plan_obj: PlanOutput = res.parsed if isinstance(res.parsed, PlanOutput) else _parse_json_model(res.text, PlanOutput)
+
+        if plan_obj.missing_tools:
+            missing_list = ", ".join(str(m).strip() for m in plan_obj.missing_tools if str(m).strip())
+            msg = f"missing_tool: Required tool(s) unavailable ({missing_list}). Available: {tools_hint}"
+            self._emit("missing_tool", task_id, model=res.model, thinking_level=res.thinking_level, reason=msg)
+            raise MissingToolError(msg)
+
+        for idx, planned in enumerate(plan_obj.steps):
+            req_tool = str(planned.tool_name or "").strip()
+            if str(planned.phase or "").strip().lower() == "missing_tool":
+                msg = f"missing_tool: Step {start_step_index + idx} marked missing_tool ({planned.description})."
+                self._emit("missing_tool", task_id, model=res.model, thinking_level=res.thinking_level, reason=msg)
+                raise MissingToolError(msg)
+            if req_tool and req_tool not in self.tool_map:
+                msg = (
+                    f"missing_tool: Step {start_step_index + idx} requires unregistered tool "
+                    f"'{req_tool}'. Available: {tools_hint}"
+                )
+                self._emit("missing_tool", task_id, model=res.model, thinking_level=res.thinking_level, reason=msg)
+                raise MissingToolError(msg)
+
+        raw_steps = [s.model_dump() for s in plan_obj.steps]
+        saved_steps = self.store.replace_plan(
+            task_id,
+            raw_steps,
+            start_step_index=start_step_index,
+            preserve_verified=is_replan,
+            active_model=res.model,
+        )
+        self._emit(
+            "plan_saved",
+            task_id,
+            is_replan=is_replan,
+            step_count=len(saved_steps),
+            model=res.model,
+            thinking_level=res.thinking_level,
+            latency_ms=res.latency_ms,
+        )
+        return saved_steps
+
+    def _run_loop(self, task_id: str) -> Dict[str, Any]:
+        task = self.store.get_task(task_id, include_steps=True)
+        if task is None:
+            raise KeyError(f"Task not found: {task_id}")
+        if task["status"] == "completed" and self.store.get_next_unverified_step(task_id) is None:
+            return task
+
+        self._get_pause_event(task_id).clear()
+        self.store.update_task(task_id, status="running", error_summary="")
+        goal = task["goal"]
+        replans_used = 0
+        iterations = 0
+
+        try:
+            if not self.store.get_steps(task_id):
+                if self._is_paused(task_id):
+                    return self.store.update_task(task_id, status="paused")
+                self._plan_steps(task_id, goal, is_replan=False, start_step_index=0)
+
+            while iterations < self.max_total_steps:
+                iterations += 1
+                if self._is_paused(task_id):
+                    return self.store.update_task(task_id, status="paused")
+
+                step = self.store.get_next_unverified_step(task_id)
+                if step is None:
+                    self._emit("task_completed", task_id)
+                    return self.store.update_task(task_id, status="completed", error_summary="")
+
+                sidx = int(step["step_index"])
+                total_steps = len(self.store.get_steps(task_id))
+                req_tool = str(step.get("tool_name") or "").strip()
+                if req_tool and req_tool not in self.tool_map:
+                    msg = (
+                        f"missing_tool: Step {sidx} requires unregistered tool '{req_tool}'. "
+                        f"Available: {self._tools_prompt_label()}"
+                    )
+                    self.store.record_step_checkpoint(task_id, sidx, status="failed", actual_result=msg)
+                    self._emit("missing_tool", task_id, step_index=sidx, reason=msg)
+                    return self.store.update_task(task_id, status="failed", error_summary=msg)
+
+                active_model = str((self.store.get_task(task_id, include_steps=False) or {}).get("active_model") or self.model_chain[0])
+                act_phase = str(step.get("phase") or "act")
+                act_thinking = select_thinking_level(act_phase, active_model)
+
+                # Mark running & increment attempt counter BEFORE invoking the model/tool
+                step = self.store.record_step_checkpoint(
+                    task_id,
+                    sidx,
+                    status="running",
+                    increment_attempts=True,
+                    model_used=active_model,
+                    thinking_level=act_thinking,
+                )
+                self._emit(
+                    "step_started",
+                    task_id,
+                    step_index=sidx,
+                    total_steps=total_steps,
+                    attempt=step["attempts"],
+                    model=active_model,
+                    thinking_level=act_thinking,
+                    description=step["description"],
+                )
+
+                def _checkpoint_tool_round(
+                    interaction: Any,
+                    used_model: str,
+                    used_thinking: str,
+                    events: List[ToolCallEvent],
+                    call_ms: int,
+                ) -> None:
+                    iid = getattr(interaction, "id", None) if interaction is not None else None
+                    if isinstance(interaction, Mapping):
+                        iid = interaction.get("id", iid)
+                    if iid:
+                        self.store.update_task(task_id, active_model=used_model, last_interaction_id=str(iid))
+                    if events:
+                        self.store.record_step_checkpoint(
+                            task_id,
+                            sidx,
+                            actual_result=_format_tool_events(events),
+                            model_used=used_model,
+                            thinking_level=used_thinking,
+                            latency_ms=call_ms,
+                        )
+                        for ev in events:
+                            self._emit(
+                                "tool_executed",
+                                task_id,
+                                step_index=sidx,
+                                model=used_model,
+                                thinking_level=used_thinking,
+                                tool_name=ev.name,
+                                tool_args=ev.arguments,
+                                is_error=ev.is_error,
+                                denied=ev.denied,
+                                latency_ms=ev.latency_ms,
+                            )
+
+                act_prompt = (
+                    f"GOAL: {goal}\n"
+                    f"CURRENT STEP ({sidx}): {step['description']}\n"
+                    f"AVAILABLE TOOLS: {self._tools_prompt_label()}\n"
+                    f"SUGGESTED TOOL: {step['tool_name'] or '(choose best tool or none)'}\n"
+                    f"SUGGESTED ARGS: {step['tool_args_json']}\n"
+                    f"EXPECTED POSTCONDITION: {step['expected_postcondition']}\n"
+                    "Execute this step now and report the observed result."
+                )
+
+                act_res = self._run_turn_with_resilience(
+                    task_id=task_id,
+                    phase=act_phase,
+                    prompt=act_prompt,
+                    system_instruction=_ACTOR_SYSTEM_PROMPT,
+                    response_schema=None,
+                    with_tools=bool(self.tool_map),
+                    on_tool_checkpoint=_checkpoint_tool_round,
+                )
+                actual_summary = _format_act_outcome(act_res)
+                self.store.record_step_checkpoint(
+                    task_id,
+                    sidx,
+                    actual_result=actual_summary,
+                    model_used=act_res.model,
+                    thinking_level=act_res.thinking_level,
+                    latency_ms=act_res.latency_ms,
+                )
+
+                # Abort immediately if the model attempted to invoke an unregistered tool
+                unknown_evt = next(
+                    (
+                        ev
+                        for ev in act_res.tool_events
+                        if (not ev.denied)
+                        and ev.is_error
+                        and isinstance(ev.result, Mapping)
+                        and str(ev.result.get("error") or "").startswith("Unknown tool:")
+                    ),
+                    None,
+                )
+                if unknown_evt is not None:
+                    msg = (
+                        f"missing_tool: Tool '{unknown_evt.name}' is not registered. "
+                        f"Available: {self._tools_prompt_label()}"
+                    )
+                    self.store.record_step_checkpoint(task_id, sidx, status="failed", actual_result=msg)
+                    self._emit(
+                        "missing_tool",
+                        task_id,
+                        step_index=sidx,
+                        model=act_res.model,
+                        thinking_level=act_res.thinking_level,
+                        reason=msg,
+                    )
+                    return self.store.update_task(task_id, status="failed", error_summary=msg)
+
+                if self._is_paused(task_id):
+                    return self.store.update_task(task_id, status="paused")
+
+                # Skip redundant VERIFY LLM turn when ACT already returned ok=True structured evidence
+                if _should_skip_verify_llm(step, act_res):
+                    auto_reason = "Auto-verified from ok=True tool output"
+                    self.store.record_step_checkpoint(
+                        task_id,
+                        sidx,
+                        status="verified",
+                        actual_result=actual_summary,
+                        model_used=act_res.model,
+                        thinking_level=act_res.thinking_level,
+                        latency_ms=act_res.latency_ms,
+                    )
+                    self._emit(
+                        "step_verified",
+                        task_id,
+                        step_index=sidx,
+                        model=act_res.model,
+                        thinking_level=act_res.thinking_level,
+                        latency_ms=act_res.latency_ms,
+                        skipped_verify_llm=True,
+                        reason=auto_reason,
+                    )
+                    continue
+
+                # Verify actual outcome against expected_postcondition
+                verify_prompt = (
+                    f"GOAL: {goal}\n"
+                    f"STEP ({sidx}): {step['description']}\n"
+                    f"EXPECTED POSTCONDITION: {step['expected_postcondition']}\n"
+                    f"ACTUAL RESULT:\n{actual_summary or '(empty output)'}\n\n"
+                    "Does the actual result satisfy the expected postcondition?"
+                )
+                verify_res = self._run_turn_with_resilience(
+                    task_id=task_id,
+                    phase="verify",
+                    prompt=verify_prompt,
+                    system_instruction=_VERIFIER_SYSTEM_PROMPT,
+                    response_schema=VerificationOutput,
+                    with_tools=False,
+                )
+                verdict: VerificationOutput = (
+                    verify_res.parsed
+                    if isinstance(verify_res.parsed, VerificationOutput)
+                    else _parse_json_model(verify_res.text, VerificationOutput)
+                )
+
+                if verdict.verified:
+                    combined = actual_summary or verdict.observed_outcome or verdict.reason
+                    self.store.record_step_checkpoint(
+                        task_id,
+                        sidx,
+                        status="verified",
+                        actual_result=combined,
+                        model_used=act_res.model,
+                        thinking_level=act_res.thinking_level,
+                        latency_ms=act_res.latency_ms + verify_res.latency_ms,
+                    )
+                    self._emit(
+                        "step_verified",
+                        task_id,
+                        step_index=sidx,
+                        model=verify_res.model,
+                        thinking_level=verify_res.thinking_level,
+                        latency_ms=act_res.latency_ms + verify_res.latency_ms,
+                        reason=verdict.reason,
+                    )
+                    continue
+
+                # Verification failed -> checkpoint failure and decide retry vs bounded re-plan
+                fail_msg = redact_secrets(verdict.reason or "Step failed verification.")
+                step = self.store.record_step_checkpoint(
+                    task_id,
+                    sidx,
+                    status="failed",
+                    actual_result=f"{actual_summary}\n[VERIFY FAILED] {fail_msg}".strip(),
+                    model_used=verify_res.model,
+                    thinking_level=verify_res.thinking_level,
+                    latency_ms=act_res.latency_ms + verify_res.latency_ms,
+                )
+                self.store.update_task(task_id, error_summary=fail_msg)
+                self._emit(
+                    "step_failed",
+                    task_id,
+                    step_index=sidx,
+                    model=verify_res.model,
+                    thinking_level=verify_res.thinking_level,
+                    latency_ms=act_res.latency_ms + verify_res.latency_ms,
+                    attempts=step["attempts"],
+                    reason=fail_msg,
+                )
+
+                if int(step["attempts"]) >= self.max_step_attempts:
+                    if replans_used < self.max_replans:
+                        replans_used += 1
+                        self._emit(
+                            "replan_started",
+                            task_id,
+                            step_index=sidx,
+                            replan_number=replans_used,
+                            reason=fail_msg,
+                        )
+                        self._plan_steps(
+                            task_id,
+                            goal,
+                            is_replan=True,
+                            start_step_index=sidx,
+                            failure_reason=fail_msg,
+                        )
+                    else:
+                        return self.store.update_task(
+                            task_id,
+                            status="failed",
+                            error_summary=(
+                                f"Step {sidx} failed verification {step['attempts']} times and "
+                                f"replan limit ({self.max_replans}) was reached: {fail_msg}"
+                            ),
+                        )
+
+            return self.store.update_task(
+                task_id,
+                status="failed",
+                error_summary=f"Exceeded max_total_steps ({self.max_total_steps}).",
+            )
+        except Exception as exc:
+            err = redact_secrets(str(exc))
+            logger.error("Task %s terminated with error: %s", task_id, err)
+            self._emit("task_failed", task_id, error=err)
+            return self.store.update_task(task_id, status="failed", error_summary=err)
+
+    # ------------------------------------------------------------------
+    # Public Sync & Async API
+    # ------------------------------------------------------------------
+    def start_task(self, goal: str, *, task_id: Optional[str] = None) -> Dict[str, Any]:
+        """Create a new task ledger entry and run it to completion/pause/failure."""
+        task = self.store.create_task(
+            goal,
+            active_model=self.model_chain[0],
+            task_id=task_id,
+            status="pending",
+        )
+        return self._run_loop(task["task_id"])
+
+    async def start_task_async(self, goal: str, *, task_id: Optional[str] = None) -> Dict[str, Any]:
+        return await asyncio.to_thread(self.start_task, goal, task_id=task_id)
+
+    def resume_task(self, task_id: str) -> Dict[str, Any]:
+        """Resume an existing paused/interrupted/failed task from its next unverified step."""
+        return self._run_loop(str(task_id))
+
+    async def resume_task_async(self, task_id: str) -> Dict[str, Any]:
+        return await asyncio.to_thread(self.resume_task, task_id)
+
+    def pause_task(self, task_id: str) -> Dict[str, Any]:
+        """Request pause and mark the task paused in SQLite (preserving verified progress)."""
+        tid = str(task_id)
+        self._get_pause_event(tid).set()
+        return self.store.update_task(tid, status="paused")
+
+    def get_task_status(self, task_id: str) -> Optional[Dict[str, Any]]:
+        """Fetch current task status, plan, and step checkpoints from SQLite."""
+        return self.store.get_task(str(task_id), include_steps=True)
+
+    def list_tasks(self, *, status: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
+        return self.store.list_tasks(status=status, limit=limit)
+
+
+# ----------------------------------------------------------------------
+# Module-level convenience interface
+# ----------------------------------------------------------------------
+_DEFAULT_RUNNER_LOCK = threading.Lock()
+_DEFAULT_RUNNER: Optional[TaskRunner] = None
+
+
+def _get_default_runner() -> TaskRunner:
+    global _DEFAULT_RUNNER
+    with _DEFAULT_RUNNER_LOCK:
+        if _DEFAULT_RUNNER is None:
+            _DEFAULT_RUNNER = TaskRunner()
+        return _DEFAULT_RUNNER
+
+
+def start_task(goal: str, *, runner: Optional[TaskRunner] = None, task_id: Optional[str] = None) -> Dict[str, Any]:
+    return (runner or _get_default_runner()).start_task(goal, task_id=task_id)
+
+
+def resume_task(task_id: str, *, runner: Optional[TaskRunner] = None) -> Dict[str, Any]:
+    return (runner or _get_default_runner()).resume_task(task_id)
+
+
+def pause_task(task_id: str, *, runner: Optional[TaskRunner] = None) -> Dict[str, Any]:
+    return (runner or _get_default_runner()).pause_task(task_id)
+
+
+def get_task_status(task_id: str, *, runner: Optional[TaskRunner] = None) -> Optional[Dict[str, Any]]:
+    return (runner or _get_default_runner()).get_task_status(task_id)
+
+
+def _format_cli_event(evt: Dict[str, Any]) -> str:
+    """Format a TaskRunner event as ``[HH:MM:SS] [PHASE] model=... thinking=... step=...``."""
+    ts = datetime.now().strftime("%H:%M:%S")
+    etype = str(evt.get("type") or "")
+    model = str(evt.get("model") or "-")
+    thinking = str(evt.get("thinking_level") or "-")
+    step = evt.get("step_index")
+    step_str = str(step) if step is not None else "-"
+    lat = evt.get("latency_ms")
+    lat_str = f" latency={int(lat)}ms" if lat is not None else ""
+
+    if etype == "plan_saved":
+        phase = "REPLAN" if evt.get("is_replan") else "PLAN"
+        return (
+            f"[{ts}] [{phase}] model={model} thinking={thinking} "
+            f"steps={evt.get('step_count', 0)}{lat_str}"
+        )
+    if etype == "step_started":
+        total = evt.get("total_steps", "?")
+        desc = str(evt.get("description") or "").replace("\n", " ")[:100]
+        return (
+            f"[{ts}] [ACT] model={model} thinking={thinking} "
+            f"step={step_str}/{total} attempt={evt.get('attempt', 1)} desc={desc}"
+        )
+    if etype == "tool_executed":
+        status = "DENIED" if evt.get("denied") else ("ERROR" if evt.get("is_error") else "OK")
+        args_raw = json.dumps(evt.get("tool_args") or {}, ensure_ascii=False, default=str)
+        args_short = (args_raw[:120] + "...") if len(args_raw) > 120 else args_raw
+        return (
+            f"[{ts}] [TOOL] model={model} thinking={thinking} step={step_str} "
+            f"tool={evt.get('tool_name')} args={args_short} status={status}{lat_str}"
+        )
+    if etype == "step_verified":
+        reason = str(evt.get("reason") or "")[:120]
+        return (
+            f"[{ts}] [VERIFY] model={model} thinking={thinking} step={step_str} "
+            f"status=PASS{lat_str} reason={reason}"
+        )
+    if etype == "step_failed":
+        reason = str(evt.get("reason") or "")[:140]
+        return (
+            f"[{ts}] [VERIFY] model={model} thinking={thinking} step={step_str} "
+            f"status=FAIL attempts={evt.get('attempts', 1)}{lat_str} reason={reason}"
+        )
+    if etype == "model_failover":
+        code = evt.get("status_code")
+        label = f"{code}" if code is not None else "error"
+        prev = str(evt.get("previous_model") or "unknown")
+        return (
+            f"[{ts}] [FAILOVER] {label} on {prev} -> failing over to {model}"
+        )
+    if etype == "retry_transient":
+        delay = float(evt.get("delay_s", TRANSIENT_503_RETRY_DELAY_S))
+        return f"[{ts}] [RETRY] {evt.get('status_code', 503)} on {model} -> retrying once after {delay:.1f}s"
+    if etype == "model_cooldown":
+        return f"[{ts}] [COOLDOWN] 429 daily quota on {model} -> skipping for rest of run"
+    if etype == "model_cooldown_skip":
+        return f"[{ts}] [COOLDOWN] skipping {model} (daily quota exhausted)"
+    if etype == "checkpoint_replay":
+        return f"[{ts}] [REPLAY] model={model} reason={evt.get('reason', 'expired_interaction_id')}"
+    if etype == "replan_started":
+        return (
+            f"[{ts}] [REPLAN] step={step_str} replan={evt.get('replan_number', 1)} "
+            f"reason={str(evt.get('reason') or '')[:120]}"
+        )
+    if etype == "local_fallback":
+        return f"[{ts}] [FALLBACK] cloud exhausted -> local model={model}"
+    if etype == "missing_tool":
+        return f"[{ts}] [ABORT] model={model} thinking={thinking} step={step_str} {evt.get('reason', 'missing_tool')}"
+    if etype == "task_completed":
+        return f"[{ts}] [DONE] task_id={evt.get('task_id')} status=completed"
+    if etype == "task_failed":
+        return f"[{ts}] [DONE] task_id={evt.get('task_id')} status=failed error={str(evt.get('error') or '')[:160]}"
+    return f"[{ts}] [{etype.upper()}] task_id={evt.get('task_id')}"
+
+
+def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Jarvis General Autonomous Task Engine CLI")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--goal", type=str, help="Goal description to plan and execute.")
+    group.add_argument("--resume", type=str, metavar="TASK_ID", help="Resume a task by ID.")
+    group.add_argument("--pause", type=str, metavar="TASK_ID", help="Pause a task by ID.")
+    group.add_argument("--status", type=str, metavar="TASK_ID", help="Inspect a task status by ID.")
+    parser.add_argument("--model", type=str, default=None, help="Preferred primary model ID.")
+    parser.add_argument("--max-replans", type=int, default=DEFAULT_MAX_REPLANS, help="Maximum re-plans.")
+    parser.add_argument("--workspace", type=str, default=None, help="Workspace directory for default tools.")
+    parser.add_argument(
+        "--auto-approve-safe",
+        action="store_true",
+        help="Auto-approve CONFIRM-tier workspace writes (e.g. write_file); HIGH_RISK still prompts.",
+    )
+    parser.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help="Never prompt on stdin; deny unapproved gated tools immediately.",
+    )
+    parser.add_argument("--no-local-fallback", action="store_true", help="Disable Ollama fallback.")
+    args = parser.parse_args(argv)
+
+    def _log_event(evt: Dict[str, Any]) -> None:
+        print(_format_cli_event(evt), flush=True)
+
+    workspace_path = Path(args.workspace).expanduser().resolve() if args.workspace else Path.cwd().resolve()
+    broker = CliPermissionBroker(
+        auto_approve_safe=bool(args.auto_approve_safe),
+        interactive=False if args.non_interactive else None,
+    )
+    tool_map = build_default_tool_map(base_dir=workspace_path)
+    chain = (
+        tuple(dict.fromkeys([args.model.strip(), *DEFAULT_FAILOVER_CHAIN]))
+        if args.model and args.model.strip()
+        else DEFAULT_FAILOVER_CHAIN
+    )
+    runner = TaskRunner(
+        model_chain=chain,
+        tool_map=tool_map,
+        permission_broker=broker,
+        max_replans=args.max_replans,
+        enable_local_fallback=not args.no_local_fallback,
+        on_event=_log_event,
+    )
+
+    if args.goal:
+        out = runner.start_task(args.goal)
+    elif args.resume:
+        out = runner.resume_task(args.resume)
+    elif args.pause:
+        out = runner.pause_task(args.pause)
+    else:
+        out = runner.get_task_status(args.status) or {"error": f"Task not found: {args.status}"}
+
+    ts = datetime.now().strftime("%H:%M:%S")
+    if isinstance(out, dict) and "task_id" in out:
+        print(
+            f"[{ts}] [SUMMARY] task_id={out['task_id']} status={out.get('status')} "
+            f"model={out.get('active_model') or '-'} steps={len(out.get('steps') or [])}",
+            flush=True,
+        )
+    print(json.dumps(out, indent=2, ensure_ascii=False, default=str), flush=True)
+    return 0 if isinstance(out, dict) and out.get("status") not in ("failed", None) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(_cli_main())
+
+
+__all__ = [
+    "DEFAULT_MAX_REPLANS",
+    "DEFAULT_MAX_STEP_ATTEMPTS",
+    "DEFAULT_MAX_TOOL_ROUNDS",
+    "DEFAULT_MAX_TOTAL_STEPS",
+    "TRANSIENT_503_RETRY_DELAY_S",
+    "OLLAMA_HEALTH_CHECK_TIMEOUT_S",
+    "OLLAMA_COLD_LOAD_TIMEOUT_S",
+    "MissingToolError",
+    "PlanStep",
+    "PlanOutput",
+    "VerificationOutput",
+    "TaskRunner",
+    "clear_model_cooldowns",
+    "start_task",
+    "resume_task",
+    "pause_task",
+    "get_task_status",
+]

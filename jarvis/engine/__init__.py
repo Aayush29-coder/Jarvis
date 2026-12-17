@@ -1,0 +1,77 @@
+"""Jarvis General Autonomous Task Engine (Phase 1).
+
+Uses lazy module-level ``__getattr__`` re-exports so running
+``python -m jarvis.engine.task_runner`` does not trigger a ``runpy``
+``RuntimeWarning`` from eagerly importing ``task_runner`` during package init.
+"""
+
+from __future__ import annotations
+
+import importlib
+from typing import Any, Dict, Tuple
+
+_EXPORTS: Dict[str, Tuple[str, str]] = {
+    # checkpoint_store
+    "CheckpointStore": ("jarvis.engine.checkpoint_store", "CheckpointStore"),
+    "TASK_STATUSES": ("jarvis.engine.checkpoint_store", "TASK_STATUSES"),
+    "STEP_STATUSES": ("jarvis.engine.checkpoint_store", "STEP_STATUSES"),
+    "get_checkpoint_store": ("jarvis.engine.checkpoint_store", "get_checkpoint_store"),
+    # interactions_client
+    "DEFAULT_FAILOVER_CHAIN": ("jarvis.engine.interactions_client", "DEFAULT_FAILOVER_CHAIN"),
+    "DEFAULT_PLANNING_MIN_OUTPUT_TOKENS": ("jarvis.engine.interactions_client", "DEFAULT_PLANNING_MIN_OUTPUT_TOKENS"),
+    "DEFAULT_SDK_RETRY_ATTEMPTS": ("jarvis.engine.interactions_client", "DEFAULT_SDK_RETRY_ATTEMPTS"),
+    "DEFAULT_SDK_RETRY_STATUS_CODES": ("jarvis.engine.interactions_client", "DEFAULT_SDK_RETRY_STATUS_CODES"),
+    "DEFAULT_INTERACTION_TIMEOUT_S": ("jarvis.engine.interactions_client", "DEFAULT_INTERACTION_TIMEOUT_S"),
+    "DEFAULT_INTERACTION_TIMEOUT_MS": ("jarvis.engine.interactions_client", "DEFAULT_INTERACTION_TIMEOUT_MS"),
+    "DEFAULT_PLAN_TIMEOUT_S": ("jarvis.engine.interactions_client", "DEFAULT_PLAN_TIMEOUT_S"),
+    "DEFAULT_STEP_TIMEOUT_S": ("jarvis.engine.interactions_client", "DEFAULT_STEP_TIMEOUT_S"),
+    "ExpiredInteractionError": ("jarvis.engine.interactions_client", "ExpiredInteractionError"),
+    "InteractionResult": ("jarvis.engine.interactions_client", "InteractionResult"),
+    "InteractionsClient": ("jarvis.engine.interactions_client", "InteractionsClient"),
+    "ToolCallEvent": ("jarvis.engine.interactions_client", "ToolCallEvent"),
+    "build_interactions_client": ("jarvis.engine.interactions_client", "build_interactions_client"),
+    "build_response_format": ("jarvis.engine.interactions_client", "build_response_format"),
+    "build_tool_declarations": ("jarvis.engine.interactions_client", "build_tool_declarations"),
+    "extract_http_status": ("jarvis.engine.interactions_client", "extract_http_status"),
+    "extract_interaction_text": ("jarvis.engine.interactions_client", "extract_interaction_text"),
+    "get_sdk_version": ("jarvis.engine.interactions_client", "get_sdk_version"),
+    "is_daily_quota_error": ("jarvis.engine.interactions_client", "is_daily_quota_error"),
+    "is_expired_interaction_error": ("jarvis.engine.interactions_client", "is_expired_interaction_error"),
+    "is_failover_error": ("jarvis.engine.interactions_client", "is_failover_error"),
+    "is_interactions_available": ("jarvis.engine.interactions_client", "is_interactions_available"),
+    "is_transient_503_error": ("jarvis.engine.interactions_client", "is_transient_503_error"),
+    "load_gemini_api_key": ("jarvis.engine.interactions_client", "load_gemini_api_key"),
+    "parse_structured_output": ("jarvis.engine.interactions_client", "parse_structured_output"),
+    "select_thinking_level": ("jarvis.engine.interactions_client", "select_thinking_level"),
+    "timeout_for_phase": ("jarvis.engine.interactions_client", "timeout_for_phase"),
+    # tools_adapter
+    "BUILTIN_SAFE_READ_TOOLS": ("jarvis.engine.tools_adapter", "BUILTIN_SAFE_READ_TOOLS"),
+    "BUILTIN_GATED_WRITE_TOOLS": ("jarvis.engine.tools_adapter", "BUILTIN_GATED_WRITE_TOOLS"),
+    "BUILTIN_TOOL_NAMES": ("jarvis.engine.tools_adapter", "BUILTIN_TOOL_NAMES"),
+    "CliPermissionBroker": ("jarvis.engine.tools_adapter", "CliPermissionBroker"),
+    "build_default_tool_map": ("jarvis.engine.tools_adapter", "build_default_tool_map"),
+    # task_runner
+    "DEFAULT_MAX_REPLANS": ("jarvis.engine.task_runner", "DEFAULT_MAX_REPLANS"),
+    "PlanOutput": ("jarvis.engine.task_runner", "PlanOutput"),
+    "PlanStep": ("jarvis.engine.task_runner", "PlanStep"),
+    "TaskRunner": ("jarvis.engine.task_runner", "TaskRunner"),
+    "VerificationOutput": ("jarvis.engine.task_runner", "VerificationOutput"),
+    "clear_model_cooldowns": ("jarvis.engine.task_runner", "clear_model_cooldowns"),
+    "get_task_status": ("jarvis.engine.task_runner", "get_task_status"),
+    "pause_task": ("jarvis.engine.task_runner", "pause_task"),
+    "resume_task": ("jarvis.engine.task_runner", "resume_task"),
+    "start_task": ("jarvis.engine.task_runner", "start_task"),
+}
+
+__all__ = list(_EXPORTS.keys())
+
+
+def __getattr__(name: str) -> Any:
+    target = _EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = target
+    mod = importlib.import_module(mod_name)
+    val = getattr(mod, attr_name)
+    globals()[name] = val
+    return val

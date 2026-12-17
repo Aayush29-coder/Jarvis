@@ -115,11 +115,31 @@ def isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         from jarvis.security import permission_broker
         permission_broker.set_permission_broker(None)
 
+    if "jarvis.engine.checkpoint_store" in sys.modules:
+        from jarvis.engine import checkpoint_store
+        if checkpoint_store._DEFAULT_STORE is not None:
+            checkpoint_store._DEFAULT_STORE.close()
+        monkeypatch.setattr(checkpoint_store, "_DEFAULT_STORE", None)
+
+    if "jarvis.engine.task_runner" in sys.modules:
+        from jarvis.engine import task_runner
+        task_runner.clear_model_cooldowns()
+
     yield data_dir
 
     if "jarvis.security.permission_broker" in sys.modules:
         from jarvis.security import permission_broker
         permission_broker.set_permission_broker(None)
+
+    if "jarvis.engine.checkpoint_store" in sys.modules:
+        from jarvis.engine import checkpoint_store
+        if checkpoint_store._DEFAULT_STORE is not None:
+            checkpoint_store._DEFAULT_STORE.close()
+        checkpoint_store._DEFAULT_STORE = None
+
+    if "jarvis.engine.task_runner" in sys.modules:
+        from jarvis.engine import task_runner
+        task_runner.clear_model_cooldowns()
 
     # Clean up thread-local SQLite handles before tmp_path teardown on Windows
     for mod_name, tls_attr in (

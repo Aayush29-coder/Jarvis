@@ -468,6 +468,7 @@ def run_local_agent(
     history: Optional[List[Dict[str, str]]] = None,
     response_style: Optional[str] = None,
     max_tokens: Optional[int] = None,
+    timeout: float = 60.0,
 ) -> Dict[str, Any]:
     """Run a multi-turn tool-calling agent loop on local Ollama (qwen3.5:4b)."""
     settings = _load_ollama_settings(config)
@@ -524,7 +525,7 @@ def run_local_agent(
                 messages.append({"role": role, "content": content})
     messages.append({"role": "user", "content": user_text})
 
-    client = ollama.Client(host=target_host, timeout=60.0)
+    client = ollama.Client(host=target_host, timeout=float(timeout))
     executed_tools: List[Dict[str, Any]] = []
     last_reply = ""
     eff_tail = max(_MAX_RECENT_MESSAGES, _MAX_HISTORY_MESSAGES) if history else _MAX_RECENT_MESSAGES

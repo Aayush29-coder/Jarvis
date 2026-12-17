@@ -1330,6 +1330,57 @@ def create_app(jarvis) -> FastAPI:
             subprocess.Popen(["explorer", str(ext_dir)], creationflags=0x08000000)
         return {"ok": True, "path": str(ext_dir)}
 
+    @app.get("/api/tasks", dependencies=[Depends(verify_hud_session)])
+    async def api_tasks_list(status: str = "", limit: int = 50):
+        from jarvis.engine.checkpoint_store import get_checkpoint_store
+
+        store = get_checkpoint_store()
+        try:
+            tasks = await asyncio.to_thread(
+                store.list_tasks,
+                status=(status.strip() or None),
+                limit=limit,
+            )
+            return {"ok": True, "count": len(tasks), "tasks": tasks}
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.get("/api/tasks/{task_id}", dependencies=[Depends(verify_hud_session)])
+    async def api_tasks_get(task_id: str):
+        from jarvis.engine.checkpoint_store import get_checkpoint_store
+
+        store = get_checkpoint_store()
+        task = await asyncio.to_thread(store.get_task, task_id, include_steps=True)
+        if task is None:
+            return JSONResponse({"ok": False, "error": f"Task not found: {task_id}"}, status_code=404)
+        return {"ok": True, "task": task}
+
+    @app.post("/api/tasks/{task_id}/resume", dependencies=[Depends(verify_hud_session)])
+    async def api_tasks_resume(task_id: str):
+        from jarvis.engine.checkpoint_store import get_checkpoint_store
+        from jarvis.engine.task_runner import TaskRunner
+        from jarvis.security.secrets_manager import redact_secrets
+
+        store = get_checkpoint_store()
+        existing = await asyncio.to_thread(store.get_task, task_id, include_steps=False)
+        if existing is None:
+            return JSONResponse({"ok": False, "error": f"Task not found: {task_id}"}, status_code=404)
+
+        runner = getattr(jarvis, "task_runner", None)
+        if runner is None:
+            runner = TaskRunner(
+                store=store,
+                tool_map=getattr(jarvis, "tool_registry", None),
+                permission_broker=getattr(jarvis, "permission_broker", None),
+            )
+        try:
+            updated = await runner.resume_task_async(task_id)
+            return {"ok": True, "task": updated}
+        except KeyError:
+            return JSONResponse({"ok": False, "error": f"Task not found: {task_id}"}, status_code=404)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": redact_secrets(str(exc))}, status_code=500)
+
     @app.websocket("/ws/telemetry")
     async def ws_telemetry(ws: WebSocket):
         await ws.accept()

@@ -72,10 +72,15 @@ TOOL_RISK_TIERS: Dict[str, str] = {
     "control_camera_gestures": AUTO_ALLOW,
     "toggle_hand_gestures": AUTO_ALLOW,
     "set_gesture_mode": AUTO_ALLOW,
+    # Task engine built-in read-only filesystem tools
+    "list_directory": AUTO_ALLOW,
+    "read_file": AUTO_ALLOW,
+    "search_files": AUTO_ALLOW,
 
     # ── CONFIRM: File/folder changes, comms, browser DOM writes, plan/memory/macro writes, MCP/CAD ──
     "organize_folder": CONFIRM,
     "find_and_open_file": CONFIRM,
+    "write_file": CONFIRM,
     "export_onshape_stl": CONFIRM,
     "browser_dom_action": CONFIRM,
     "open_windows_setting": CONFIRM,
@@ -95,6 +100,7 @@ TOOL_RISK_TIERS: Dict[str, str] = {
 
     # ── HIGH_RISK: Arbitrary code/script execution & destructive deletes ──
     "execute_system_script": HIGH_RISK,
+    "run_shell_command": HIGH_RISK,
     "forget_memory": HIGH_RISK,
     "delete_macro": HIGH_RISK,
     "delete_procedure": HIGH_RISK,
