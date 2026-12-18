@@ -76,6 +76,15 @@ TOOL_RISK_TIERS: Dict[str, str] = {
     "list_directory": AUTO_ALLOW,
     "read_file": AUTO_ALLOW,
     "search_files": AUTO_ALLOW,
+    # Task engine Phase 2: Playwright-MCP browser read/nav/lifecycle tools
+    "browser_navigate": AUTO_ALLOW,
+    "browser_snapshot": AUTO_ALLOW,
+    "browser_navigate_back": AUTO_ALLOW,
+    "browser_wait_for": AUTO_ALLOW,
+    "browser_close": AUTO_ALLOW,
+    # Task engine Phase 2: Native Windows UIA read-only tools
+    "uia_list_windows": AUTO_ALLOW,
+    "uia_inspect_window": AUTO_ALLOW,
 
     # ── CONFIRM: File/folder changes, comms, browser DOM writes, plan/memory/macro writes, MCP/CAD ──
     "organize_folder": CONFIRM,
@@ -83,6 +92,11 @@ TOOL_RISK_TIERS: Dict[str, str] = {
     "write_file": CONFIRM,
     "export_onshape_stl": CONFIRM,
     "browser_dom_action": CONFIRM,
+    "browser_click": CONFIRM,
+    "browser_type": CONFIRM,
+    "browser_press_key": CONFIRM,
+    "uia_click_control": CONFIRM,
+    "uia_type_text": CONFIRM,
     "open_windows_setting": CONFIRM,
     "teach_macro": CONFIRM,
     "take_screen_snip": CONFIRM,
@@ -101,6 +115,7 @@ TOOL_RISK_TIERS: Dict[str, str] = {
     # ── HIGH_RISK: Arbitrary code/script execution & destructive deletes ──
     "execute_system_script": HIGH_RISK,
     "run_shell_command": HIGH_RISK,
+    "uia_send_keys": HIGH_RISK,
     "forget_memory": HIGH_RISK,
     "delete_macro": HIGH_RISK,
     "delete_procedure": HIGH_RISK,
@@ -197,6 +212,20 @@ def _extract_file_folder_target(tool_name: str, arg_map: Dict[str, Any]) -> str:
     return "(unspecified target)"
 
 
+def _format_uia_selector(arg_map: Dict[str, Any]) -> str:
+    parts: List[str] = []
+    for key in ("name", "auto_id", "control_type"):
+        val = str(arg_map.get(key) or "").strip()
+        if val:
+            parts.append(f'{key}="{val}"')
+    return ", ".join(parts) or "(unspecified control)"
+
+
+def _truncate_preview(raw: Any, limit: int = 60) -> str:
+    text = redact_secrets(" ".join(str(raw or "").split()))
+    return (text[:limit] + "...") if len(text) > limit else text
+
+
 def extract_target(tool_name: str, args: Optional[Dict[str, Any]] = None) -> str:
     """Extract the concise primary target string for display and auditing."""
     name = str(tool_name or "").strip()
@@ -221,6 +250,55 @@ def extract_target(tool_name: str, args: Optional[Dict[str, Any]] = None) -> str
         txt = str(arg_map.get("text") or "").strip()
         detail = tgt or txt
         return f"{act} -> {detail}" if detail else act
+
+    if name == "browser_navigate":
+        return str(arg_map.get("url") or "").strip() or "(unspecified URL)"
+
+    if name == "browser_wait_for":
+        wait_txt = str(arg_map.get("text") or "").strip()
+        if wait_txt:
+            return _truncate_preview(wait_txt)
+        wait_sec = arg_map.get("time_seconds")
+        return f"{wait_sec}s" if wait_sec is not None else "browser wait"
+
+    if name == "browser_click":
+        elem = str(arg_map.get("element") or "").strip()
+        ref = str(arg_map.get("ref") or "").strip()
+        if elem and ref:
+            return f"{elem} [ref={ref}]"
+        return elem or (f"ref={ref}" if ref else "(unspecified element)")
+
+    if name == "browser_type":
+        elem = str(arg_map.get("element") or "").strip()
+        ref = str(arg_map.get("ref") or "").strip()
+        txt = _truncate_preview(arg_map.get("text") or "")
+        loc = f"{elem} [ref={ref}]" if (elem and ref) else (elem or (f"ref={ref}" if ref else "input"))
+        suffix = " (submit)" if arg_map.get("submit") else ""
+        return f'{loc} text="{txt}"{suffix}'
+
+    if name == "browser_press_key":
+        key = str(arg_map.get("key") or "").strip()
+        return f"key:{key}" if key else "(unspecified key)"
+
+    if name == "uia_list_windows":
+        return "visible windows"
+
+    if name == "uia_inspect_window":
+        return str(arg_map.get("title_re") or "").strip() or "(unspecified window)"
+
+    if name == "uia_click_control":
+        win = str(arg_map.get("title_re") or "(unspecified window)").strip()
+        return f'window="{win}" ({_format_uia_selector(arg_map)})'
+
+    if name == "uia_type_text":
+        win = str(arg_map.get("title_re") or "(unspecified window)").strip()
+        txt = _truncate_preview(arg_map.get("text") or "")
+        return f'window="{win}" ({_format_uia_selector(arg_map)}) text="{txt}"'
+
+    if name == "uia_send_keys":
+        win = str(arg_map.get("title_re") or "(unspecified window)").strip()
+        keys = _truncate_preview(arg_map.get("keys") or "")
+        return f'window="{win}" keys="{keys}"'
 
     if name == "execute_system_script":
         lang = str(arg_map.get("language") or "script").strip()
@@ -303,6 +381,38 @@ def format_confirmation_prompt(tool_name: str, args: Optional[Dict[str, Any]] = 
             return f'Execute browser action "{act}" with text "{txt}"?'
         return f'Execute browser action "{act}" in Chrome?'
 
+    if name == "browser_click":
+        elem = str(arg_map.get("element") or "(unknown element)").strip()
+        ref = str(arg_map.get("ref") or "").strip()
+        ref_part = f" (ref={ref})" if ref else ""
+        return f'Click browser element "{elem}"{ref_part}?'
+
+    if name == "browser_type":
+        elem = str(arg_map.get("element") or "(unknown element)").strip()
+        ref = str(arg_map.get("ref") or "").strip()
+        txt = _truncate_preview(arg_map.get("text") or "", limit=120)
+        ref_part = f" (ref={ref})" if ref else ""
+        submit_part = " and submit" if arg_map.get("submit") else ""
+        return f'Type "{txt}" into browser element "{elem}"{ref_part}{submit_part}?'
+
+    if name == "browser_press_key":
+        key = str(arg_map.get("key") or "(unspecified key)").strip()
+        return f'Press key "{key}" in the browser?'
+
+    if name == "uia_click_control":
+        win = str(arg_map.get("title_re") or "(unspecified window)").strip()
+        return f'Click control ({_format_uia_selector(arg_map)}) in window matching "{win}"?'
+
+    if name == "uia_type_text":
+        win = str(arg_map.get("title_re") or "(unspecified window)").strip()
+        txt = _truncate_preview(arg_map.get("text") or "", limit=120)
+        return f'Type "{txt}" into control ({_format_uia_selector(arg_map)}) in window matching "{win}"?'
+
+    if name == "uia_send_keys":
+        win = str(arg_map.get("title_re") or "(unspecified window)").strip()
+        keys = _truncate_preview(arg_map.get("keys") or "", limit=120)
+        return f'Send keys "{keys}" to window matching "{win}"?'
+
     if name == "execute_system_script":
         lang = str(arg_map.get("language") or "system").strip()
         code = str(arg_map.get("code") or "").strip()
@@ -327,6 +437,13 @@ def format_spoken_prompt(
     target = extract_target(name, arg_map)
 
     if eff_tier == HIGH_RISK:
+        if name == "uia_send_keys":
+            win = str(arg_map.get("title_re") or "target window").strip()
+            keys = _truncate_preview(arg_map.get("keys") or "", limit=80)
+            return (
+                f'High risk action: send keys "{keys}" to window "{win}". '
+                "Say confirm approve to run, or deny to cancel."
+            )
         if name == "execute_system_script":
             lang = str(arg_map.get("language") or "system").strip()
             return (
@@ -376,6 +493,28 @@ def format_spoken_prompt(
         if txt:
             return f'Browser action {act} with text "{txt}". Say approve or deny.'
         return f"Browser action {act}. Say approve or deny."
+
+    if name == "browser_click":
+        elem = str(arg_map.get("element") or "element").strip()
+        return f'Click browser element "{elem}". Say approve or deny.'
+
+    if name == "browser_type":
+        elem = str(arg_map.get("element") or "input").strip()
+        txt = _truncate_preview(arg_map.get("text") or "")
+        return f'Type "{txt}" into browser element "{elem}". Say approve or deny.'
+
+    if name == "browser_press_key":
+        key = str(arg_map.get("key") or "key").strip()
+        return f'Press browser key "{key}". Say approve or deny.'
+
+    if name == "uia_click_control":
+        win = str(arg_map.get("title_re") or "window").strip()
+        return f'Click control ({_format_uia_selector(arg_map)}) in "{win}". Say approve or deny.'
+
+    if name == "uia_type_text":
+        win = str(arg_map.get("title_re") or "window").strip()
+        txt = _truncate_preview(arg_map.get("text") or "")
+        return f'Type "{txt}" into "{win}". Say approve or deny.'
 
     label = name.replace("_", " ") if name else "this action"
     if target and target != name:

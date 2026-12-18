@@ -1340,3 +1340,147 @@ def test_write_file_always_triggers_medium_llm_verification(isolated_data_dir: P
     assert out["status"] == "completed"
     assert (workspace / "check.txt").read_text(encoding="utf-8") == "verified"
     assert verify_thinking_levels == ["medium"]
+
+
+def test_tool_ok_false_logs_error_and_latency_excludes_approval_wait(
+    isolated_data_dir: Path,
+) -> None:
+    from jarvis.security.permission_broker import ApprovalDecision, CONFIRM, PermissionBroker
+
+    class _SlowApproveBroker(PermissionBroker):
+        def request_approval_sync(self, tool_name: str, args: Any = None, timeout: Any = None, task_id: Any = None) -> ApprovalDecision:
+            time.sleep(0.25)
+            return ApprovalDecision(
+                approved=True,
+                tier=CONFIRM,
+                tool_name=tool_name,
+                target="target",
+                question="ok?",
+                request_id="req1",
+                reason="cli_approved",
+                source="cli_prompt",
+            )
+
+    broker = _SlowApproveBroker(audit_log_path=isolated_data_dir / "lat_audit.jsonl")
+    ic = InteractionsClient(permission_broker=broker)
+    ev = ic._execute_single_tool(
+        call_id="fc_err",
+        name="browser_click",
+        arguments={"ref": "e1", "element": "Submit"},
+        tool_map={"browser_click": lambda ref, element: {"ok": False, "error": "Element detached"}},
+    )
+    assert ev.is_error is True
+    assert ev.denied is False
+    # Approval slept 250ms, tool itself took <1ms; latency_ms must NOT include approval wait
+    assert ev.latency_ms < 150
+
+    cli_line = _format_cli_event({
+        "type": "tool_executed",
+        "model": "gemini-3.6-flash",
+        "thinking_level": "low",
+        "step_index": 0,
+        "tool_name": ev.name,
+        "tool_args": ev.arguments,
+        "is_error": ev.is_error,
+        "denied": ev.denied,
+        "latency_ms": ev.latency_ms,
+    })
+    assert "status=ERROR" in cli_line
+    assert "status=OK" not in cli_line
+
+    from jarvis.engine.task_runner import _format_tool_events
+    assert "[browser_click -> ERROR]" in _format_tool_events([ev])
+
+
+def test_transient_cooldown_skips_timed_out_and_503_models_with_expiry_and_fallback(
+    isolated_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from jarvis.engine.task_runner import TRANSIENT_COOLDOWN_S, clear_model_cooldowns
+
+    fake_clock = {"t": 1000.0}
+    monkeypatch.setattr(time, "monotonic", lambda: fake_clock["t"])
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    clear_model_cooldowns()
+
+    store = CheckpointStore(isolated_data_dir / "jarvis_memory.db")
+    calls_by_model: Dict[str, int] = {}
+    cooldown_events: List[Dict[str, Any]] = []
+
+    def handler(kwargs: Dict[str, Any], idx: int) -> Any:
+        m = kwargs["model"]
+        calls_by_model[m] = calls_by_model.get(m, 0) + 1
+        if m == "gemini-4-hydrogen" and fake_clock["t"] < 1000.0 + TRANSIENT_COOLDOWN_S:
+            raise TimeoutError("request timed out after 120s")
+        if m == "gemini-3.8-flash" and fake_clock["t"] < 1000.0 + TRANSIENT_COOLDOWN_S:
+            raise _FakeAPIError(503, "503 service_unavailable")
+        rf = kwargs.get("response_format")
+        if rf and "steps" in json.dumps(rf):
+            plan = PlanOutput(
+                steps=[
+                    {"description": "Step A", "phase": "act", "expected_postcondition": "ok"},
+                    {"description": "Step B", "phase": "act", "expected_postcondition": "ok"},
+                ]
+            )
+            return _make_interaction(f"tc_plan_{idx}", output_text=plan.model_dump_json())
+        if rf and "verified" in json.dumps(rf):
+            return _make_interaction(f"tc_ver_{idx}", output_text=VerificationOutput(verified=True, reason="ok").model_dump_json())
+        return _make_interaction(f"tc_act_{idx}", output_text="done")
+
+    fake_client, _api = _make_fake_client(handler)
+    runner = TaskRunner(
+        interactions_client=InteractionsClient(client=fake_client),
+        store=store,
+        model_chain=("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"),
+        enable_local_fallback=False,
+        on_event=lambda e: cooldown_events.append(e) if e.get("type") in ("model_cooldown", "model_cooldown_skip") else None,
+    )
+    out = runner.start_task("Task hitting timeout and 503")
+    assert out["status"] == "completed"
+    # Hydrogen timed out once (no retry); 3.8-flash hit 503 twice (initial + 1 retry)
+    assert calls_by_model["gemini-4-hydrogen"] == 1
+    assert calls_by_model["gemini-3.8-flash"] == 2
+    assert any("transient_timeout" in _format_cli_event(e) for e in cooldown_events if e["type"] == "model_cooldown")
+    assert any("transient_503" in _format_cli_event(e) for e in cooldown_events if e["type"] == "model_cooldown")
+
+    # Immediate follow-up run skips both cooled-down models without hitting them again
+    out2 = runner.start_task("Second task during transient cooldown")
+    assert out2["status"] == "completed"
+    assert calls_by_model["gemini-4-hydrogen"] == 1
+    assert calls_by_model["gemini-3.8-flash"] == 2
+
+    # When EVERY model is on transient cooldown, runner falls back instead of failing immediately
+    fallback_hits: List[str] = []
+
+    def all_ok_handler(kwargs: Dict[str, Any], idx: int) -> Any:
+        fallback_hits.append(kwargs["model"])
+        rf = kwargs.get("response_format")
+        if rf and "steps" in json.dumps(rf):
+            return _make_interaction("fb_p", output_text=PlanOutput(steps=[{"description": "Only step", "phase": "act", "expected_postcondition": "ok"}]).model_dump_json())
+        if rf and "verified" in json.dumps(rf):
+            return _make_interaction("fb_v", output_text=VerificationOutput(verified=True, reason="ok").model_dump_json())
+        return _make_interaction("fb_a", output_text="recovered")
+
+    fake_fb, _ = _make_fake_client(all_ok_handler)
+    runner_fb = TaskRunner(
+        interactions_client=InteractionsClient(client=fake_fb),
+        store=store,
+        model_chain=("gemini-4-hydrogen", "gemini-3.8-flash"),
+        enable_local_fallback=False,
+    )
+    out_fb = runner_fb.start_task("All transient cooled down")
+    assert out_fb["status"] == "completed"
+    assert fallback_hits  # Did NOT give up early on transient cooldown!
+
+    # After 300s expiry, Hydrogen is healthy and tried first again
+    fake_clock["t"] += TRANSIENT_COOLDOWN_S + 1.0
+    calls_before = calls_by_model["gemini-4-hydrogen"]
+    out3 = runner.start_task("Task after cooldown expired")
+    assert out3["status"] == "completed"
+    assert calls_by_model["gemini-4-hydrogen"] > calls_before
+
+    # clear_model_cooldowns() clears both daily and transient cooldowns
+    runner._mark_model_transient_cooldown("gemini-3.6-flash", TRANSIENT_COOLDOWN_S)
+    clear_model_cooldowns()
+    assert not runner._is_model_on_cooldown("gemini-4-hydrogen")
+

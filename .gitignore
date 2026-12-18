@@ -31,6 +31,7 @@ memory_db/
 user_data/
 logs/
 chrome_profile/
+.playwright-mcp/
 .memory_migrated
 scratch/
 

@@ -682,6 +682,26 @@ def _normalize_tool_result(value: Any) -> Union[str, Dict[str, Any]]:
         return redact_secrets(str(value))
 
 
+def _is_tool_result_error(value: Any) -> bool:
+    """Return True when a normalized tool payload explicitly signals failure (ok=False / status=error)."""
+    if isinstance(value, Mapping):
+        if value.get("ok") is False:
+            return True
+        if str(value.get("status") or "").strip().lower() == "error":
+            return True
+        return False
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+            except Exception:
+                return False
+            if isinstance(parsed, Mapping):
+                return parsed.get("ok") is False or str(parsed.get("status") or "").strip().lower() == "error"
+    return False
+
+
 class InteractionsClient:
     """Explicit turn-scoped wrapper around ``client.interactions.create(...)``."""
 
@@ -827,7 +847,6 @@ class InteractionsClient:
         tool_map: Mapping[str, Callable[..., Any]],
         task_id: Optional[str] = None,
     ) -> ToolCallEvent:
-        t0 = time.perf_counter()
         tier = classify_tool(name, arguments)
 
         fn = tool_map.get(name)
@@ -840,7 +859,7 @@ class InteractionsClient:
                 is_error=True,
                 denied=False,
                 tier=tier,
-                latency_ms=int(round((time.perf_counter() - t0) * 1000)),
+                latency_ms=0,
             )
 
         broker = self._get_broker()
@@ -856,9 +875,12 @@ class InteractionsClient:
                     is_error=True,
                     denied=True,
                     tier=tier,
-                    latency_ms=int(round((time.perf_counter() - t0) * 1000)),
+                    latency_ms=0,
                 )
 
+        # Start timing strictly AFTER PermissionBroker approval completes so human prompt wait
+        # does not inflate reported tool execution latency.
+        t0 = time.perf_counter()
         try:
             raw_out = _invoke_callable_sync(fn, arguments)
             norm_out = _normalize_tool_result(raw_out)
@@ -867,7 +889,7 @@ class InteractionsClient:
                 name=name,
                 arguments=arguments,
                 result=norm_out,
-                is_error=False,
+                is_error=_is_tool_result_error(norm_out),
                 denied=False,
                 tier=tier,
                 latency_ms=int(round((time.perf_counter() - t0) * 1000)),

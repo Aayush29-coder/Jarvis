@@ -35,6 +35,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Type, TypeVar
 
+import httpx
 from pydantic import BaseModel, Field, model_validator
 import requests
 
@@ -55,6 +56,7 @@ from jarvis.engine.interactions_client import (
     select_thinking_level,
 )
 from jarvis.engine.tools_adapter import (
+    ALL_MUTATION_TOOLS,
     BUILTIN_GATED_WRITE_TOOLS,
     BUILTIN_SAFE_READ_TOOLS,
     CliPermissionBroker,
@@ -72,17 +74,34 @@ DEFAULT_MAX_STEP_ATTEMPTS = 2
 DEFAULT_MAX_TOOL_ROUNDS = 12
 DEFAULT_MAX_TOTAL_STEPS = 40
 TRANSIENT_503_RETRY_DELAY_S = 2.5
+TRANSIENT_COOLDOWN_S = 300.0
 OLLAMA_HEALTH_CHECK_TIMEOUT_S = 2.0
 OLLAMA_COLD_LOAD_TIMEOUT_S = 120.0
 
+_PHASE2_SAFE_READ_AUTO_VERIFY_TOOLS = frozenset({
+    "uia_list_windows",
+    "uia_inspect_window",
+    "browser_navigate",
+    "browser_snapshot",
+})
+
+_TIMEOUT_KEYWORDS = (
+    "timed out",
+    "timeout",
+    "deadline_exceeded",
+    "deadline exceeded",
+)
+
 _COOLDOWN_LOCK = threading.Lock()
 _PROCESS_DAILY_COOLDOWN_MODELS: set[str] = set()
+_PROCESS_TRANSIENT_COOLDOWN_UNTIL: Dict[str, float] = {}
 
 
 def clear_model_cooldowns() -> None:
-    """Clear the process-wide daily-quota 429 cooldown set."""
+    """Clear both daily-quota 429 and transient timeout/503 cooldowns."""
     with _COOLDOWN_LOCK:
         _PROCESS_DAILY_COOLDOWN_MODELS.clear()
+        _PROCESS_TRANSIENT_COOLDOWN_UNTIL.clear()
 
 
 def _mark_process_daily_cooldown(model_name: str) -> None:
@@ -93,6 +112,34 @@ def _mark_process_daily_cooldown(model_name: str) -> None:
 def _is_process_daily_cooldown(model_name: str) -> bool:
     with _COOLDOWN_LOCK:
         return str(model_name) in _PROCESS_DAILY_COOLDOWN_MODELS
+
+
+def _mark_process_transient_cooldown(model_name: str, duration_s: float = TRANSIENT_COOLDOWN_S) -> None:
+    until = time.monotonic() + max(0.0, float(duration_s))
+    with _COOLDOWN_LOCK:
+        _PROCESS_TRANSIENT_COOLDOWN_UNTIL[str(model_name)] = until
+
+
+def _process_transient_cooldown_expiry(model_name: str) -> float:
+    now = time.monotonic()
+    with _COOLDOWN_LOCK:
+        key = str(model_name)
+        until = _PROCESS_TRANSIENT_COOLDOWN_UNTIL.get(key, 0.0)
+        if until <= now:
+            _PROCESS_TRANSIENT_COOLDOWN_UNTIL.pop(key, None)
+            return 0.0
+        return until
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    """Return True for client/server timeout errors eligible for transient cooldown."""
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return True
+    status = extract_http_status(exc)
+    if status in (408, 504):
+        return True
+    msg = str(exc or "").lower()
+    return any(tok in msg for tok in _TIMEOUT_KEYWORDS)
 
 
 _RUNTIME_RULES = (
@@ -191,7 +238,8 @@ def _format_tool_events(events: Sequence[ToolCallEvent]) -> str:
         return ""
     parts: List[str] = []
     for ev in events:
-        status = "DENIED" if ev.denied else ("ERROR" if ev.is_error else "OK")
+        is_err = bool(ev.is_error or (isinstance(ev.result, Mapping) and ev.result.get("ok") is False))
+        status = "DENIED" if ev.denied else ("ERROR" if is_err else "OK")
         try:
             res_str = ev.result if isinstance(ev.result, str) else json.dumps(ev.result, ensure_ascii=False, default=str)
         except Exception:
@@ -232,6 +280,18 @@ def _has_nonempty_payload(ev: ToolCallEvent) -> bool:
         matches = res.get("matches")
         count = int(res.get("count", len(matches) if isinstance(matches, list) else 0) or 0)
         return isinstance(matches, list) and len(matches) > 0 and count > 0
+    if ev.name == "browser_snapshot":
+        return bool(str(res.get("snapshot") or res.get("output") or "").strip())
+    if ev.name == "browser_navigate":
+        return bool(str(res.get("output") or res.get("snapshot") or "").strip())
+    if ev.name == "uia_list_windows":
+        windows = res.get("windows")
+        count = int(res.get("count", len(windows) if isinstance(windows, list) else 0) or 0)
+        return isinstance(windows, list) and len(windows) > 0 and count > 0
+    if ev.name == "uia_inspect_window":
+        tree = res.get("tree")
+        node_count = int(res.get("node_count", 0) or 0)
+        return isinstance(tree, Mapping) and len(tree) > 0 and node_count > 0
 
     # Generic non-mutation verification tool payload check
     for key in ("content", "entries", "matches", "output", "data", "items", "results"):
@@ -249,7 +309,9 @@ def _should_skip_verify_llm(step: Mapping[str, Any], act_res: InteractionResult)
     """Allow skipping LLM VERIFY ONLY for clean non-mutation read/verification steps with real data.
 
     Always returns False (forcing real LLM verification at thinking_level='medium') for:
-      - mutations (``write_file``, ``run_shell_command``)
+      - mutations (``write_file``, ``run_shell_command``, ``browser_click``,
+        ``browser_type``, ``browser_press_key``, ``uia_click_control``,
+        ``uia_type_text``, ``uia_send_keys``)
       - any denied or errored tool call
       - empty search/read/list results (e.g., ``matches=[]`` / ``count=0``)
       - multi-tool synthesis steps (``len(events) > 1``)
@@ -257,8 +319,8 @@ def _should_skip_verify_llm(step: Mapping[str, Any], act_res: InteractionResult)
     events = act_res.tool_events
     if not events or any(ev.denied or ev.is_error for ev in events):
         return False
-    # Never auto-verify mutations (write_file, run_shell_command)
-    if any(ev.name in BUILTIN_GATED_WRITE_TOOLS for ev in events):
+    # Never auto-verify filesystem, shell, browser, or UIA mutations
+    if any(ev.name in ALL_MUTATION_TOOLS or ev.name in BUILTIN_GATED_WRITE_TOOLS for ev in events):
         return False
     # Multi-tool synthesis steps always need a real LLM verification turn
     if len(events) != 1:
@@ -271,7 +333,7 @@ def _should_skip_verify_llm(step: Mapping[str, Any], act_res: InteractionResult)
     step_phase = str(step.get("phase") or "").strip().lower()
     if step_phase == "verification":
         return _has_nonempty_payload(ev)
-    if ev.name in BUILTIN_SAFE_READ_TOOLS:
+    if ev.name in BUILTIN_SAFE_READ_TOOLS or ev.name in _PHASE2_SAFE_READ_AUTO_VERIFY_TOOLS:
         return _has_nonempty_payload(ev)
     return False
 
@@ -331,6 +393,10 @@ class TaskRunner:
         workspace_dir: Optional[Path] = None,
         allowed_write_roots: Optional[Sequence[Path]] = None,
         permission_broker: Optional[PermissionBroker] = None,
+        enable_browser: bool = False,
+        enable_uia: bool = False,
+        browser_headless: bool = False,
+        browser_manager: Optional[Any] = None,
         model_chain: Optional[Sequence[str]] = None,
         planner_chain: Optional[Sequence[str]] = None,
         executor_chain: Optional[Sequence[str]] = None,
@@ -349,12 +415,24 @@ class TaskRunner:
             permission_broker=permission_broker
         )
         self.permission_broker = permission_broker
+        self.enable_browser = bool(enable_browser)
+        self.enable_uia = bool(enable_uia)
+        self.browser_headless = bool(browser_headless)
+        self._browser_manager: Optional[Any] = browser_manager
         if tool_map is not None:
             self.tool_map: Dict[str, Callable[..., Any]] = dict(tool_map)
         elif use_default_tools:
+            if self.enable_browser and self._browser_manager is None:
+                from jarvis.engine.browser_mcp import PlaywrightMCPManager
+
+                self._browser_manager = PlaywrightMCPManager(headless=self.browser_headless)
             self.tool_map = build_default_tool_map(
                 base_dir=workspace_dir,
                 allowed_write_roots=allowed_write_roots,
+                enable_browser=self.enable_browser,
+                enable_uia=self.enable_uia,
+                browser_headless=self.browser_headless,
+                browser_manager=self._browser_manager,
             )
         else:
             self.tool_map = {}
@@ -399,6 +477,7 @@ class TaskRunner:
         self._lock = threading.Lock()
         self._pause_events: Dict[str, threading.Event] = {}
         self._daily_cooldown_models: set[str] = set()
+        self._transient_cooldown_until: Dict[str, float] = {}
 
     def _emit(self, event_type: str, task_id: str, **payload: Any) -> None:
         if not callable(self._on_event):
@@ -440,12 +519,28 @@ class TaskRunner:
             return [preferred_model, *(m for m in target_chain if m != preferred_model)]
         return list(target_chain)
 
-    def _is_model_on_cooldown(self, model_name: str) -> bool:
+    def _is_model_daily_cooldown(self, model_name: str) -> bool:
         return model_name in self._daily_cooldown_models or _is_process_daily_cooldown(model_name)
+
+    def _transient_cooldown_expiry(self, model_name: str) -> float:
+        now = time.monotonic()
+        local_until = self._transient_cooldown_until.get(model_name, 0.0)
+        if local_until <= now:
+            self._transient_cooldown_until.pop(model_name, None)
+            local_until = 0.0
+        proc_until = _process_transient_cooldown_expiry(model_name)
+        return max(local_until, proc_until)
+
+    def _is_model_on_cooldown(self, model_name: str) -> bool:
+        return self._is_model_daily_cooldown(model_name) or self._transient_cooldown_expiry(model_name) > time.monotonic()
 
     def _mark_model_daily_exhausted(self, model_name: str) -> None:
         self._daily_cooldown_models.add(model_name)
         _mark_process_daily_cooldown(model_name)
+
+    def _mark_model_transient_cooldown(self, model_name: str, duration_s: float = TRANSIENT_COOLDOWN_S) -> None:
+        self._transient_cooldown_until[model_name] = time.monotonic() + max(0.0, float(duration_s))
+        _mark_process_transient_cooldown(model_name, duration_s=duration_s)
 
     def _invoke_local_fallback(
         self,
@@ -492,7 +587,10 @@ class TaskRunner:
                     name=str(t.get("name") or t.get("tool") or "tool"),
                     arguments=dict(t.get("arguments") or t.get("args") or {}),
                     result=t.get("result", ""),
-                    is_error=bool(t.get("is_error", False)),
+                    is_error=bool(
+                        t.get("is_error", False)
+                        or (isinstance(t.get("result"), Mapping) and t["result"].get("ok") is False)
+                    ),
                 )
                 for i, t in enumerate(tools_used)
                 if isinstance(t, Mapping)
@@ -519,6 +617,9 @@ class TaskRunner:
                         name=str(t.get("tool") or t.get("name") or "tool"),
                         arguments=dict(t.get("args") or {}),
                         result=t.get("result", ""),
+                        is_error=bool(
+                            isinstance(t.get("result"), Mapping) and t["result"].get("ok") is False
+                        ),
                     )
                     for i, t in enumerate(agent_res.get("tools_used") or [])
                     if isinstance(t, Mapping)
@@ -595,7 +696,15 @@ class TaskRunner:
         active_candidates = [m for m in candidate_models if not self._is_model_on_cooldown(m)]
         skipped_cooldown = [m for m in candidate_models if self._is_model_on_cooldown(m)]
         for skipped in skipped_cooldown:
-            self._emit("model_cooldown_skip", task_id, model=skipped, reason="daily_quota_429")
+            skip_reason = "daily_quota_429" if self._is_model_daily_cooldown(skipped) else "transient_cooldown"
+            self._emit("model_cooldown_skip", task_id, model=skipped, reason=skip_reason)
+
+        # If every model is on cooldown, fall back to transiently cooled-down models (soonest-to-expire first).
+        # Daily-quota-exhausted models remain skipped.
+        if not active_candidates and skipped_cooldown:
+            transient_fallback = [m for m in candidate_models if not self._is_model_daily_cooldown(m)]
+            if transient_fallback:
+                active_candidates = sorted(transient_fallback, key=self._transient_cooldown_expiry)
 
         tool_map = self.tool_map if with_tools else None
         tool_decls = build_tool_declarations(self.tool_map) if (with_tools and self.tool_map) else None
@@ -729,12 +838,33 @@ class TaskRunner:
                             time.sleep(self.transient_503_retry_delay_s)
                         continue
                     if is_failover_error(exc):
-                        logger.warning(
-                            "Task %s model '%s' hit failover error (%s); advancing chain.",
-                            task_id,
-                            model_name,
-                            redact_secrets(str(exc)),
-                        )
+                        if is_transient_503_error(exc) or _is_timeout_error(exc):
+                            cd_reason = "transient_503" if is_transient_503_error(exc) else "transient_timeout"
+                            cd_status = extract_http_status(exc) or (503 if cd_reason == "transient_503" else 504)
+                            self._mark_model_transient_cooldown(model_name, TRANSIENT_COOLDOWN_S)
+                            logger.warning(
+                                "Task %s model '%s' hit %s (%s); cooling down for %.0fs and advancing chain.",
+                                task_id,
+                                model_name,
+                                cd_reason,
+                                redact_secrets(str(exc)),
+                                TRANSIENT_COOLDOWN_S,
+                            )
+                            self._emit(
+                                "model_cooldown",
+                                task_id,
+                                model=model_name,
+                                status_code=cd_status,
+                                reason=cd_reason,
+                                cooldown_s=TRANSIENT_COOLDOWN_S,
+                            )
+                        else:
+                            logger.warning(
+                                "Task %s model '%s' hit failover error (%s); advancing chain.",
+                                task_id,
+                                model_name,
+                                redact_secrets(str(exc)),
+                            )
                         self.store.clear_interaction_id(task_id)
                         persisted_prev_id = None
                         persisted_model = model_name
@@ -1150,6 +1280,18 @@ class TaskRunner:
             logger.error("Task %s terminated with error: %s", task_id, err)
             self._emit("task_failed", task_id, error=err)
             return self.store.update_task(task_id, status="failed", error_summary=err)
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        """Cleanly tear down any managed browser MCP subprocess."""
+        mgr = self._browser_manager
+        if mgr is None:
+            return
+        try:
+            mgr.close()
+        except Exception as exc:
+            logger.warning("Browser MCP cleanup warning: %s", redact_secrets(str(exc)))
 
     # ------------------------------------------------------------------
     # Public Sync & Async API
@@ -1276,9 +1418,15 @@ def _format_cli_event(evt: Dict[str, Any]) -> str:
         delay = float(evt.get("delay_s", TRANSIENT_503_RETRY_DELAY_S))
         return f"[{ts}] [RETRY] {evt.get('status_code', 503)} on {model} -> retrying once after {delay:.1f}s"
     if etype == "model_cooldown":
+        reason = str(evt.get("reason") or "daily_quota_exhausted")
+        if reason in ("transient_503", "transient_timeout"):
+            cd_s = int(float(evt.get("cooldown_s", TRANSIENT_COOLDOWN_S)))
+            return f"[{ts}] [COOLDOWN] {reason} on {model} -> skipping for {cd_s}s"
         return f"[{ts}] [COOLDOWN] 429 daily quota on {model} -> skipping for rest of run"
     if etype == "model_cooldown_skip":
-        return f"[{ts}] [COOLDOWN] skipping {model} (daily quota exhausted)"
+        reason = str(evt.get("reason") or "daily_quota_429")
+        label = "transient cooldown" if reason == "transient_cooldown" else "daily quota exhausted"
+        return f"[{ts}] [COOLDOWN] skipping {model} ({label})"
     if etype == "checkpoint_replay":
         return f"[{ts}] [REPLAY] model={model} reason={evt.get('reason', 'expired_interaction_id')}"
     if etype == "replan_started":
@@ -1317,6 +1465,16 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Never prompt on stdin; deny unapproved gated tools immediately.",
     )
+    parser.add_argument(
+        "--enable-browser",
+        action="store_true",
+        help="Enable Playwright-MCP isolated browser control tools (browser_*).",
+    )
+    parser.add_argument(
+        "--enable-uia",
+        action="store_true",
+        help="Enable native Windows UI Automation tools via pywinauto (uia_*).",
+    )
     parser.add_argument("--no-local-fallback", action="store_true", help="Disable Ollama fallback.")
     args = parser.parse_args(argv)
 
@@ -1328,7 +1486,6 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
         auto_approve_safe=bool(args.auto_approve_safe),
         interactive=False if args.non_interactive else None,
     )
-    tool_map = build_default_tool_map(base_dir=workspace_path)
     if args.model and args.model.strip():
         override = args.model.strip()
         p_chain = tuple(dict.fromkeys([override, *PLANNER_CHAIN]))
@@ -1339,21 +1496,26 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
     runner = TaskRunner(
         planner_chain=p_chain,
         executor_chain=e_chain,
-        tool_map=tool_map,
+        workspace_dir=workspace_path,
+        enable_browser=bool(args.enable_browser),
+        enable_uia=bool(args.enable_uia),
         permission_broker=broker,
         max_replans=args.max_replans,
         enable_local_fallback=not args.no_local_fallback,
         on_event=_log_event,
     )
 
-    if args.goal:
-        out = runner.start_task(args.goal)
-    elif args.resume:
-        out = runner.resume_task(args.resume)
-    elif args.pause:
-        out = runner.pause_task(args.pause)
-    else:
-        out = runner.get_task_status(args.status) or {"error": f"Task not found: {args.status}"}
+    try:
+        if args.goal:
+            out = runner.start_task(args.goal)
+        elif args.resume:
+            out = runner.resume_task(args.resume)
+        elif args.pause:
+            out = runner.pause_task(args.pause)
+        else:
+            out = runner.get_task_status(args.status) or {"error": f"Task not found: {args.status}"}
+    finally:
+        runner.close()
 
     ts = datetime.now().strftime("%H:%M:%S")
     if isinstance(out, dict) and "task_id" in out:
@@ -1376,6 +1538,7 @@ __all__ = [
     "DEFAULT_MAX_TOOL_ROUNDS",
     "DEFAULT_MAX_TOTAL_STEPS",
     "TRANSIENT_503_RETRY_DELAY_S",
+    "TRANSIENT_COOLDOWN_S",
     "OLLAMA_HEALTH_CHECK_TIMEOUT_S",
     "OLLAMA_COLD_LOAD_TIMEOUT_S",
     "MissingToolError",

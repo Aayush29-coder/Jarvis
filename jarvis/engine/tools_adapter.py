@@ -1,9 +1,15 @@
-"""Built-in local filesystem/shell tools and CLI permission broker for TaskRunner.
+"""Built-in local filesystem/shell tools and optional Phase 2 browser/UIA adapters for TaskRunner.
 
 Risk tiers (registered in ``jarvis.security.permission_broker.TOOL_RISK_TIERS``):
-  - AUTO_ALLOW: ``list_directory``, ``read_file``, ``search_files``
-  - CONFIRM:    ``write_file`` (strictly restricted to allowed workspace/data roots)
-  - HIGH_RISK:  ``run_shell_command`` (windowless on Windows via CREATE_NO_WINDOW)
+  - AUTO_ALLOW: ``list_directory``, ``read_file``, ``search_files``,
+                ``browser_navigate``, ``browser_snapshot``, ``browser_navigate_back``,
+                ``browser_wait_for``, ``browser_close``,
+                ``uia_list_windows``, ``uia_inspect_window``
+  - CONFIRM:    ``write_file`` (strictly restricted to allowed workspace/data roots),
+                ``browser_click``, ``browser_type``, ``browser_press_key``,
+                ``uia_click_control``, ``uia_type_text``
+  - HIGH_RISK:  ``run_shell_command`` (windowless on Windows via CREATE_NO_WINDOW),
+                ``uia_send_keys``
 """
 
 from __future__ import annotations
@@ -39,6 +45,19 @@ BUILTIN_GATED_WRITE_TOOLS: Tuple[str, ...] = (
     "run_shell_command",
 )
 BUILTIN_TOOL_NAMES: Tuple[str, ...] = BUILTIN_SAFE_READ_TOOLS + BUILTIN_GATED_WRITE_TOOLS
+BROWSER_MUTATION_TOOLS: Tuple[str, ...] = (
+    "browser_click",
+    "browser_type",
+    "browser_press_key",
+)
+UIA_MUTATION_TOOLS: Tuple[str, ...] = (
+    "uia_click_control",
+    "uia_type_text",
+    "uia_send_keys",
+)
+ALL_MUTATION_TOOLS: frozenset[str] = frozenset(
+    BUILTIN_GATED_WRITE_TOOLS + BROWSER_MUTATION_TOOLS + UIA_MUTATION_TOOLS
+)
 
 _CREATE_NO_WINDOW = 0x08000000
 _SKIP_SEARCH_DIRS = frozenset({
@@ -82,8 +101,13 @@ def build_default_tool_map(
     base_dir: Optional[Path] = None,
     allowed_write_roots: Optional[Sequence[Path]] = None,
     jarvis_tool_registry: Optional[Mapping[str, Callable[..., Any]]] = None,
+    enable_browser: bool = False,
+    enable_uia: bool = False,
+    browser_headless: bool = False,
+    browser_manager: Optional[Any] = None,
+    uia_desktop_factory: Optional[Callable[[], Any]] = None,
 ) -> Dict[str, Callable[..., Any]]:
-    """Build the default TaskRunner tool registry with safe read & gated write/exec tools."""
+    """Build the default TaskRunner tool registry with optional browser & UIA adapters."""
     eff_base = Path(base_dir).expanduser().resolve() if base_dir is not None else Path.cwd().resolve()
     if allowed_write_roots is not None:
         eff_roots: Tuple[Path, ...] = tuple(Path(r).expanduser().resolve() for r in allowed_write_roots)
@@ -252,6 +276,15 @@ def build_default_tool_map(
         "write_file": write_file,
         "run_shell_command": run_shell_command,
     }
+    if enable_browser:
+        from jarvis.engine.browser_mcp import PlaywrightMCPManager, build_browser_tool_map
+
+        mgr = browser_manager if browser_manager is not None else PlaywrightMCPManager(headless=browser_headless)
+        tool_map.update(build_browser_tool_map(mgr))
+    if enable_uia:
+        from jarvis.engine.uia_tools import build_uia_tool_map
+
+        tool_map.update(build_uia_tool_map(desktop_factory=uia_desktop_factory))
     if jarvis_tool_registry:
         for name, fn in jarvis_tool_registry.items():
             if name not in tool_map and callable(fn):
@@ -410,6 +443,9 @@ __all__ = [
     "BUILTIN_SAFE_READ_TOOLS",
     "BUILTIN_GATED_WRITE_TOOLS",
     "BUILTIN_TOOL_NAMES",
+    "BROWSER_MUTATION_TOOLS",
+    "UIA_MUTATION_TOOLS",
+    "ALL_MUTATION_TOOLS",
     "CliPermissionBroker",
     "build_default_tool_map",
 ]

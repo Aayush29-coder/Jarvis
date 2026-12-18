@@ -15,7 +15,9 @@ numpy
 pyautogui
 uiautomation
 pywin32
+pywinauto==0.6.9
 comtypes
+mcp==2.3.0
 pycaw
 screen-brightness-control
 psutil

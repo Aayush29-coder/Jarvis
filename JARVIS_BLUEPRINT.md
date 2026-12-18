@@ -1,8 +1,8 @@
 # JARVIS Blueprint — Living Project Specification
 
 > **Repository State (audited 2026-12-18)**
-> - **Checked-out branch:** `feat/task-engine-core` (`ecdc7c5` — *"feat: role-based planner/executor routing and strict verification"*, 2 commits ahead of `master`: `020eedc`, `ecdc7c5`).
-> - **Base branch:** `master` (`59063db` — *"fix: two-phase Windows factory reset without WAL file locks"*). On `master`, `jarvis/engine/` is empty. Sections covering `jarvis/engine/*`, `/api/tasks*`, `list_directory`/`read_file`/`search_files`/`write_file`/`run_shell_command`, and `tests/test_task_engine.py` remain tagged **`[feat/task-engine-core — unmerged]`** until merged into `master`.
+> - **Checked-out branch:** `feat/browser-uia-control` (based on `feat/task-engine-core` `7c5cd81` — *"feat: complete Phase 1 TaskEngine with role-based routing and living blueprint"*).
+> - **Base branch:** `master` (`59063db` — *"fix: two-phase Windows factory reset without WAL file locks"*). On `master`, `jarvis/engine/` is empty. Sections covering `jarvis/engine/*` (Phase 1 + Phase 2), `/api/tasks*`, built-in fs/shell/browser/UIA tools, `tests/test_task_engine.py`, and `tests/test_phase2_browser_uia.py` remain tagged **`[feat/task-engine-core — unmerged]`** / **`[feat/browser-uia-control — unmerged]`** until merged into `master`.
 > - **Secrets Policy:** This blueprint contains zero API keys, tokens, emails, personal names, or machine-specific drive paths.
 
 ---
@@ -33,7 +33,7 @@ To recreate Jarvis cleanly inside an empty Windows 10/11 directory using Antigra
    5. `jarvis/audio/device_watcher.py`, `jarvis/voice/{stt_filter,voice_offline,audio_gate}.py`.
    6. `jarvis/core/{local_llm,mcp_client}.py`, `jarvis/tools/{actions,cad_api,comms}.py`, `jarvis/vision/{camera,gestures}.py`.
    7. `main.py`, `jarvis/core/{server,watchdog}.py`, `jarvis/desktop/{hud,tray,status_dot}.py`, root `tray.py`, `ui/{hud.html,app.css,app.js}`.
-   8. *(Optional, from `feat/task-engine-core`)* `jarvis/engine/{__init__,checkpoint_store,interactions_client,tools_adapter,task_runner}.py`, plus the Task API routes and built-in tool risk tiers.
+   8. *(Optional, from `feat/task-engine-core` / `feat/browser-uia-control`)* `jarvis/engine/{__init__,checkpoint_store,interactions_client,tools_adapter,browser_mcp,uia_tools,task_runner}.py`, plus the Task API routes and built-in/browser/UIA tool risk tiers.
 6. **Verify before running:**
    ```powershell
    .\.venv\Scripts\python.exe -m py_compile main.py tray.py
@@ -83,12 +83,14 @@ To recreate Jarvis cleanly inside an empty Windows 10/11 directory using Antigra
 │   │   ├── hud.py                       # pywebview native shell (pill/drawer/workspace), Win32 chrome, Job Object cleanup
 │   │   ├── status_dot.py                # Always-on-top tkinter status dot (click: mute, right-click: wake/sleep)
 │   │   └── tray.py                      # pystray controller, single-instance mutex, spawns core/HUD/dot with shared token
-│   ├── engine/                          # EMPTY on master; populated on [feat/task-engine-core — unmerged]:
+│   ├── engine/                          # EMPTY on master; populated on [feat/task-engine-core] / [feat/browser-uia-control]:
 │   │   ├── __init__.py                  # [feat/task-engine-core] Lazy __getattr__ re-exports (avoids runpy warning)
+│   │   ├── browser_mcp.py               # [feat/browser-uia-control] Playwright-MCP stdio adapter (mcp v2 Client + safety filters)
 │   │   ├── checkpoint_store.py          # [feat/task-engine-core] SQLite WAL durable tasks + task_steps store
 │   │   ├── interactions_client.py       # [feat/task-engine-core] google-genai Interactions API wrapper & failover constants
 │   │   ├── task_runner.py               # [feat/task-engine-core] Plan->Act->Verify->Re-plan loop, cooldowns, CLI entrypoint
-│   │   └── tools_adapter.py             # [feat/task-engine-core] Built-in fs/shell tools + CliPermissionBroker
+│   │   ├── tools_adapter.py             # [feat/task-engine-core] Built-in fs/shell tools + optional browser/UIA wiring + CliPermissionBroker
+│   │   └── uia_tools.py                 # [feat/browser-uia-control] pywinauto UIA backend tree tools (strictly capped, no coords)
 │   ├── memory/
 │   │   ├── __init__.py
 │   │   ├── ai_memory_bridge.py          # Cross-AI bridge (ChatGPT/Claude/Gemini/MD/ZIP importer, DPAPI pairing token, SQLite+Chroma)
@@ -133,7 +135,7 @@ To recreate Jarvis cleanly inside an empty Windows 10/11 directory using Antigra
 │   ├── hud.html                         # Frameless shell DOM (pill, quick drawer, chat/memory/procedures/settings/onboarding, approval modal)
 │   ├── app.css                          # Theme/accent styling (auto/light/dark; mono/terracotta/slate/sage)
 │   └── app.js                           # HUD SPA logic, pywebview bridge, WS reconnect, X-Jarvis-Session-Token auth, approval flow
-└── tests/                               # 19 test modules on master (+ test_task_engine.py on feat/task-engine-core)
+└── tests/                               # 19 test modules on master (+ test_task_engine.py, test_phase2_browser_uia.py)
 ```
 
 *(Runtime-generated and gitignored directories/files — never commit: `.venv/`, `build/`, `dist/`, `release/`, `chrome_profile/`, `*.db*`, `*.log`, `settings.json`, `memory.json`, `macros.json`, `.memory_migrated`, `.agents/`.)*
@@ -172,7 +174,9 @@ To recreate Jarvis cleanly inside an empty Windows 10/11 directory using Antigra
 | `jarvis/voice/audio_gate.py` | `process_audio_chunk`, `start_audio_gate` | 16 kHz / 1280-sample (80 ms) ONNX `openwakeword` (`hey_jarvis`) gate; suppresses mic during mute, TTS playback, approval prompts, and tail cooldown (0.50s default). |
 | `jarvis/voice/stt_filter.py` | `MIN_PEAK_FRAME_RMS` (`0.008`), `MIN_WHOLE_AUDIO_RMS` (`0.003`), `STTFilterResult`, `compute_audio_energy_metrics`, `filter_stt_transcript` | Drops silence hallucinations, subtitle outros, non-English scripts on `.en`, single stray fillers, repeated loops, and low-energy/high-compression Whisper output while preserving short control/approval words. |
 | `jarvis/voice/voice_offline.py` | `BUILTIN_VOICES`, `list_input_microphones`, `resolve_input_microphone`, `list_available_voices`, `prepare_for_speech`, `OfflineSTT`, `OfflineTTS` | 100% offline CPU STT (`faster-whisper` int8) and TTS (Kyutai `pocket-tts` streaming with `.safetensors` voice cache and instant barge-in). |
-| `jarvis/engine/*` **`[feat/task-engine-core]`** | `CheckpointStore`, `InteractionsClient`, `TaskRunner`, `CliPermissionBroker`, `build_default_tool_map`, `PLANNER_CHAIN`, `EXECUTOR_CHAIN` | Autonomous `Plan -> Act -> Verify -> Re-plan` engine over `google-genai` Interactions API with durable SQLite checkpoints, role-based failover, Ollama fallback, and CLI runner (`python -m jarvis.engine.task_runner`). |
+| `jarvis/engine/*` **`[feat/task-engine-core]`** | `CheckpointStore`, `InteractionsClient`, `TaskRunner`, `CliPermissionBroker`, `build_default_tool_map`, `PLANNER_CHAIN`, `EXECUTOR_CHAIN`, `ALL_MUTATION_TOOLS` | Autonomous `Plan -> Act -> Verify -> Re-plan` engine over `google-genai` Interactions API with durable SQLite checkpoints, role-based failover, Ollama fallback, `finally:` browser teardown, and CLI runner (`python -m jarvis.engine.task_runner`). |
+| `jarvis/engine/browser_mcp.py` **`[feat/browser-uia-control]`** | `PlaywrightMCPManager`, `BROWSER_TOOL_NAMES`, `BROWSER_MUTATION_TOOLS`, `BLOCKED_BROWSER_TOOL_NAMES`, `is_blocked_browser_tool`, `validate_navigation_url`, `resolve_npx_executable`, `build_playwright_mcp_args`, `adapt_browser_tool_args`, `truncate_snapshot`, `build_browser_tool_map` | Lazy single-session `@playwright/mcp@latest --isolated --no-webmcp --output-dir <DATA_DIR>/playwright_tmp` stdio client built on `mcp 2.3.0` (`Client` + `stdio_client`, `npx.cmd` on Windows, `CREATE_NO_WINDOW` + Job Object cleanup, `os.devnull` errlog). Caches live `input_schema["properties"]` from `list_tools()` to dynamically map `ref`/`target`, `element`, and `time`/`time_seconds`. Exposes 8 `browser_*` tools, blocks `browser_run_code_unsafe`/`browser_evaluate`/`webmcp_*`, rejects non-http/https schemes before spawning, truncates snapshots at `12000` chars. |
+| `jarvis/engine/uia_tools.py` **`[feat/browser-uia-control]`** | `UIA_SAFE_READ_TOOLS`, `UIA_MUTATION_TOOLS`, `UIA_TOOL_NAMES`, `build_uia_tool_map` | Structured Windows UIA automation via lazy-imported `pywinauto` (`backend="uia"`, zero raw coordinates). Exposes 5 `uia_*` tools with daemon-thread wall-clock timeout guard (`10s` default, COM init/uninit), UWP-friendly hard-capped depth/nodes (`6`/`200` default, `6`/`300` max), browser executable refusal (routes to `browser_snapshot`), UIA Invoke/ValuePattern first, and literal `type_keys` escaping. |
 
 ### 2.3 Runtime Data Flow
 
@@ -217,7 +221,8 @@ To recreate Jarvis cleanly inside an empty Windows 10/11 directory using Antigra
 | `chromadb` | `1.5.9` | `1.5.9` | Uses local ONNX `DefaultEmbeddingFunction` (`all-MiniLM-L6-v2`). |
 | `fastapi` | `0.162.5` | `0.165.0` | Minor drift between lockfile and active `.venv`. |
 | `uvicorn` | `0.54.0` | `0.55.0` | Always configure `use_colors=False` under `pythonw.exe`. |
-| `mcp` | `2.3.0` | `2.3.0` | Supports stdio + Streamable HTTP. |
+| `mcp` | `2.3.0` | `2.3.0` | Pinned in `requirements.txt` (`mcp==2.3.0`) and `pyproject.toml` (`>=2.0.0,<3.0.0`). v2.x uses `mcp.Client` + `stdio_client` (`CallToolResult.is_error`, `structured_content`) with built-in Windows `CREATE_NO_WINDOW` + Job Object cleanup. |
+| `pywinauto` **`[feat/browser-uia-control]`** | *(not in lockfile yet)* | **`0.6.9`** | Pinned in `requirements.txt` (`pywinauto==0.6.9`) and `pyproject.toml` (`>=0.6.9,<1.0.0`) for native Windows UIA (`backend="uia"`). |
 | `mediapipe` | `1.2.3` | `1.2.3` | Tasks API (`hand_landmarker.task` / `gesture_recognizer.task`). |
 | `numpy` | `2.2.6` | `2.5.5` | Major/minor drift in `.venv` vs. Python 3.10 lockfile. |
 | `ollama` | `0.6.3` | `0.6.4` | Fallback omits `think` kwarg on `TypeError` for older clients. |
@@ -227,7 +232,7 @@ To recreate Jarvis cleanly inside an empty Windows 10/11 directory using Antigra
 | `pytest` | `9.2.0` | `9.2.0` | Configured via `pyproject.toml` (`testpaths=["tests"]`, `addopts="-v --tb=short"`). |
 | Optional `[voice]` | *(not in lockfile)* | `faster-whisper 1.2.1`, `pocket-tts 4.0.1`, `sounddevice 0.5.6`, `torch 2.15.0+cpu` | Installed separately via `pip install -e ".[voice]"`. |
 
-*(Also notable: `requirements.txt` is unpinned and omits several runtime deps like `chromadb`, `mcp`, `mediapipe`, `ollama`, `pywebview` — always install from `requirements-lock.txt` + `pyproject.toml`.)*
+*(Also notable: `requirements.txt` is mostly unpinned and omits several runtime deps like `chromadb`, `mediapipe`, `ollama`, `pywebview`; Phase 2 pins `mcp==2.3.0` and `pywinauto==0.6.9` in `requirements.txt` — refresh `requirements-lock.txt` when merging.)*
 
 ### 3.2 Gemini / `google-genai` SDK Critical Workarounds
 
@@ -310,9 +315,10 @@ Active on `master` today for interactive HUD/voice turns:
   - `DEFAULT_PLANNING_MIN_OUTPUT_TOKENS = 16384`.
   - `DEFAULT_MAX_REPLANS = 2`, `DEFAULT_MAX_STEP_ATTEMPTS = 2`, `DEFAULT_MAX_TOOL_ROUNDS = 12`, `DEFAULT_MAX_TOTAL_STEPS = 40`.
   - `DEFAULT_SDK_RETRY_ATTEMPTS = 1`, `DEFAULT_SDK_RETRY_STATUS_CODES = (408,)` (disables SDK sleeps on `429`/`503`/`504`).
-- **Cooldowns & Transient Retry (`task_runner.py`):**
+- **Cooldowns, Timing & Transient Retry (`task_runner.py`, `interactions_client.py`):**
   - **Daily `429` quota:** `is_daily_quota_error()` checks keywords (`requests per day`, `generaterequestsperday`, `per day`, `daily quota`, `daily limit`, etc.). Marks model in both per-runner and process-wide daily cooldown sets, clears `last_interaction_id`, emits `model_cooldown`, and immediately advances to next model in chain.
-  - **Transient `503`:** `is_transient_503_error()` triggers **exactly 1 retry** after `TRANSIENT_503_RETRY_DELAY_S = 2.5`s (emits `retry_transient`) before advancing chain.
+  - **Transient `503` & timeout cooldown:** `is_transient_503_error()` triggers **exactly 1 retry** after `TRANSIENT_503_RETRY_DELAY_S = 2.5`s (emits `retry_transient`). Client/server timeouts (`408`/`504`/`TimeoutError`/`httpx.TimeoutException`/timeout keywords) and `503`s failing after that single retry place the model on a **`TRANSIENT_COOLDOWN_S = 300.0`s** per-process cooldown (falls back to transiently cooled models soonest-to-expire first if every model in the chain is cooled down; `clear_model_cooldowns()` clears both daily and transient sets).
+  - **Accurate tool status & latency:** `InteractionsClient._execute_single_tool()` marks `is_error=True` whenever a tool returns `{"ok": false}` or `status="error"`, and starts `perf_counter()` strictly **after** `PermissionBroker.request_approval_sync()` returns so human approval waits do not inflate tool `latency_ms`.
   - **Expired `previous_interaction_id` (`400`):** Clears persisted interaction ID, builds summary from SQLite checkpoint, replays once (`checkpoint_replay`).
   - **Other failover errors (`429`/`503`/`504`/quota/timeout):** Clears interaction ID and advances chain.
   - **Local Ollama fallback:** When all cloud models fail (and `enable_local_fallback=True`), runs a **`OLLAMA_HEALTH_CHECK_TIMEOUT_S = 2.0`s** `GET /api/tags` pre-check verifying reachability + configured model presence. If unreachable, fails fast (<3s). If reachable, invokes `run_local_agent(..., timeout=OLLAMA_COLD_LOAD_TIMEOUT_S=120.0)`.
@@ -323,13 +329,13 @@ Active on `master` today for interactive HUD/voice turns:
      - **May skip LLM verify ONLY when ALL hold:**
        - `len(tool_events) == 1` (multi-tool synthesis ALWAYS runs LLM verify),
        - no event is `denied` or `is_error`,
-       - no event is in `BUILTIN_GATED_WRITE_TOOLS` (`write_file`, `run_shell_command` ALWAYS run LLM verify at `"medium"`),
+       - no event is in `ALL_MUTATION_TOOLS` (`write_file`, `run_shell_command`, `browser_click`, `browser_type`, `browser_press_key`, `uia_click_control`, `uia_type_text`, `uia_send_keys` ALWAYS run LLM verify at `"medium"`, even when `phase == "verification"`),
        - `_is_ok_tool_result(ev.result)` is true,
-       - step phase is `"verification"` OR tool is in `BUILTIN_SAFE_READ_TOOLS` (`list_directory`, `read_file`, `search_files`),
-       - `_has_nonempty_payload(ev)` is true (e.g., empty `search_files` with `matches=[]`/`count=0` does NOT auto-verify).
+       - step phase is `"verification"` OR tool is in `BUILTIN_SAFE_READ_TOOLS` (`list_directory`, `read_file`, `search_files`) OR **`[feat/browser-uia-control]`** `_PHASE2_SAFE_READ_AUTO_VERIFY_TOOLS` (`uia_list_windows`, `uia_inspect_window`, `browser_navigate`, `browser_snapshot`),
+       - `_has_nonempty_payload(ev)` is true (e.g., empty `search_files` with `matches=[]`/`count=0`, `node_count=0`, or empty `snapshot`/`output` does NOT auto-verify).
      - Otherwise runs structured `VerificationOutput` check at `thinking_level="medium"`.
   4. **Retry / Re-plan:** Failed steps retry up to `DEFAULT_MAX_STEP_ATTEMPTS=2`; double failure triggers bounded re-plan via `PLANNER_CHAIN` at `"high"` (up to `DEFAULT_MAX_REPLANS=2`).
-  5. **Pause / Resume:** Persists status, active model, `last_interaction_id`, `plan_json`, `current_step_index`, and step history after each transition; resume rotates full chain starting at last active model.
+  5. **Pause / Resume & Cleanup:** Persists status, active model, `last_interaction_id`, `plan_json`, `current_step_index`, and step history after each transition; resume rotates full chain starting at last active model. **`[feat/browser-uia-control]`** `_run_loop()` and CLI `_cli_main()` always call `runner.close()` in a `finally:` block so Playwright-MCP subprocesses are torn down on completion, error, or `KeyboardInterrupt`.
 
 ---
 
@@ -402,12 +408,15 @@ All mutable files live under `DATA_DIR` (`JARVIS_DATA_DIR` env override, else `%
   - Lookups/read-only: `browser_inspect_page`, `inspect_active_app`, `analyze_screen`, `list_open_taskbar_apps`, `read_clipboard`, `search_internet`, `search_external_ai_memory`, `check_recent_notifications`, `read_recent_emails`, `get_current_datetime`, `search_all_memory`, `recall_notes`, `search_past_chats`, `start_new_chat`, `get_jarvis_briefing`, `search_local_documents`, `list_mcp_tools`, `list_onshape_documents`, `list_onshape_parts`, `list_saved_procedures`, `list_cameras`, `ask_local_brain`.
   - Basic launchers/media/cursor/keyboard/gestures: `open_app_or_url`, `launch_jarvis_browser`, `set_system_volume`, `set_screen_brightness`, `go_to_sleep`, `full_mouse_control`, `full_keyboard_control`, `smart_click_ui`, `click_ui_sequence`, `execute_visual_task`, `quick_desktop_action`, `execute_app_shortcut`, `dictate_text`, `control_camera_gestures`, `toggle_hand_gestures`, `set_gesture_mode`.
   - **`[feat/task-engine-core]`:** `list_directory`, `read_file`, `search_files`.
+  - **`[feat/browser-uia-control]`:** `browser_navigate`, `browser_snapshot`, `browser_navigate_back`, `browser_wait_for`, `browser_close`, `uia_list_windows`, `uia_inspect_window`.
 - **`CONFIRM` (HUD Approve/Deny or voice "approve"/"deny"):**
   - `organize_folder`, `find_and_open_file`, `export_onshape_stl`, `browser_dom_action`, `open_windows_setting`, `teach_macro`, `take_screen_snip`, `write_clipboard`, `send_email`, `handle_incoming_call`, `set_reminder`, `manage_daily_plan` *(escalates to `HIGH_RISK` when `action="delete"`)*, `list_or_delete_reminders` *(escalates to `HIGH_RISK` when `action="delete"`)*, `remember_note`, `update_user_profile`, `call_mcp_tool`, `look_at_camera`, `toggle_live_camera`.
   - **`[feat/task-engine-core]`:** `write_file`.
+  - **`[feat/browser-uia-control]`:** `browser_click`, `browser_type`, `browser_press_key`, `uia_click_control`, `uia_type_text`.
 - **`HIGH_RISK` (HUD Approve/Deny or explicit voice `"confirm approve"` / `"yes approve"` / `"yes execute"` / `"approve script"` / `"confirm delete"` — bare `"yes"` rejected and re-prompted):**
   - `execute_system_script`, `forget_memory`, `delete_macro`, `delete_procedure`.
   - **`[feat/task-engine-core]`:** `run_shell_command`.
+  - **`[feat/browser-uia-control]`:** `uia_send_keys`.
 - **Task Grants & Echo Protection:** Approved calls grant `task_id`-scoped permission for 120s idle timeout (`tier_cap` prevents `CONFIRM` grant from elevating to `HIGH_RISK`). Multi-tool batches consolidate into one prompt. Voice approval pauses Gemini Live mic streaming and ignores transcripts during TTS playback + `0.30s` cooldown. Every decision writes to `audit_log.jsonl`.
 
 ### 6.4 Workspace Write Boundaries **`[feat/task-engine-core — unmerged]`**
@@ -428,7 +437,7 @@ All mutable files live under `DATA_DIR` (`JARVIS_DATA_DIR` env override, else `%
 | `jarvis/desktop/hud.py` | `--backend` | Passed internally when HUD spawns `main.py` as a managed child. |
 | `scripts/dump_last_glitch.py` | `-m/--minutes` (2.0), `-f/--file`, `-t/--turn`, `--all`, `--tail` (0) | Pretty-prints filtered `flight_recorder.jsonl` traces (searches `.1`–`.3` backups too). |
 | `scripts/build_exe.ps1` | `-DebugConsole` | Sets `JARVIS_DEBUG_CONSOLE=1` so `Jarvis.exe` opens a console window. |
-| `python -m jarvis.engine.task_runner` **`[feat/task-engine-core]`** | Mutually exclusive: `--goal`, `--resume TASK_ID`, `--pause TASK_ID`, `--status TASK_ID`. Optional: `--model`, `--max-replans` (2), `--workspace`, `--auto-approve-safe`, `--non-interactive`, `--no-local-fallback` | Runs/manages autonomous tasks from CLI. |
+| `python -m jarvis.engine.task_runner` **`[feat/task-engine-core]`** | Mutually exclusive: `--goal`, `--resume TASK_ID`, `--pause TASK_ID`, `--status TASK_ID`. Optional: `--model`, `--max-replans` (2), `--workspace`, `--auto-approve-safe`, `--non-interactive`, `--enable-browser` **`[feat/browser-uia-control]`**, `--enable-uia` **`[feat/browser-uia-control]`**, `--no-local-fallback` | Runs/manages autonomous tasks from CLI (browser/UIA tool maps default off to keep schemas lean). |
 
 **Environment Variables:** `JARVIS_DATA_DIR` (override `%LOCALAPPDATA%\Jarvis`), `JARVIS_SESSION_TOKEN` / `JARVIS_HUD_TOKEN` (ephemeral session token handoff), `JARVIS_BACKEND_MANAGED` (marks HUD-managed backend), `JARVIS_DEBUG_CONSOLE` (`1` enables console in PyInstaller), `GEMINI_API_KEY` (optional fallback for `feat/task-engine-core` `load_gemini_api_key()`; `conftest.py` deletes it during tests).
 
@@ -514,9 +523,10 @@ Shared isolation (`tests/conftest.py`): autouse `isolated_data_dir` redirects `J
 | `tests/test_security.py` | 9 | HUD token auth, WS auth frame, bridge-token privilege separation, TrustedHost/CORS/CSP/XSS, ZIP-bomb & ingest caps, prompt injection & redaction, PyInstaller sensitive-file blocklist, setup stop boundary. |
 | `tests/test_settings.py` | 3 | Fresh defaults/first-run gate, vault write without secret leak, JSON OAuth validation. |
 | `tests/test_vault.py` | 3 | DPAPI roundtrip (no plaintext), tamper/wipe, fail-closed preservation of corrupt vault. |
-| `tests/test_task_engine.py` **`[feat/task-engine-core]`** | 22 | SDK/thinking guardrails, turn-scoped Interactions fields, PermissionBroker gating, 503 failover, Ollama fallback & <3s unreachable fail-fast, expired interaction ID recovery, pause/resume checkpoints, double-fail replan, `/api/tasks*` auth & resume, real SDK `429 Retry-After: 3600` zero-sleep fail-fast, default CLI tools & missing-tool abort, no runpy warning, daily `429` cooldown, single `503` 2.5s retry, role-based planner/executor chains, empty `search_files` & `write_file` mandatory medium LLM verify. |
+| `tests/test_task_engine.py` **`[feat/task-engine-core]`** | 24 | SDK/thinking guardrails, turn-scoped Interactions fields, PermissionBroker gating, 503 failover, Ollama fallback & <3s unreachable fail-fast, expired interaction ID recovery, pause/resume checkpoints, double-fail replan, `/api/tasks*` auth & resume, real SDK `429 Retry-After: 3600` zero-sleep fail-fast, default CLI tools & missing-tool abort, no runpy warning, daily `429` cooldown, single `503` 2.5s retry, role-based planner/executor chains, empty `search_files` & `write_file` mandatory medium LLM verify, `ok=False` -> `status=ERROR` & post-approval latency timing, 300s transient cooldown on timeouts/503s with expiry & fallback. |
+| `tests/test_phase2_browser_uia.py` **`[feat/browser-uia-control]`** | 15 | PermissionBroker tiers/prompts for all 13 `browser_*`/`uia_*` tools (`HIGH_RISK` `uia_send_keys`), blocked `browser_run_code_unsafe`/`browser_evaluate`/`webmcp_*` & invalid URL scheme rejection before lazy spawn, `--isolated`/`--no-webmcp`/`--headless`/`--output-dir` launch args & `npx.cmd` resolution, `TaskRunner` `finally:` teardown (error + `KeyboardInterrupt`), `--enable-browser`/`--enable-uia` default-off CLI flags, snapshot truncation (`12000` default) & `wait_for` mapping, dynamic `target` vs `ref` schema mapping, UWP defaults (`6`/`200`) & read auto-verify whitelist, UIA depth/node caps, browser-process refusal, timeout/COM error handling, structured `invoke`/escaped `type_keys`, mandatory medium LLM verify on all 6 browser/UIA mutation tools. |
 
-**Total:** 113 collected pytest items on `master` (111 top-level test functions across 19 test files); **135 collected pytest items** on `feat/task-engine-core` (+22 tests in `tests/test_task_engine.py`).
+**Total:** 113 collected pytest items on `master` (111 top-level test functions across 19 test files); 135 on `feat/task-engine-core`; **152 collected pytest items** on `feat/browser-uia-control` (+24 in `test_task_engine.py`, +15 in `test_phase2_browser_uia.py`).
 
 ---
 
@@ -530,14 +540,16 @@ Shared isolation (`tests/conftest.py`): autouse `isolated_data_dir` redirects `J
 - **Two-Phase WAL-Safe Factory Reset (`59063db`):** Deferred sentinel wipe eliminating Windows `WinError 32` locks.
 
 ### In Progress (Unmerged Branch)
-- **Phase 1 — TaskEngine Core (`feat/task-engine-core`, `ecdc7c5`):** Durable SQLite checkpoints, Interactions API wrapper with `_gaos` `429 Retry-After` bypass, role-based `PLANNER_CHAIN`/`EXECUTOR_CHAIN`, strict auto-verify rules, `/api/tasks*` routes, CLI runner, 22 tests. Ready for review & merge into `master`.
+- **Phase 1 — TaskEngine Core (`feat/task-engine-core`, `7c5cd81`):** Durable SQLite checkpoints, Interactions API wrapper with `_gaos` `429 Retry-After` bypass, role-based `PLANNER_CHAIN`/`EXECUTOR_CHAIN`, strict auto-verify rules, `/api/tasks*` routes, CLI runner, 22 tests.
+- **Phase 2 — Browser & Native UI Automation (`feat/browser-uia-control`, based on `7c5cd81`):** `jarvis/engine/browser_mcp.py` (`mcp 2.3.0` `Client` + `stdio_client`, `@playwright/mcp@latest --isolated --no-webmcp`, blocked unsafe/webmcp tools, http/https URL validation, snapshot truncation, lazy start + `finally:` teardown), `jarvis/engine/uia_tools.py` (`pywinauto 0.6.9` `backend="uia"`, bounded depth/nodes, timeout guard, browser-walk refusal, structured invoke/escaped typing), `PermissionBroker` tiers/prompts, `--enable-browser`/`--enable-uia` CLI flags, tightened mutation auto-verify (`ALL_MUTATION_TOOLS`), 13 mocked unit tests. Ready for review & merge into `master`.
 
 ### Upcoming / Backlog
-- **Phase 2 — Browser & Native UI Automation:** Integrate `playwright-mcp` for headless/reliable DOM workflows and `pywinauto` UIA backend for richer native Windows desktop control (retaining no-deep-walk rule on browsers).
 - **Tray & Status Dot Auth Fix:** Attach `X-Jarvis-Session-Token` (from `tray.py` memory / `session.token`) to `_fetch_server_status()` and `_post_endpoint()` in `jarvis/desktop/tray.py` and `jarvis/desktop/status_dot.py` so polling doesn't hit `401`.
-- **Dependency Lockfile Refresh:** Reconcile `requirements-lock.txt` (currently `google-genai==2.33.0`, Python `3.10.11`) with the active `.venv` (`google-genai==2.34.0`, Python `3.12.10`) and include optional `[voice]` lock pins.
-- **TaskEngine HUD View:** Wire `ui/hud.html` & `ui/app.js` to `/api/tasks`, `/api/tasks/{id}`, and `/api/tasks/{id}/resume` once `feat/task-engine-core` merges.
+- **Dependency Lockfile Refresh:** Reconcile `requirements-lock.txt` (currently `google-genai==2.33.0`, Python `3.10.11`) with the active `.venv` (`google-genai==2.34.0`, `pywinauto==0.6.9`, Python `3.12.10`) and include optional `[voice]` lock pins.
+- **TaskEngine HUD View:** Wire `ui/hud.html` & `ui/app.js` to `/api/tasks`, `/api/tasks/{id}`, and `/api/tasks/{id}/resume` once `feat/task-engine-core` / `feat/browser-uia-control` merge.
 
 ### Changelog
+- **2026-12-18 (Phase 2 live-test fixes):** Fixed dynamic Playwright-MCP `input_schema["properties"]` mapping (`target` vs `ref`, `element`, `time`/`time_seconds`) + `--output-dir <DATA_DIR>/playwright_tmp` and `.playwright-mcp/` in `.gitignore`; marked `{"ok": false}` / `status="error"` tool payloads as `is_error=True` (`status=ERROR`) and moved tool latency timing after `PermissionBroker` approval; added `TRANSIENT_COOLDOWN_S = 300.0` cooldown on timeouts and post-retry `503`s (with fallback when all models are transiently cooled down); whitelisted non-empty `uia_list_windows`/`uia_inspect_window`/`browser_navigate`/`browser_snapshot` for read auto-verify while keeping mandatory `"medium"` verification on all mutations; raised `uia_inspect_window` defaults to `max_depth=6`, `max_nodes=200`. Added regression tests in `tests/test_phase2_browser_uia.py` and `tests/test_task_engine.py` (`152` collected pytest items passing).
+- **2026-12-18 (Phase 2):** Implemented Phase 2 on `feat/browser-uia-control`: installed/pinned `pywinauto==0.6.9` and recorded `mcp==2.3.0` in `requirements.txt` (and `pywinauto>=0.6.9,<1.0.0` in `pyproject.toml`); added `jarvis/engine/browser_mcp.py` (`mcp` v2.3.0 `Client` + `stdio_client`), `jarvis/engine/uia_tools.py` (`pywinauto` UIA), registered 13 `browser_*`/`uia_*` tools in `PermissionBroker`, added `--enable-browser`/`--enable-uia` CLI flags, `finally:` cleanup, `ALL_MUTATION_TOOLS` mandatory medium LLM verification, and `tests/test_phase2_browser_uia.py` (`148` collected pytest items passing).
 - **2026-12-18:** Checked out `feat/task-engine-core` (`ecdc7c5`) and verified Phase 1 finalization (role-based `PLANNER_CHAIN`/`EXECUTOR_CHAIN`, pre-call `[PLANNING]` flush, strict auto-verify rules, preserved `_gaos`/cooldown/503/Ollama workarounds). Updated Repository State callout, Section 4.2 pre-call logging detail, and Section 8 total count (`135` collected items on `feat/task-engine-core`).
 - **2026-12-17:** Initial living blueprint created from direct codebase inspection (`master` at `59063db`; unmerged `feat/task-engine-core` at `ecdc7c5` documented separately with explicit tags). Added `.agents/rules/blueprint-sync.md` and `.agents/skills/sync-blueprint/SKILL.md`.
