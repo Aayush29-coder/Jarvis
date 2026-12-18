@@ -227,6 +227,14 @@
                 </svg>
                 <span>Procedures</span>
               </button>
+              <button class="nav-item" data-view="tasks" type="button">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+                  stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                </svg>
+                <span>Tasks</span>
+                <span id="navTasksBadge" class="nav-dot-badge hidden" aria-hidden="true"></span>
+              </button>
               <button class="nav-item" data-view="settings" type="button">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
                   stroke-linecap="round" stroke-linejoin="round">
@@ -317,6 +325,20 @@
                   data-jarvis-action="toggle_mute">Mute</button>
                 <button id="liveBannerEndBtn" class="live-end-btn" type="button"
                   data-jarvis-action="wake_or_sleep">End Call</button>
+              </div>
+            </div>
+
+            <!-- Live Autonomous Task Strip (visible when a background task is active/waiting) -->
+            <div id="chatActiveTaskBar" class="chat-task-bar hidden" role="status">
+              <div class="chat-task-bar-left">
+                <span id="chatTaskStatusBadge" class="task-status-badge status-running">running</span>
+                <span id="chatTaskGoal" class="chat-task-goal"></span>
+              </div>
+              <div class="chat-task-bar-actions">
+                <button id="chatTaskPauseBtn" class="btn-secondary btn-xs" type="button">Pause</button>
+                <button id="chatTaskResumeBtn" class="btn-secondary btn-xs hidden" type="button">Resume</button>
+                <button id="chatTaskCancelBtn" class="btn-ghost-danger btn-xs" type="button">Cancel</button>
+                <button id="chatTaskOpenBtn" class="btn-secondary btn-xs" type="button">Open Tasks</button>
               </div>
             </div>
 
@@ -555,6 +577,118 @@
                       </tr>
                     </tbody>
                   </table>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- View: Autonomous Tasks -->
+          <section id="viewTasks" class="view">
+            <div class="page-scroll">
+              <div class="page-container wide">
+                <div class="section-head">
+                  <div>
+                    <h2 class="section-title">Autonomous Tasks</h2>
+                    <p class="section-desc">Run multi-step goals with SQLite checkpoints, live progress, and gated tool
+                      approvals.</p>
+                  </div>
+                  <button id="refreshTasksBtn" class="btn-secondary" type="button">Refresh</button>
+                </div>
+
+                <!-- Compact Task Launcher -->
+                <form id="taskLaunchForm" class="task-launch-card">
+                  <input id="taskGoalInput" class="field-input task-goal-input" type="text" autocomplete="off"
+                    placeholder="Describe a multi-step task (or use /task in Chat)..." aria-label="Task goal" />
+                  <label class="task-opt-chip" title="Enable Playwright-MCP isolated browser tools">
+                    <input id="taskEnableBrowser" type="checkbox" />
+                    <span>Browser</span>
+                  </label>
+                  <label class="task-opt-chip" title="Enable native Windows UI Automation tools">
+                    <input id="taskEnableUia" type="checkbox" />
+                    <span>UIA</span>
+                  </label>
+                  <button id="taskStartBtn" class="btn-primary" type="submit">Start Task</button>
+                </form>
+
+                <!-- Active Task Panel -->
+                <div id="activeTaskCard" class="panel-card task-active-card">
+                  <div id="activeTaskEmpty" class="task-empty-state">
+                    Start a task above, type <code>/task &lt;goal&gt;</code> in Chat, or pick a task from history below.
+                  </div>
+
+                  <div id="activeTaskBody" class="hidden">
+                    <div class="task-active-head">
+                      <div class="task-head-meta">
+                        <span id="activeTaskStatusBadge" class="task-status-badge status-pending">pending</span>
+                        <span id="activeTaskModel" class="mono-pill hidden"></span>
+                        <span id="activeTaskStepSummary" class="task-step-summary">0 / 0 verified</span>
+                      </div>
+                      <div class="task-head-actions">
+                        <button id="taskPauseBtn" class="btn-secondary btn-xs" type="button">Pause</button>
+                        <button id="taskResumeBtn" class="btn-secondary btn-xs hidden" type="button">Resume</button>
+                        <button id="taskCancelBtn" class="btn-ghost-danger btn-xs" type="button">Cancel</button>
+                      </div>
+                    </div>
+
+                    <div id="activeTaskGoal" class="task-active-goal"></div>
+                    <div id="activeTaskError" class="task-error-banner hidden"></div>
+
+                    <!-- Interactive Task Approval Card -->
+                    <div id="taskApprovalCard" class="approval-card tier-confirm task-approval-card hidden" role="alertdialog"
+                      aria-labelledby="taskApprovalPrompt">
+                      <div class="approval-head">
+                        <div class="approval-head-left">
+                          <span id="taskApprovalTierBadge" class="approval-badge confirm">CONFIRM</span>
+                          <span id="taskApprovalTool" class="approval-tool">tool_name</span>
+                        </div>
+                        <div class="approval-head-right">
+                          <span id="taskApprovalTimer" class="approval-timer">300s</span>
+                        </div>
+                      </div>
+                      <div id="taskApprovalPrompt" class="approval-question"></div>
+                      <div class="task-approval-target-row">
+                        <span class="task-approval-label">Target:</span>
+                        <code id="taskApprovalTarget" class="mono-pill task-approval-target"></code>
+                      </div>
+                      <pre id="taskApprovalArgs" class="approval-args"></pre>
+                      <label id="taskHighRiskConfirmWrap" class="task-high-risk-confirm hidden">
+                        <input id="taskHighRiskConfirmCheck" type="checkbox" />
+                        <span>I understand this is a <strong>HIGH_RISK</strong> action and explicitly confirm executing it.</span>
+                      </label>
+                      <div class="approval-countdown-track" aria-hidden="true">
+                        <div id="taskApprovalCountdownBar" class="approval-countdown-fill"></div>
+                      </div>
+                      <div class="approval-actions">
+                        <button id="taskApprovalDenyBtn" class="approval-btn-deny" type="button">Deny</button>
+                        <button id="taskApprovalApproveBtn" class="approval-btn-approve" type="button">Approve</button>
+                      </div>
+                    </div>
+
+                    <!-- Live Step Checklist -->
+                    <div class="task-steps-section">
+                      <div class="task-subhead">Steps</div>
+                      <div id="activeTaskSteps" class="task-steps-list">
+                        <div class="history-empty">Waiting for plan...</div>
+                      </div>
+                    </div>
+
+                    <!-- Live Event Stream Log -->
+                    <details class="task-events-details" open>
+                      <summary class="task-subhead task-events-summary">Live Event Stream</summary>
+                      <div id="activeTaskEvents" class="task-events-log"></div>
+                    </details>
+                  </div>
+                </div>
+
+                <!-- Recent SQLite Task History -->
+                <div class="task-history-section">
+                  <div class="task-subhead-row">
+                    <span class="task-subhead">Recent Tasks</span>
+                    <span id="taskHistoryCount" class="history-count">0</span>
+                  </div>
+                  <div id="taskHistoryList" class="task-history-list">
+                    <div class="history-empty">No autonomous tasks recorded yet.</div>
+                  </div>
                 </div>
               </div>
             </div>

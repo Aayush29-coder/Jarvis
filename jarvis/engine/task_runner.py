@@ -473,9 +473,11 @@ class TaskRunner:
         self._local_invoke_fn = local_invoke_fn
         self.transient_503_retry_delay_s = max(0.0, float(transient_503_retry_delay_s))
         self._on_event = on_event
+        self._external_stop_fn: Optional[Callable[[str], Optional[str]]] = None
 
         self._lock = threading.Lock()
         self._pause_events: Dict[str, threading.Event] = {}
+        self._cancel_events: Dict[str, threading.Event] = {}
         self._daily_cooldown_models: set[str] = set()
         self._transient_cooldown_until: Dict[str, float] = {}
 
@@ -495,11 +497,78 @@ class TaskRunner:
                 self._pause_events[task_id] = ev
             return ev
 
+    def _get_cancel_event(self, task_id: str) -> threading.Event:
+        with self._lock:
+            ev = self._cancel_events.get(task_id)
+            if ev is None:
+                ev = threading.Event()
+                self._cancel_events[task_id] = ev
+            return ev
+
+    def _external_stop_reason(self, task_id: str) -> Optional[str]:
+        fn = self._external_stop_fn
+        if callable(fn):
+            try:
+                val = fn(task_id)
+                return str(val).strip() if val else None
+            except Exception:
+                return None
+        return None
+
+    def _is_cancelled(self, task_id: str) -> bool:
+        return self._get_cancel_event(task_id).is_set() or self._external_stop_reason(task_id) == "task_cancelled"
+
     def _is_paused(self, task_id: str) -> bool:
-        if self._get_pause_event(task_id).is_set():
+        if self._get_pause_event(task_id).is_set() or self._external_stop_reason(task_id) == "task_paused":
             return True
         task = self.store.get_task(task_id, include_steps=False)
         return bool(task and task.get("status") == "paused")
+
+    def _is_stopped(self, task_id: str) -> bool:
+        return self._is_cancelled(task_id) or self._is_paused(task_id)
+
+    def get_stop_reason(self, task_id: str) -> Optional[str]:
+        """Return ``'task_cancelled'``, ``'task_paused'``, or ``None``."""
+        if self._is_cancelled(task_id):
+            return "task_cancelled"
+        if self._is_paused(task_id):
+            return "task_paused"
+        return None
+
+    def _interrupt_broker_approvals(self, task_id: str, reason: str) -> None:
+        broker = self.permission_broker
+        if broker is not None and callable(getattr(broker, "cancel_pending_for_task", None)):
+            try:
+                broker.cancel_pending_for_task(task_id, reason=reason)
+            except Exception:
+                pass
+
+    def _sleep_interruptibly(self, task_id: str, delay_s: float) -> bool:
+        """Sleep up to ``delay_s`` returning True early if pause/cancel was requested."""
+        if self._is_stopped(task_id):
+            return True
+        if self._external_stop_fn is None:
+            time.sleep(float(delay_s))
+            return self._is_stopped(task_id)
+        # Background TaskManager run: wake immediately when pause/cancel sets the event.
+        if self._get_pause_event(task_id).wait(timeout=max(0.0, float(delay_s))):
+            return True
+        return self._is_stopped(task_id)
+
+    def _finalize_stopped(self, task_id: str) -> Optional[Dict[str, Any]]:
+        if self._is_cancelled(task_id):
+            updated = self.store.update_task(
+                task_id,
+                status="failed",
+                error_summary="Cancelled by user.",
+            )
+            self._emit("task_cancelled", task_id, reason="Cancelled by user.")
+            return updated
+        if self._is_paused(task_id):
+            updated = self.store.update_task(task_id, status="paused")
+            self._emit("task_paused", task_id)
+            return updated
+        return None
 
     def _is_planner_phase(self, phase: str) -> bool:
         norm = str(phase or "").strip().lower()
@@ -715,6 +784,8 @@ class TaskRunner:
         )
 
         for idx, model_name in enumerate(active_candidates):
+            if self._is_stopped(task_id):
+                break
             is_model_switch = bool(idx > 0 or (persisted_model and persisted_model != model_name))
             # Only pass previous_interaction_id when staying on the exact same model.
             prev_id = str(persisted_prev_id) if (persisted_prev_id and not is_model_switch) else None
@@ -746,6 +817,8 @@ class TaskRunner:
             expired_replayed = False
             retried_503 = False
             while True:
+                if self._is_stopped(task_id):
+                    break
                 if role == "planner":
                     self._emit(
                         "planning_started",
@@ -767,7 +840,10 @@ class TaskRunner:
                         task_id=task_id,
                         max_tool_rounds=self.max_tool_rounds,
                         on_turn=on_tool_checkpoint,
+                        should_stop=lambda: self._is_stopped(task_id),
                     )
+                    if self._is_stopped(task_id):
+                        return result
                     if response_schema is not None and result.parsed is None:
                         result.parsed = _parse_json_model(result.text, response_schema)
 
@@ -835,7 +911,8 @@ class TaskRunner:
                             delay_s=self.transient_503_retry_delay_s,
                         )
                         if self.transient_503_retry_delay_s > 0:
-                            time.sleep(self.transient_503_retry_delay_s)
+                            if self._sleep_interruptibly(task_id, self.transient_503_retry_delay_s):
+                                break
                         continue
                     if is_failover_error(exc):
                         if is_transient_503_error(exc) or _is_timeout_error(exc):
@@ -872,6 +949,18 @@ class TaskRunner:
                     raise
 
         # All cloud models failed with failover errors -> try Local Qwen if enabled
+        if self._is_stopped(task_id):
+            return InteractionResult(
+                interaction=None,
+                interaction_id=None,
+                model=persisted_model or role_chain[0],
+                thinking_level="stopped",
+                text="",
+                parsed=None,
+                tool_events=[],
+                latency_ms=0,
+                rounds=0,
+            )
         if self.enable_local_fallback:
             logger.warning("Task %s exhausted cloud failover chain; attempting local Ollama fallback.", task_id)
             checkpoint_ctx = self.store.build_checkpoint_summary(
@@ -938,6 +1027,8 @@ class TaskRunner:
             with_tools=False,
             current_failure=failure_reason,
         )
+        if self._is_stopped(task_id):
+            return []
         plan_obj: PlanOutput = res.parsed if isinstance(res.parsed, PlanOutput) else _parse_json_model(res.text, PlanOutput)
 
         if plan_obj.missing_tools:
@@ -987,6 +1078,7 @@ class TaskRunner:
             return task
 
         self._get_pause_event(task_id).clear()
+        self._get_cancel_event(task_id).clear()
         self.store.update_task(task_id, status="running", error_summary="")
         goal = task["goal"]
         replans_used = 0
@@ -994,14 +1086,19 @@ class TaskRunner:
 
         try:
             if not self.store.get_steps(task_id):
-                if self._is_paused(task_id):
-                    return self.store.update_task(task_id, status="paused")
+                stopped = self._finalize_stopped(task_id)
+                if stopped is not None:
+                    return stopped
                 self._plan_steps(task_id, goal, is_replan=False, start_step_index=0)
+                stopped = self._finalize_stopped(task_id)
+                if stopped is not None:
+                    return stopped
 
             while iterations < self.max_total_steps:
                 iterations += 1
-                if self._is_paused(task_id):
-                    return self.store.update_task(task_id, status="paused")
+                stopped = self._finalize_stopped(task_id)
+                if stopped is not None:
+                    return stopped
 
                 step = self.store.get_next_unverified_step(task_id)
                 if step is None:
@@ -1149,8 +1246,9 @@ class TaskRunner:
                     )
                     return self.store.update_task(task_id, status="failed", error_summary=msg)
 
-                if self._is_paused(task_id):
-                    return self.store.update_task(task_id, status="paused")
+                stopped = self._finalize_stopped(task_id)
+                if stopped is not None:
+                    return stopped
 
                 # Skip redundant VERIFY LLM turn when ACT already returned ok=True structured evidence
                 if _should_skip_verify_llm(step, act_res):
@@ -1192,6 +1290,10 @@ class TaskRunner:
                     response_schema=VerificationOutput,
                     with_tools=False,
                 )
+                if self._is_stopped(task_id):
+                    stopped = self._finalize_stopped(task_id)
+                    if stopped is not None:
+                        return stopped
                 verdict: VerificationOutput = (
                     verify_res.parsed
                     if isinstance(verify_res.parsed, VerificationOutput)
@@ -1244,6 +1346,9 @@ class TaskRunner:
                 )
 
                 if int(step["attempts"]) >= self.max_step_attempts:
+                    stopped = self._finalize_stopped(task_id)
+                    if stopped is not None:
+                        return stopped
                     if replans_used < self.max_replans:
                         replans_used += 1
                         self._emit(
@@ -1276,6 +1381,9 @@ class TaskRunner:
                 error_summary=f"Exceeded max_total_steps ({self.max_total_steps}).",
             )
         except Exception as exc:
+            stopped = self._finalize_stopped(task_id)
+            if stopped is not None:
+                return stopped
             err = redact_secrets(str(exc))
             logger.error("Task %s terminated with error: %s", task_id, err)
             self._emit("task_failed", task_id, error=err)
@@ -1320,7 +1428,21 @@ class TaskRunner:
         """Request pause and mark the task paused in SQLite (preserving verified progress)."""
         tid = str(task_id)
         self._get_pause_event(tid).set()
-        return self.store.update_task(tid, status="paused")
+        self._interrupt_broker_approvals(tid, reason="task_paused")
+        updated = self.store.update_task(tid, status="paused")
+        self._emit("task_paused", tid)
+        return updated
+
+    def cancel_task(self, task_id: str, reason: str = "Cancelled by user.") -> Dict[str, Any]:
+        """Cancel a running/paused task, deny pending approvals, and tear down browser resources."""
+        tid = str(task_id)
+        self._get_cancel_event(tid).set()
+        self._get_pause_event(tid).set()
+        self._interrupt_broker_approvals(tid, reason="task_cancelled")
+        updated = self.store.update_task(tid, status="failed", error_summary=reason)
+        self.close()
+        self._emit("task_cancelled", tid, reason=reason)
+        return updated
 
     def get_task_status(self, task_id: str) -> Optional[Dict[str, Any]]:
         """Fetch current task status, plan, and step checkpoints from SQLite."""

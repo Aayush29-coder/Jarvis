@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 import hmac
 import json
 import secrets
@@ -8,12 +9,13 @@ from typing import Any, Dict, Optional
 from fastapi import Body, Depends, FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from main import Priority
 from jarvis.core import paths
+from jarvis.engine.task_manager import parse_task_command
 
 
 HUD_HTML = """<!DOCTYPE html>
@@ -210,7 +212,78 @@ def create_app(jarvis) -> FastAPI:
     srv_cfg = jarvis.config.get("server", {}) if isinstance(getattr(jarvis, "config", None), dict) else {}
     port = int(srv_cfg.get("port", 8000))
 
-    app = FastAPI(title="Jarvis Local HUD Server")
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            mgr = getattr(jarvis, "task_manager", None)
+            if mgr is not None and callable(getattr(mgr, "shutdown", None)):
+                try:
+                    await asyncio.to_thread(mgr.shutdown, 3.0)
+                except Exception:
+                    pass
+
+    app = FastAPI(title="Jarvis Local HUD Server", lifespan=_lifespan)
+
+    def _broadcast_task_event(payload: Dict[str, Any]) -> None:
+        t_clients = getattr(jarvis, "telemetry_ws_clients", None) or ()
+        w_clients = getattr(jarvis, "ws_clients", None) or ()
+        if not t_clients and not w_clients:
+            return
+
+        target_loop = getattr(jarvis, "loop", None)
+        if target_loop is None or not target_loop.is_running():
+            for ws in list(t_clients) + list(w_clients):
+                ws_loop = getattr(ws, "_jarvis_loop", None)
+                if ws_loop is not None and ws_loop.is_running():
+                    target_loop = ws_loop
+                    break
+        if target_loop is None or not target_loop.is_running():
+            return
+
+        async def _send_all() -> None:
+            for client_set in (t_clients, w_clients):
+                if not client_set:
+                    continue
+                dead = []
+                for ws in list(client_set):
+                    try:
+                        lock = getattr(ws, "_jarvis_send_lock", None)
+                        if lock is not None:
+                            async with lock:
+                                await ws.send_json(payload)
+                        else:
+                            await ws.send_json(payload)
+                    except Exception:
+                        dead.append(ws)
+                for ws in dead:
+                    try:
+                        client_set.discard(ws)
+                    except Exception:
+                        pass
+
+        try:
+            asyncio.run_coroutine_threadsafe(_send_all(), target_loop)
+        except Exception:
+            pass
+
+    def _get_task_manager():
+        from jarvis.engine.task_manager import TaskManager
+
+        mgr = getattr(jarvis, "task_manager", None)
+        if mgr is None:
+            mgr = TaskManager(
+                default_runner=getattr(jarvis, "task_runner", None),
+                runner_factory=getattr(jarvis, "task_runner_factory", None),
+                event_broadcast_fn=_broadcast_task_event,
+            )
+            jarvis.task_manager = mgr
+        else:
+            ext_runner = getattr(jarvis, "task_runner", None)
+            if ext_runner is not None and getattr(mgr, "_default_runner", None) is None:
+                mgr.attach_default_runner(ext_runner)
+        return mgr
 
     _CSP_POLICY = (
         "default-src 'self'; "
@@ -378,6 +451,29 @@ def create_app(jarvis) -> FastAPI:
             return {"status": "ignored"}
         jarvis.log_and_broadcast("UserText", txt)
         sid = jarvis.get_active_chat_id() if hasattr(jarvis, "get_active_chat_id") else None
+        task_intent = parse_task_command(txt)
+        if task_intent is not None:
+            if not task_intent["goal"]:
+                return {"status": "ignored", "error": "Usage: /task [--browser] [--uia] [--model <id>] <goal>"}
+            mgr = _get_task_manager()
+            started = await asyncio.to_thread(
+                mgr.start_task,
+                task_intent["goal"],
+                enable_browser=bool(task_intent["enable_browser"]),
+                enable_uia=bool(task_intent["enable_uia"]),
+                model=task_intent["model"],
+                no_local_fallback=bool(task_intent["no_local_fallback"]),
+            )
+            return {
+                "status": "task_started",
+                "task_id": started["task_id"],
+                "task_status": started["status"],
+                "display_status": started["display_status"],
+                "enable_browser": bool(task_intent["enable_browser"]),
+                "enable_uia": bool(task_intent["enable_uia"]),
+                "text": txt,
+                "session_id": sid,
+            }
         await jarvis.emit(Priority.USER_WAKE, "TEXT_COMMAND", {"prompt": txt, "session_id": sid})
         return {"status": "queued", "text": txt, "session_id": sid}
 
@@ -554,6 +650,51 @@ def create_app(jarvis) -> FastAPI:
         mode = "local" if is_offline else "cloud"
 
         jarvis.log_and_broadcast("UserText", txt)
+        task_intent = parse_task_command(txt)
+        if task_intent is not None:
+            if not task_intent["goal"]:
+                return {
+                    "ok": False,
+                    "error": "Usage: /task [--browser] [--uia] [--model <id>] <goal>",
+                }
+            mgr = _get_task_manager()
+            started = await asyncio.to_thread(
+                mgr.start_task,
+                task_intent["goal"],
+                enable_browser=bool(task_intent["enable_browser"]),
+                enable_uia=bool(task_intent["enable_uia"]),
+                model=task_intent["model"],
+                no_local_fallback=bool(task_intent["no_local_fallback"]),
+            )
+            reply_txt = (
+                f"Started autonomous task `{started['task_id']}`: {task_intent['goal']}"
+            )
+            sess = await asyncio.to_thread(ensure_chat_session, req_sid, mode=mode, first_user_text=txt)
+            sid = sess["id"]
+            await asyncio.to_thread(
+                append_session_turn,
+                paths.MEMORY_JSON,
+                sid,
+                txt,
+                reply_txt,
+                mode=mode,
+            )
+            if hasattr(jarvis, "_broadcast_async"):
+                jarvis._broadcast_async({"type": "chat_updated", "session_id": sid})
+            return {
+                "ok": True,
+                "session_id": sid,
+                "title": sess["title"],
+                "text": txt,
+                "reply": reply_txt,
+                "source": "task_engine",
+                "task_id": started["task_id"],
+                "status": started["status"],
+                "display_status": started["display_status"],
+                "enable_browser": bool(task_intent["enable_browser"]),
+                "enable_uia": bool(task_intent["enable_uia"]),
+                "task": started["task"],
+            }
         if hasattr(jarvis, "_try_tier0_procedure"):
             t0_res = await jarvis._try_tier0_procedure(txt)
             if t0_res is not None:
@@ -1330,14 +1471,49 @@ def create_app(jarvis) -> FastAPI:
             subprocess.Popen(["explorer", str(ext_dir)], creationflags=0x08000000)
         return {"ok": True, "path": str(ext_dir)}
 
+    class CreateTaskPayload(BaseModel):
+        goal: str
+        enable_browser: bool = False
+        enable_uia: bool = False
+        model: Optional[str] = None
+        no_local_fallback: bool = False
+
+    class ResumeTaskPayload(BaseModel):
+        enable_browser: Optional[bool] = None
+        enable_uia: Optional[bool] = None
+        model: Optional[str] = None
+        no_local_fallback: Optional[bool] = None
+
+    class TaskApprovalPayload(BaseModel):
+        decision: str
+        confirm_high_risk: bool = False
+
+    @app.post("/api/tasks", dependencies=[Depends(verify_hud_session)])
+    async def api_tasks_create(payload: CreateTaskPayload):
+        from jarvis.security.secrets_manager import redact_secrets
+
+        mgr = _get_task_manager()
+        try:
+            started = await asyncio.to_thread(
+                mgr.start_task,
+                payload.goal,
+                enable_browser=bool(payload.enable_browser),
+                enable_uia=bool(payload.enable_uia),
+                model=payload.model,
+                no_local_fallback=bool(payload.no_local_fallback),
+            )
+            return started
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": redact_secrets(str(exc))}, status_code=400)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": redact_secrets(str(exc))}, status_code=500)
+
     @app.get("/api/tasks", dependencies=[Depends(verify_hud_session)])
     async def api_tasks_list(status: str = "", limit: int = 50):
-        from jarvis.engine.checkpoint_store import get_checkpoint_store
-
-        store = get_checkpoint_store()
+        mgr = _get_task_manager()
         try:
             tasks = await asyncio.to_thread(
-                store.list_tasks,
+                mgr.list_tasks,
                 status=(status.strip() or None),
                 limit=limit,
             )
@@ -1347,39 +1523,181 @@ def create_app(jarvis) -> FastAPI:
 
     @app.get("/api/tasks/{task_id}", dependencies=[Depends(verify_hud_session)])
     async def api_tasks_get(task_id: str):
-        from jarvis.engine.checkpoint_store import get_checkpoint_store
-
-        store = get_checkpoint_store()
-        task = await asyncio.to_thread(store.get_task, task_id, include_steps=True)
-        if task is None:
+        mgr = _get_task_manager()
+        detail = await asyncio.to_thread(mgr.get_task_detail, task_id)
+        if detail is None:
             return JSONResponse({"ok": False, "error": f"Task not found: {task_id}"}, status_code=404)
-        return {"ok": True, "task": task}
+        return {"ok": True, **detail}
 
-    @app.post("/api/tasks/{task_id}/resume", dependencies=[Depends(verify_hud_session)])
-    async def api_tasks_resume(task_id: str):
-        from jarvis.engine.checkpoint_store import get_checkpoint_store
-        from jarvis.engine.task_runner import TaskRunner
+    @app.post("/api/tasks/{task_id}/pause", dependencies=[Depends(verify_hud_session)])
+    async def api_tasks_pause(task_id: str):
         from jarvis.security.secrets_manager import redact_secrets
 
-        store = get_checkpoint_store()
-        existing = await asyncio.to_thread(store.get_task, task_id, include_steps=False)
-        if existing is None:
-            return JSONResponse({"ok": False, "error": f"Task not found: {task_id}"}, status_code=404)
-
-        runner = getattr(jarvis, "task_runner", None)
-        if runner is None:
-            runner = TaskRunner(
-                store=store,
-                tool_map=getattr(jarvis, "tool_registry", None),
-                permission_broker=getattr(jarvis, "permission_broker", None),
-            )
+        mgr = _get_task_manager()
         try:
-            updated = await runner.resume_task_async(task_id)
+            updated = await asyncio.to_thread(mgr.pause_task, task_id)
             return {"ok": True, "task": updated}
         except KeyError:
             return JSONResponse({"ok": False, "error": f"Task not found: {task_id}"}, status_code=404)
         except Exception as exc:
             return JSONResponse({"ok": False, "error": redact_secrets(str(exc))}, status_code=500)
+
+    @app.post("/api/tasks/{task_id}/resume", dependencies=[Depends(verify_hud_session)])
+    async def api_tasks_resume(
+        task_id: str,
+        payload: Optional[ResumeTaskPayload] = Body(default=None),
+    ):
+        from jarvis.security.secrets_manager import redact_secrets
+
+        mgr = _get_task_manager()
+        try:
+            res = await asyncio.to_thread(
+                mgr.resume_task,
+                task_id,
+                enable_browser=(payload.enable_browser if payload else None),
+                enable_uia=(payload.enable_uia if payload else None),
+                model=(payload.model if payload else None),
+                no_local_fallback=(payload.no_local_fallback if payload else None),
+            )
+            return res
+        except KeyError:
+            return JSONResponse({"ok": False, "error": f"Task not found: {task_id}"}, status_code=404)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": redact_secrets(str(exc))}, status_code=500)
+
+    @app.post("/api/tasks/{task_id}/cancel", dependencies=[Depends(verify_hud_session)])
+    async def api_tasks_cancel(task_id: str):
+        from jarvis.security.secrets_manager import redact_secrets
+
+        mgr = _get_task_manager()
+        try:
+            updated = await asyncio.to_thread(mgr.cancel_task, task_id)
+            return {"ok": True, "task": updated}
+        except KeyError:
+            return JSONResponse({"ok": False, "error": f"Task not found: {task_id}"}, status_code=404)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": redact_secrets(str(exc))}, status_code=500)
+
+    @app.post("/api/tasks/{task_id}/approvals/{approval_id}", dependencies=[Depends(verify_hud_session)])
+    async def api_tasks_resolve_approval(
+        task_id: str,
+        approval_id: str,
+        payload: TaskApprovalPayload,
+    ):
+        from jarvis.engine.hud_broker import HighRiskConfirmationError
+        from jarvis.security.secrets_manager import redact_secrets
+
+        mgr = _get_task_manager()
+        try:
+            resolved = await asyncio.to_thread(
+                mgr.resolve_approval,
+                task_id,
+                approval_id,
+                payload.decision,
+                confirm_high_risk=bool(payload.confirm_high_risk),
+            )
+            if resolved is None:
+                return JSONResponse(
+                    {"ok": False, "error": f"Pending approval not found: {approval_id}"},
+                    status_code=404,
+                )
+            return {"ok": True, "approval": resolved}
+        except HighRiskConfirmationError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except KeyError:
+            return JSONResponse({"ok": False, "error": f"Task not found: {task_id}"}, status_code=404)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": redact_secrets(str(exc))}, status_code=500)
+
+    @app.get("/api/tasks/{task_id}/events", dependencies=[Depends(verify_hud_session)])
+    async def api_tasks_events(request: Request, task_id: str, after_seq: int = 0):
+        mgr = _get_task_manager()
+        raw_last_id = request.headers.get("last-event-id")
+        eff_after = max(0, int(after_seq or 0))
+        if raw_last_id:
+            try:
+                eff_after = max(eff_after, int(str(raw_last_id).strip()))
+            except ValueError:
+                pass
+
+        loop = asyncio.get_running_loop()
+        queue, replay = mgr.subscribe(task_id, loop, after_seq=eff_after)
+        detail = await asyncio.to_thread(mgr.get_task_detail, task_id)
+        if detail is None:
+            mgr.unsubscribe(task_id, loop, queue)
+            return JSONResponse({"ok": False, "error": f"Task not found: {task_id}"}, status_code=404)
+
+        def _format_sse(event_type: str, data: Dict[str, Any], event_id: Optional[int] = None) -> str:
+            lines = []
+            if event_id is not None:
+                lines.append(f"id: {event_id}")
+            lines.append(f"event: {event_type}")
+            lines.append(f"data: {json.dumps(data, ensure_ascii=False, default=str)}")
+            return "\n".join(lines) + "\n\n"
+
+        async def _stream():
+            try:
+                snap = {"type": "snapshot", "task_id": task_id, **detail}
+                yield _format_sse("snapshot", snap)
+
+                last_seq = eff_after
+                saw_done = False
+                for ev in replay:
+                    seq = int(ev.get("seq", 0))
+                    if seq <= last_seq:
+                        continue
+                    last_seq = seq
+                    ev_type = str(ev.get("type") or "event")
+                    yield _format_sse(ev_type, ev, event_id=seq)
+                    if ev_type == "done":
+                        saw_done = True
+
+                task_status = str(detail["task"].get("status") or "")
+                is_running = mgr.is_task_running(task_id)
+                if not is_running and task_status in ("completed", "failed", "paused"):
+                    if not saw_done:
+                        yield _format_sse(
+                            "done",
+                            {
+                                "type": "done",
+                                "task_id": task_id,
+                                "status": task_status,
+                                "cancelled": bool(detail["task"].get("cancelled", False)),
+                                "error": str(detail["task"].get("error_summary") or ""),
+                            },
+                        )
+                    return
+
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        ev = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    except asyncio.TimeoutError:
+                        yield ": ping\n\n"
+                        continue
+                    seq = int(ev.get("seq", 0))
+                    if seq and seq <= last_seq:
+                        continue
+                    last_seq = max(last_seq, seq)
+                    ev_type = str(ev.get("type") or "event")
+                    yield _format_sse(ev_type, ev, event_id=seq or None)
+                    if ev_type == "done":
+                        break
+            finally:
+                mgr.unsubscribe(task_id, loop, queue)
+
+        return StreamingResponse(
+            _stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     @app.websocket("/ws/telemetry")
     async def ws_telemetry(ws: WebSocket):

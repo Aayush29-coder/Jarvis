@@ -2179,6 +2179,27 @@ class JarvisCore:
 
             if ev_type == "TEXT_COMMAND":
                 prompt_txt = payload.get("prompt", "")
+                try:
+                    from jarvis.engine.task_manager import get_task_manager, parse_task_command
+
+                    task_intent = parse_task_command(prompt_txt)
+                    if task_intent is not None and task_intent.get("goal"):
+                        mgr = getattr(self, "task_manager", None) or get_task_manager()
+                        started = await asyncio.to_thread(
+                            mgr.start_task,
+                            task_intent["goal"],
+                            enable_browser=bool(task_intent["enable_browser"]),
+                            enable_uia=bool(task_intent["enable_uia"]),
+                            model=task_intent["model"],
+                            no_local_fallback=bool(task_intent["no_local_fallback"]),
+                        )
+                        self.log_and_broadcast(
+                            "TaskEngine",
+                            f"Started autonomous task {started['task_id']}: {task_intent['goal']}",
+                        )
+                        continue
+                except Exception as exc:
+                    self.log_and_broadcast("TaskEngine", f"Task dispatch failed: {exc}")
                 t0_res = await self._try_tier0_procedure(prompt_txt)
                 if t0_res is not None:
                     continue
@@ -2327,6 +2348,13 @@ def request_graceful_shutdown(
     if gc is not None and hasattr(gc, "stop"):
         try:
             gc.stop()
+        except Exception:
+            pass
+
+    tm = getattr(jarvis, "task_manager", None)
+    if tm is not None and callable(getattr(tm, "shutdown", None)):
+        try:
+            tm.shutdown(join_timeout=2.0)
         except Exception:
             pass
 

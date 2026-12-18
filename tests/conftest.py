@@ -125,7 +125,15 @@ def isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         from jarvis.engine import task_runner
         task_runner.clear_model_cooldowns()
 
+    if "jarvis.engine.task_manager" in sys.modules:
+        from jarvis.engine import task_manager
+        task_manager.reset_task_manager()
+
     yield data_dir
+
+    if "jarvis.engine.task_manager" in sys.modules:
+        from jarvis.engine import task_manager
+        task_manager.reset_task_manager()
 
     if "jarvis.security.permission_broker" in sys.modules:
         from jarvis.security import permission_broker

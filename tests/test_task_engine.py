@@ -654,8 +654,12 @@ def test_task_api_endpoints_auth_and_resume(isolated_data_dir: Path) -> None:
     r_resume = auth.post(f"/api/tasks/{tid}/resume")
     assert r_resume.status_code == 200
     assert r_resume.json()["ok"] is True
-    assert r_resume.json()["task"]["status"] == "completed"
-    assert [s["status"] for s in r_resume.json()["task"]["steps"]] == ["verified", "verified"]
+    assert r_resume.json()["task_id"] == tid
+    assert j.task_manager.wait_for_task(tid, timeout=5.0) is True
+    r_final = auth.get(f"/api/tasks/{tid}")
+    assert r_final.status_code == 200
+    assert r_final.json()["task"]["status"] == "completed"
+    assert [s["status"] for s in r_final.json()["task"]["steps"]] == ["verified", "verified"]
 
 
 def test_real_sdk_429_retry_after_3600_fails_fast_and_fails_over(

@@ -475,6 +475,7 @@
     chat: 'Chat',
     memory: 'Memory & Sync',
     procedures: 'Procedures',
+    tasks: 'Tasks',
     settings: 'Settings'
   };
   var hudMode = 'workspace';     // 'pill' | 'drawer' | 'workspace'
@@ -539,6 +540,7 @@
     });
 
     if (view === 'procedures') loadProcedures();
+    if (view === 'tasks') loadTasksList();
     if (view === 'memory') refreshMemoryWorkspace();
     if (view === 'settings') {
       setInlineMsg('saveMsg', '', '');
@@ -1135,6 +1137,7 @@
 
   // ── Quick Drawer Slash Launcher & Output Card ────────────────
   var SLASH_COMMANDS = [
+    { cmd: '/task', title: 'Autonomous Task', desc: 'Launch multi-step TaskEngine goal', tag: 'Engine' },
     { cmd: '/voice', title: 'Toggle Live Voice', desc: 'Start or stop full-duplex Gemini 4 Live session', tag: 'Voice' },
     { cmd: '/proc', title: 'Procedures', desc: 'Open saved Tier-0 local workflows', tag: 'Workspace' },
     { cmd: '/memory', title: 'Memory & Sync', desc: 'Inspect local DB and cross-AI sync bridge', tag: 'Workspace' },
@@ -1143,8 +1146,19 @@
   var _slashSelectedIdx = 0;
 
   function runSlashCommand(cmd) {
-    var norm = String(cmd || '').trim().toLowerCase().split(' ')[0];
+    var raw = String(cmd || '').trim();
+    var norm = raw.toLowerCase().split(' ')[0];
     var inp = qs('drawerInput');
+    if (norm === '/task') {
+      if (raw.length <= 5) {
+        if (inp) {
+          inp.value = '/task ';
+          inp.focus();
+        }
+        return true;
+      }
+      return false;
+    }
     if (inp) inp.value = '';
     if (norm === '/voice') {
       action('wake_or_sleep');
@@ -1979,6 +1993,16 @@
         } else if (modelBadge && !res.reply) {
           setTurnModelBadge(modelBadge);
         }
+        if (res.source === 'task_engine' && res.task_id) {
+          if (activeTurn && !activeTurn.finalized) {
+            finalizeAssistantTurn('TaskEngine', res.reply || ('Started task ' + res.task_id), false, '', res.display_status || 'pending');
+          } else {
+            setGenerating(false);
+          }
+          selectTask(res.task_id, true);
+          showToast('Task started');
+          return;
+        }
         // Fallback render if WebSocket disconnected or direct reply returned (e.g., Tier-0 procedure)
         if (res.reply && ((!ws || ws.readyState !== 1) || res.source === 'procedure_cache') && activeTurn && !activeTurn.finalized) {
           var label = res.source === 'procedure_cache' ? 'Procedure Cache' : (modelBadge ? 'Jarvis' : 'Local · Qwen');
@@ -2118,6 +2142,618 @@
         }
       })
       .catch(function () {});
+  }
+
+  // ── Autonomous Tasks View & Live SSE Approvals ───────────────
+  var _tasksCache = [];
+  var _selectedTaskId = null;
+  var _selectedTask = null;
+  var _pendingTaskApproval = null;
+  var _taskEventLines = [];
+  var _taskStreamAbort = null;
+  var _taskLastSeq = 0;
+  var _taskApprovalTimer = null;
+  var _taskReconnectTimer = null;
+
+  function _clearTaskApprovalTimer() {
+    if (_taskApprovalTimer) {
+      clearInterval(_taskApprovalTimer);
+      _taskApprovalTimer = null;
+    }
+  }
+
+  function _stopTaskStream() {
+    if (_taskReconnectTimer) {
+      clearTimeout(_taskReconnectTimer);
+      _taskReconnectTimer = null;
+    }
+    if (_taskStreamAbort) {
+      try { _taskStreamAbort.abort(); } catch (e) {}
+      _taskStreamAbort = null;
+    }
+  }
+
+  function _taskEffectiveStatus(task, approval) {
+    if (approval) return 'waiting_approval';
+    if (!task) return 'pending';
+    return String(task.display_status || task.status || 'pending').toLowerCase();
+  }
+
+  function _updateTaskNavBadge(tasksList) {
+    var badge = qs('navTasksBadge');
+    if (!badge) return;
+    var hasWaitingHigh = false;
+    var hasWaiting = false;
+    var hasActive = false;
+    var rows = Array.isArray(tasksList) ? tasksList : _tasksCache;
+    if (_pendingTaskApproval) {
+      hasWaiting = true;
+      if (String(_pendingTaskApproval.tier || '').toUpperCase() === 'HIGH_RISK') {
+        hasWaitingHigh = true;
+      }
+    }
+    rows.forEach(function (t) {
+      var st = String(t.display_status || t.status || '').toLowerCase();
+      if (st === 'waiting_approval') hasWaiting = true;
+      if (st === 'running' || st === 'planning' || t.is_active) hasActive = true;
+    });
+    badge.className = 'nav-dot-badge';
+    if (hasWaitingHigh) {
+      badge.classList.add('is-waiting');
+    } else if (hasWaiting) {
+      badge.classList.add('is-confirm');
+    } else if (!hasActive) {
+      badge.classList.add('hidden');
+    }
+  }
+
+  function _renderChatActiveTaskBar() {
+    var bar = qs('chatActiveTaskBar');
+    if (!bar) return;
+    var st = _taskEffectiveStatus(_selectedTask, _pendingTaskApproval);
+    var showBar = Boolean(_selectedTask && (st === 'planning' || st === 'running' || st === 'waiting_approval' || st === 'paused'));
+    bar.classList.toggle('hidden', !showBar);
+    if (!showBar) return;
+
+    var badgeEl = qs('chatTaskStatusBadge');
+    if (badgeEl) {
+      badgeEl.className = 'task-status-badge status-' + st;
+      badgeEl.textContent = st;
+    }
+    var goalEl = qs('chatTaskGoal');
+    if (goalEl) goalEl.textContent = String(_selectedTask.goal || '');
+
+    var canPause = (st === 'planning' || st === 'running' || st === 'waiting_approval');
+    var canResume = (st === 'paused' || st === 'failed');
+    if (qs('chatTaskPauseBtn')) qs('chatTaskPauseBtn').classList.toggle('hidden', !canPause);
+    if (qs('chatTaskResumeBtn')) qs('chatTaskResumeBtn').classList.toggle('hidden', !canResume);
+  }
+
+  function _appendTaskEventLine(ev) {
+    if (!ev || !ev.type) return;
+    var parts = [formatShortTime(), String(ev.type).toUpperCase()];
+    if (ev.model) parts.push('model=' + ev.model);
+    if (ev.step_index != null) parts.push('step=' + ev.step_index);
+    if (ev.tool || ev.tool_name) parts.push('tool=' + (ev.tool || ev.tool_name));
+    if (ev.status) parts.push('status=' + ev.status);
+    if (typeof ev.verified === 'boolean') parts.push(ev.verified ? 'PASS' : 'FAIL');
+    if (ev.reason) parts.push(String(ev.reason).slice(0, 90));
+    if (ev.error) parts.push('err=' + String(ev.error).slice(0, 100));
+    _taskEventLines.push(parts.join(' · '));
+    if (_taskEventLines.length > 80) _taskEventLines.shift();
+    var box = qs('activeTaskEvents');
+    if (!box) return;
+    var div = document.createElement('div');
+    div.className = 'task-event-line';
+    div.textContent = _taskEventLines[_taskEventLines.length - 1];
+    box.appendChild(div);
+    while (box.children.length > 80) box.removeChild(box.firstChild);
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function _renderTaskApprovalCard(approval) {
+    _clearTaskApprovalTimer();
+    var card = qs('taskApprovalCard');
+    if (!card) return;
+    if (!approval || !approval.approval_id) {
+      card.classList.add('hidden');
+      return;
+    }
+
+    var isHigh = String(approval.tier || '').toUpperCase() === 'HIGH_RISK';
+    card.className = 'approval-card task-approval-card ' + (isHigh ? 'tier-high-risk' : 'tier-confirm');
+
+    var tierEl = qs('taskApprovalTierBadge');
+    if (tierEl) {
+      tierEl.textContent = isHigh ? 'HIGH_RISK' : 'CONFIRM';
+      tierEl.className = 'approval-badge ' + (isHigh ? 'high-risk' : 'confirm');
+    }
+    if (qs('taskApprovalTool')) qs('taskApprovalTool').textContent = String(approval.tool || 'unknown');
+    if (qs('taskApprovalPrompt')) qs('taskApprovalPrompt').textContent = String(approval.prompt || 'Approve this action?');
+    if (qs('taskApprovalTarget')) qs('taskApprovalTarget').textContent = String(approval.target || '(unspecified)');
+    if (qs('taskApprovalArgs')) qs('taskApprovalArgs').textContent = String(approval.args_preview || '{}');
+
+    var confirmWrap = qs('taskHighRiskConfirmWrap');
+    var confirmChk = qs('taskHighRiskConfirmCheck');
+    var approveBtn = qs('taskApprovalApproveBtn');
+    if (confirmChk) confirmChk.checked = false;
+    if (confirmWrap) confirmWrap.classList.toggle('hidden', !isHigh);
+    if (approveBtn) approveBtn.disabled = isHigh;
+
+    var timerEl = qs('taskApprovalTimer');
+    var barEl = qs('taskApprovalCountdownBar');
+    var totalSec = Math.max(1, Number(approval.timeout_sec || 300));
+    var totalMs = totalSec * 1000;
+    var deadlineMs = Date.now() + totalMs;
+
+    function tick() {
+      var remMs = Math.max(0, deadlineMs - Date.now());
+      var remSec = Math.ceil(remMs / 1000);
+      var pct = Math.max(0, Math.min(100, (remMs / totalMs) * 100));
+      if (timerEl) timerEl.textContent = remSec + 's';
+      if (barEl) barEl.style.width = pct.toFixed(1) + '%';
+      if (remMs <= 0) _clearTaskApprovalTimer();
+    }
+    tick();
+    _taskApprovalTimer = setInterval(tick, 250);
+  }
+
+  function _renderActiveTask() {
+    var emptyEl = qs('activeTaskEmpty');
+    var bodyEl = qs('activeTaskBody');
+    if (!emptyEl || !bodyEl) return;
+
+    if (!_selectedTask) {
+      emptyEl.classList.remove('hidden');
+      bodyEl.classList.add('hidden');
+      _renderChatActiveTaskBar();
+      _updateTaskNavBadge();
+      return;
+    }
+
+    emptyEl.classList.add('hidden');
+    bodyEl.classList.remove('hidden');
+
+    var st = _taskEffectiveStatus(_selectedTask, _pendingTaskApproval);
+    var statusBadge = qs('activeTaskStatusBadge');
+    if (statusBadge) {
+      statusBadge.className = 'task-status-badge status-' + st;
+      statusBadge.textContent = st;
+    }
+    var modelEl = qs('activeTaskModel');
+    if (modelEl) {
+      var mName = String(_selectedTask.active_model || '').trim();
+      modelEl.textContent = mName;
+      modelEl.classList.toggle('hidden', !mName);
+    }
+
+    var steps = Array.isArray(_selectedTask.steps) ? _selectedTask.steps : [];
+    var verifiedCnt = steps.filter(function (s) { return s.status === 'verified'; }).length;
+    if (qs('activeTaskStepSummary')) {
+      qs('activeTaskStepSummary').textContent = verifiedCnt + ' / ' + steps.length + ' verified';
+    }
+    if (qs('activeTaskGoal')) {
+      qs('activeTaskGoal').textContent = String(_selectedTask.goal || '');
+    }
+
+    var errEl = qs('activeTaskError');
+    if (errEl) {
+      var errTxt = String(_selectedTask.error_summary || '').trim();
+      errEl.textContent = errTxt;
+      errEl.classList.toggle('hidden', !errTxt);
+    }
+
+    var canPause = (st === 'planning' || st === 'running' || st === 'waiting_approval');
+    var canResume = (st === 'paused' || st === 'failed' || st === 'pending');
+    var canCancel = (st === 'planning' || st === 'running' || st === 'waiting_approval' || st === 'paused' || st === 'pending');
+    if (qs('taskPauseBtn')) qs('taskPauseBtn').classList.toggle('hidden', !canPause);
+    if (qs('taskResumeBtn')) qs('taskResumeBtn').classList.toggle('hidden', !canResume);
+    if (qs('taskCancelBtn')) qs('taskCancelBtn').classList.toggle('hidden', !canCancel);
+
+    _renderTaskApprovalCard(_pendingTaskApproval);
+
+    var stepsBox = qs('activeTaskSteps');
+    if (stepsBox) {
+      stepsBox.replaceChildren();
+      if (!steps.length) {
+        var waitDiv = document.createElement('div');
+        waitDiv.className = 'history-empty';
+        waitDiv.textContent = (st === 'failed' || st === 'completed') ? 'No steps recorded.' : 'Waiting for plan...';
+        stepsBox.appendChild(waitDiv);
+      } else {
+        steps.forEach(function (s) {
+          var row = document.createElement('div');
+          row.className = 'task-step-row';
+          var sst = String(s.status || 'pending').toLowerCase();
+
+          var icon = document.createElement('span');
+          icon.className = 'task-step-icon st-' + sst;
+          icon.textContent = sst === 'verified' ? '✓' : (sst === 'failed' ? '!' : (sst === 'running' ? '•' : String((s.step_index != null ? s.step_index : 0) + 1)));
+
+          var main = document.createElement('div');
+          main.className = 'task-step-main';
+
+          var desc = document.createElement('div');
+          desc.className = 'task-step-desc';
+          desc.textContent = String(s.description || '');
+
+          var meta = document.createElement('div');
+          meta.className = 'task-step-meta';
+          var stTag = document.createElement('span');
+          stTag.textContent = sst;
+          meta.appendChild(stTag);
+          if (s.tool_name) {
+            var toolPill = document.createElement('span');
+            toolPill.className = 'mono-pill';
+            toolPill.textContent = String(s.tool_name);
+            meta.appendChild(toolPill);
+          }
+          if (s.latency_ms) {
+            var latEl = document.createElement('span');
+            latEl.textContent = formatDurationShort(s.latency_ms);
+            meta.appendChild(latEl);
+          }
+          main.appendChild(desc);
+          main.appendChild(meta);
+          row.appendChild(icon);
+          row.appendChild(main);
+          stepsBox.appendChild(row);
+        });
+      }
+    }
+
+    _renderChatActiveTaskBar();
+    _updateTaskNavBadge();
+  }
+
+  function _renderTaskHistory() {
+    var listEl = qs('taskHistoryList');
+    var countEl = qs('taskHistoryCount');
+    if (countEl) countEl.textContent = String(_tasksCache.length);
+    if (!listEl) return;
+    listEl.replaceChildren();
+    if (!_tasksCache.length) {
+      var empty = document.createElement('div');
+      empty.className = 'history-empty';
+      empty.textContent = 'No autonomous tasks recorded yet.';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    _tasksCache.forEach(function (t) {
+      var item = document.createElement('div');
+      item.className = 'task-history-item' + (_selectedTaskId === t.task_id ? ' selected' : '');
+      item.addEventListener('click', function () {
+        selectTask(t.task_id, true);
+      });
+
+      var main = document.createElement('div');
+      main.className = 'task-history-main';
+
+      var top = document.createElement('div');
+      top.className = 'task-history-top';
+      var st = String(t.display_status || t.status || 'pending').toLowerCase();
+      var badge = document.createElement('span');
+      badge.className = 'task-status-badge status-' + st;
+      badge.textContent = st;
+      var goal = document.createElement('span');
+      goal.className = 'task-history-goal';
+      goal.textContent = String(t.goal || '');
+      top.appendChild(badge);
+      top.appendChild(goal);
+
+      var counts = t.step_counts || {};
+      var subParts = [Number(counts.verified || 0) + '/' + Number(counts.total || 0) + ' verified'];
+      if (t.active_model) subParts.push(String(t.active_model));
+      if (t.updated_at) subParts.push(String(t.updated_at).replace('T', ' ').slice(0, 19));
+      var sub = document.createElement('div');
+      sub.className = 'task-history-sub';
+      sub.textContent = subParts.join(' · ');
+
+      main.appendChild(top);
+      main.appendChild(sub);
+
+      var actions = document.createElement('div');
+      actions.className = 'task-history-actions';
+      if (st === 'paused' || st === 'failed' || st === 'pending') {
+        var rBtn = document.createElement('button');
+        rBtn.type = 'button';
+        rBtn.className = 'btn-secondary btn-xs';
+        rBtn.textContent = 'Resume';
+        rBtn.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          resumeTaskById(t.task_id);
+        });
+        actions.appendChild(rBtn);
+      }
+
+      item.appendChild(main);
+      item.appendChild(actions);
+      listEl.appendChild(item);
+    });
+  }
+
+  function loadTasksList() {
+    return apiFetch('/api/tasks?limit=30')
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (!res || !res.ok) return;
+        _tasksCache = Array.isArray(res.tasks) ? res.tasks : [];
+        _updateTaskNavBadge(_tasksCache);
+        _renderTaskHistory();
+        if (!_selectedTaskId && _tasksCache.length) {
+          var waiting = _tasksCache.find(function (t) { return t.display_status === 'waiting_approval'; });
+          var active = _tasksCache.find(function (t) { return t.is_active || t.display_status === 'running' || t.display_status === 'planning'; });
+          var pick = waiting || active || _tasksCache[0];
+          if (pick && pick.task_id) {
+            selectTask(pick.task_id, Boolean(waiting || active));
+          }
+        }
+      })
+      .catch(function () {});
+  }
+
+  function refreshTaskDetail(taskId) {
+    if (!taskId) return Promise.resolve();
+    return apiFetch('/api/tasks/' + encodeURIComponent(taskId))
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (!res || !res.ok || !res.task) return;
+        if (_selectedTaskId === taskId) {
+          _selectedTask = res.task;
+          _pendingTaskApproval = res.approval || null;
+          _renderActiveTask();
+        }
+      })
+      .catch(function () {});
+  }
+
+  function _handleTaskSseEvent(taskId, evType, payload) {
+    if (_selectedTaskId !== taskId) return;
+    if (payload && payload.seq) _taskLastSeq = Math.max(_taskLastSeq, Number(payload.seq) || 0);
+
+    if (evType === 'snapshot') {
+      if (payload.task) _selectedTask = payload.task;
+      _pendingTaskApproval = payload.approval || null;
+      _renderActiveTask();
+      return;
+    }
+
+    _appendTaskEventLine(payload || { type: evType });
+
+    if (evType === 'approval_required') {
+      _pendingTaskApproval = payload;
+      _renderActiveTask();
+      showToast('Approval required: ' + String(payload.tool || 'action'));
+      return;
+    }
+    if (evType === 'approval_resolved') {
+      if (_pendingTaskApproval && _pendingTaskApproval.approval_id === payload.approval_id) {
+        _pendingTaskApproval = null;
+      }
+      _renderActiveTask();
+      return;
+    }
+    if (evType === 'planning' && _selectedTask) {
+      _selectedTask.display_status = 'planning';
+      if (payload.model) _selectedTask.active_model = payload.model;
+      _renderActiveTask();
+      return;
+    }
+    if (evType === 'plan' || evType === 'act' || evType === 'verify' || evType === 'error') {
+      refreshTaskDetail(taskId);
+      return;
+    }
+    if (evType === 'done') {
+      _pendingTaskApproval = null;
+      refreshTaskDetail(taskId);
+      loadTasksList();
+    }
+  }
+
+  function streamTaskEvents(taskId) {
+    _stopTaskStream();
+    if (!taskId) return;
+    var ctrl = (typeof AbortController === 'function') ? new AbortController() : null;
+    _taskStreamAbort = ctrl;
+    var url = '/api/tasks/' + encodeURIComponent(taskId) + '/events?after_seq=' + encodeURIComponent(String(_taskLastSeq || 0));
+
+    apiFetch(url, { signal: ctrl ? ctrl.signal : undefined })
+      .then(function (resp) {
+        if (!resp || !resp.ok || !resp.body || typeof resp.body.getReader !== 'function') {
+          return;
+        }
+        var reader = resp.body.getReader();
+        var decoder = new TextDecoder('utf-8');
+        var buf = '';
+        var curEvent = 'message';
+        var curData = [];
+
+        function flushEvent() {
+          if (!curData.length) {
+            curEvent = 'message';
+            return;
+          }
+          var rawJson = curData.join('\n');
+          curData = [];
+          var parsed = parseJsonSafe(rawJson) || { type: curEvent };
+          _handleTaskSseEvent(taskId, curEvent, parsed);
+          curEvent = 'message';
+        }
+
+        function pump() {
+          return reader.read().then(function (chunk) {
+            if (chunk.done) {
+              flushEvent();
+              if (_selectedTaskId === taskId && _selectedTask && _selectedTask.is_active) {
+                _taskReconnectTimer = setTimeout(function () {
+                  streamTaskEvents(taskId);
+                }, 1500);
+              }
+              return;
+            }
+            buf += decoder.decode(chunk.value, { stream: true });
+            var lines = buf.split(/\r?\n/);
+            buf = lines.pop() || '';
+            for (var i = 0; i < lines.length; i++) {
+              var line = lines[i];
+              if (!line) {
+                flushEvent();
+              } else if (line.charAt(0) === ':') {
+                continue;
+              } else if (line.indexOf('event:') === 0) {
+                curEvent = line.slice(6).trim() || 'message';
+              } else if (line.indexOf('data:') === 0) {
+                curData.push(line.slice(5).trim());
+              }
+            }
+            return pump();
+          });
+        }
+        return pump();
+      })
+      .catch(function (err) {
+        if (err && err.name === 'AbortError') return;
+        if (_selectedTaskId === taskId && _selectedTask && _selectedTask.is_active) {
+          _taskReconnectTimer = setTimeout(function () {
+            streamTaskEvents(taskId);
+          }, 2000);
+        }
+      });
+  }
+
+  function selectTask(taskId, openStream) {
+    if (!taskId) return;
+    var changed = (_selectedTaskId !== taskId);
+    _selectedTaskId = String(taskId);
+    if (changed) {
+      _taskLastSeq = 0;
+      _taskEventLines = [];
+      var evBox = qs('activeTaskEvents');
+      if (evBox) evBox.replaceChildren();
+    }
+    refreshTaskDetail(taskId).then(function () {
+      _renderTaskHistory();
+      if (openStream) streamTaskEvents(taskId);
+    });
+  }
+
+  function startTaskFromForm(ev) {
+    if (ev && ev.preventDefault) ev.preventDefault();
+    var inp = qs('taskGoalInput');
+    var goal = inp ? String(inp.value || '').trim() : '';
+    if (!goal) {
+      showToast('Enter a task goal first');
+      return;
+    }
+    var enableBrowser = Boolean(qs('taskEnableBrowser') && qs('taskEnableBrowser').checked);
+    var enableUia = Boolean(qs('taskEnableUia') && qs('taskEnableUia').checked);
+    if (inp) inp.value = '';
+
+    apiFetch('/api/tasks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        goal: goal,
+        enable_browser: enableBrowser,
+        enable_uia: enableUia
+      })
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (!res || !res.ok || !res.task_id) {
+          showToast(formatApiError(res, null, 'Failed to start task'));
+          return;
+        }
+        _selectedTask = res.task || null;
+        selectTask(res.task_id, true);
+        loadTasksList();
+        showToast('Task started');
+      })
+      .catch(function () {
+        showToast('Failed to start task');
+      });
+  }
+
+  function pauseSelectedTask() {
+    if (!_selectedTaskId) return;
+    apiFetch('/api/tasks/' + encodeURIComponent(_selectedTaskId) + '/pause', { method: 'POST' })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (res && res.ok && res.task) {
+          _selectedTask = res.task;
+          _pendingTaskApproval = null;
+          _renderActiveTask();
+          loadTasksList();
+          showToast('Task paused');
+        }
+      })
+      .catch(function () {});
+  }
+
+  function resumeTaskById(taskId) {
+    if (!taskId) return;
+    apiFetch('/api/tasks/' + encodeURIComponent(taskId) + '/resume', { method: 'POST' })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (!res || !res.ok) {
+          showToast(formatApiError(res, null, 'Could not resume task'));
+          return;
+        }
+        selectTask(taskId, true);
+        loadTasksList();
+        showToast('Task resumed');
+      })
+      .catch(function () {});
+  }
+
+  function cancelSelectedTask() {
+    if (!_selectedTaskId) return;
+    apiFetch('/api/tasks/' + encodeURIComponent(_selectedTaskId) + '/cancel', { method: 'POST' })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (res && res.ok && res.task) {
+          _selectedTask = res.task;
+          _pendingTaskApproval = null;
+          _renderActiveTask();
+          loadTasksList();
+          showToast('Task cancelled');
+        }
+      })
+      .catch(function () {});
+  }
+
+  function submitTaskApproval(decision) {
+    if (!_selectedTaskId || !_pendingTaskApproval || !_pendingTaskApproval.approval_id) return;
+    var appr = _pendingTaskApproval;
+    var isHigh = String(appr.tier || '').toUpperCase() === 'HIGH_RISK';
+    var chk = qs('taskHighRiskConfirmCheck');
+    var confirmedHigh = Boolean(chk && chk.checked);
+    if (decision === 'approve' && isHigh && !confirmedHigh) {
+      showToast('Confirm the HIGH_RISK checkbox first');
+      return;
+    }
+    var url = '/api/tasks/' + encodeURIComponent(_selectedTaskId) + '/approvals/' + encodeURIComponent(appr.approval_id);
+    apiFetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        decision: decision,
+        confirm_high_risk: confirmedHigh
+      })
+    })
+      .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); })
+      .then(function (resp) {
+        if (!resp.ok || !resp.data || !resp.data.ok) {
+          showToast(formatApiError(resp.data, null, 'Approval failed'));
+          return;
+        }
+        _pendingTaskApproval = null;
+        _renderActiveTask();
+      })
+      .catch(function () {
+        showToast('Approval request failed');
+      });
   }
 
   // ── Memory & Sync View ───────────────────────────────────────
@@ -3415,6 +4051,24 @@
               qs('mGestures').textContent = 'Active · ' + newLbl;
             }
             if (qs('setGestureMode')) qs('setGestureMode').value = newGm;
+          } else if (msg.type === 'task_event' && msg.event && msg.event.task_id) {
+            var tev = msg.event;
+            if (tev.type === 'approval_required') {
+              if (!_selectedTaskId || _selectedTaskId !== tev.task_id) {
+                selectTask(tev.task_id, true);
+              } else {
+                _pendingTaskApproval = tev;
+                _renderActiveTask();
+              }
+              _updateTaskNavBadge();
+              showToast('Approval required: ' + String(tev.tool || 'action'));
+            } else if (tev.type === 'done' || tev.type === 'error' || tev.type === 'approval_resolved') {
+              if (_selectedTaskId === tev.task_id && tev.type === 'approval_resolved') {
+                _pendingTaskApproval = null;
+                _renderActiveTask();
+              }
+              loadTasksList();
+            }
           }
         } catch (e) {}
       };
@@ -3680,6 +4334,28 @@
     if (procSearch) procSearch.addEventListener('input', renderProcedures);
     onClick(qs('refreshProceduresBtn'), loadProcedures);
 
+    // Autonomous Tasks
+    var taskForm = qs('taskLaunchForm');
+    if (taskForm) taskForm.addEventListener('submit', startTaskFromForm);
+    onClick(qs('refreshTasksBtn'), loadTasksList);
+    onClick(qs('taskPauseBtn'), pauseSelectedTask);
+    onClick(qs('taskResumeBtn'), function () { resumeTaskById(_selectedTaskId); });
+    onClick(qs('taskCancelBtn'), cancelSelectedTask);
+    onClick(qs('chatTaskPauseBtn'), pauseSelectedTask);
+    onClick(qs('chatTaskResumeBtn'), function () { resumeTaskById(_selectedTaskId); });
+    onClick(qs('chatTaskCancelBtn'), cancelSelectedTask);
+    onClick(qs('chatTaskOpenBtn'), function () { switchView('tasks'); });
+    onClick(qs('taskApprovalApproveBtn'), function () { submitTaskApproval('approve'); });
+    onClick(qs('taskApprovalDenyBtn'), function () { submitTaskApproval('deny'); });
+    var hrCheck = qs('taskHighRiskConfirmCheck');
+    if (hrCheck) {
+      hrCheck.addEventListener('change', function () {
+        var btn = qs('taskApprovalApproveBtn');
+        var isHigh = Boolean(_pendingTaskApproval && String(_pendingTaskApproval.tier || '').toUpperCase() === 'HIGH_RISK');
+        if (btn && isHigh) btn.disabled = !hrCheck.checked;
+      });
+    }
+
     // Settings
     document.querySelectorAll('.set-nav-btn[data-pane]').forEach(function (btn) {
       btn.addEventListener('click', function () {
@@ -3804,6 +4480,7 @@
       connect();
       loadSettingsState();
       loadChatSessions({ autoSelectLatest: false });
+      loadTasksList();
     });
   }
 

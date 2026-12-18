@@ -79,6 +79,16 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
     "pause_task": ("jarvis.engine.task_runner", "pause_task"),
     "resume_task": ("jarvis.engine.task_runner", "resume_task"),
     "start_task": ("jarvis.engine.task_runner", "start_task"),
+    # hud_broker & task_manager (Phase 3)
+    "DEFAULT_HUD_APPROVAL_TIMEOUT_S": ("jarvis.engine.hud_broker", "DEFAULT_HUD_APPROVAL_TIMEOUT_S"),
+    "HighRiskConfirmationError": ("jarvis.engine.hud_broker", "HighRiskConfirmationError"),
+    "HudPermissionBroker": ("jarvis.engine.hud_broker", "HudPermissionBroker"),
+    "TaskManager": ("jarvis.engine.task_manager", "TaskManager"),
+    "compute_step_counts": ("jarvis.engine.task_manager", "compute_step_counts"),
+    "get_task_manager": ("jarvis.engine.task_manager", "get_task_manager"),
+    "parse_task_command": ("jarvis.engine.task_manager", "parse_task_command"),
+    "reset_task_manager": ("jarvis.engine.task_manager", "reset_task_manager"),
+    "set_task_manager": ("jarvis.engine.task_manager", "set_task_manager"),
 }
 
 __all__ = list(_EXPORTS.keys())

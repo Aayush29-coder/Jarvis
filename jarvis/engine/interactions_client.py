@@ -926,6 +926,7 @@ class InteractionsClient:
         max_tool_rounds: int = DEFAULT_MAX_TOOL_ROUNDS,
         on_turn: Optional[Callable[[Any, str, str, List[ToolCallEvent], int], None]] = None,
         timeout: Optional[float] = None,
+        should_stop: Optional[Callable[[], bool]] = None,
     ) -> InteractionResult:
         """Run one logical turn, manually orchestrating ``function_call`` -> ``function_result``."""
         eff_model = str(model or self.default_model).strip()
@@ -946,6 +947,8 @@ class InteractionsClient:
 
         max_rounds = max(1, int(max_tool_rounds))
         for round_idx in range(max_rounds):
+            if callable(should_stop) and should_stop():
+                break
             rounds_executed = round_idx + 1
             interaction, used_thinking, call_ms = self.create_turn(
                 input_payload=cur_input,
@@ -975,7 +978,11 @@ class InteractionsClient:
 
             round_events: List[ToolCallEvent] = []
             result_items: List[Dict[str, Any]] = []
+            stopped_mid_round = False
             for call_id, name, args in fn_calls:
+                if callable(should_stop) and should_stop():
+                    stopped_mid_round = True
+                    break
                 evt = self._execute_single_tool(
                     call_id=call_id,
                     name=name,
@@ -994,9 +1001,15 @@ class InteractionsClient:
                 if evt.is_error:
                     item["is_error"] = True
                 result_items.append(item)
+                if callable(should_stop) and should_stop():
+                    stopped_mid_round = True
+                    break
 
             if callable(on_turn):
                 on_turn(interaction, eff_model, used_thinking, round_events, call_ms)
+
+            if stopped_mid_round or (callable(should_stop) and should_stop()):
+                break
 
             # Submit all function results on next turn chained by previous_interaction_id
             # (create_turn re-sends model, system_instruction, tools, generation_config, response_format).
