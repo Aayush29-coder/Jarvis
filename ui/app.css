@@ -3272,6 +3272,44 @@ html.dark ::-webkit-scrollbar-thumb:hover {
   font-size: 12px;
   word-break: break-word;
 }
+.task-result-box {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(5, 150, 105, 0.30);
+  background: var(--status-green-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.task-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.task-result-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--status-green);
+}
+.task-result-text {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 240px;
+  overflow-y: auto;
+}
 
 .task-status-badge {
   display: inline-flex;
@@ -3382,12 +3420,54 @@ html.dark ::-webkit-scrollbar-thumb:hover {
 }
 .task-step-row {
   display: flex;
-  align-items: flex-start;
-  gap: 9px;
+  flex-direction: column;
+  gap: 6px;
   padding: 8px 10px;
   border-radius: 10px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
+  transition: border-color 0.12s ease;
+}
+.task-step-row.has-output {
+  cursor: pointer;
+}
+.task-step-row.has-output:hover {
+  border-color: var(--border-strong);
+}
+.task-step-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+.task-step-chev {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-left: auto;
+  flex-shrink: 0;
+  padding-top: 2px;
+  transition: transform 0.14s ease;
+}
+.task-step-row.open .task-step-chev {
+  transform: rotate(90deg);
+}
+.task-step-output {
+  display: none;
+  margin: 2px 0 0 27px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-code);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 200px;
+  overflow-y: auto;
+}
+.task-step-row.open .task-step-output {
+  display: block;
 }
 .task-step-icon {
   width: 18px;

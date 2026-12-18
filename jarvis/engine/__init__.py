@@ -75,6 +75,7 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
     "TaskRunner": ("jarvis.engine.task_runner", "TaskRunner"),
     "VerificationOutput": ("jarvis.engine.task_runner", "VerificationOutput"),
     "clear_model_cooldowns": ("jarvis.engine.task_runner", "clear_model_cooldowns"),
+    "extract_final_output": ("jarvis.engine.task_runner", "extract_final_output"),
     "get_task_status": ("jarvis.engine.task_runner", "get_task_status"),
     "pause_task": ("jarvis.engine.task_runner", "pause_task"),
     "resume_task": ("jarvis.engine.task_runner", "resume_task"),

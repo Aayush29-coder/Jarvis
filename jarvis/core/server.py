@@ -227,6 +227,49 @@ def create_app(jarvis) -> FastAPI:
     app = FastAPI(title="Jarvis Local HUD Server", lifespan=_lifespan)
 
     def _broadcast_task_event(payload: Dict[str, Any]) -> None:
+        ev = payload.get("event") if isinstance(payload, dict) else None
+        extra_ws_payloads: list[Dict[str, Any]] = []
+        if isinstance(ev, dict) and ev.get("type") == "done":
+            tid = str(ev.get("task_id") or "").strip()
+            st = str(ev.get("status") or "").strip().lower()
+            chat_sid = str(ev.get("chat_session_id") or "").strip()
+            final_out = str(ev.get("final_output") or "").strip()
+            err_txt = str(ev.get("error") or ev.get("reason") or "").strip()
+            reply_text = ""
+            is_err = False
+            if st == "completed" and final_out:
+                reply_text = final_out
+            elif st == "failed" and err_txt:
+                reply_text = f"Task `{tid}` failed: {err_txt}" if tid else err_txt
+                is_err = True
+            if reply_text:
+                if hasattr(jarvis, "log_and_broadcast"):
+                    try:
+                        jarvis.log_and_broadcast("TaskEngine", reply_text[:400])
+                    except Exception:
+                        pass
+                if chat_sid:
+                    try:
+                        from jarvis.memory.memory import append_session_turn
+
+                        mode = "local" if getattr(jarvis, "offline_mode", False) else "cloud"
+                        append_session_turn(paths.MEMORY_JSON, chat_sid, "", reply_text, mode=mode)
+                        extra_ws_payloads.append({"type": "chat_updated", "session_id": chat_sid})
+                    except Exception:
+                        pass
+                extra_ws_payloads.append(
+                    {
+                        "type": "cloud_reply",
+                        "text": reply_text,
+                        "is_error": is_err,
+                        "source": "task_engine",
+                        "task_id": tid,
+                        "session_id": chat_sid or None,
+                        "model_used": str(ev.get("active_model") or ""),
+                        "model_label": "TaskEngine",
+                    }
+                )
+
         t_clients = getattr(jarvis, "telemetry_ws_clients", None) or ()
         w_clients = getattr(jarvis, "ws_clients", None) or ()
         if not t_clients and not w_clients:
@@ -242,26 +285,29 @@ def create_app(jarvis) -> FastAPI:
         if target_loop is None or not target_loop.is_running():
             return
 
+        all_payloads = [payload, *extra_ws_payloads]
+
         async def _send_all() -> None:
-            for client_set in (t_clients, w_clients):
-                if not client_set:
-                    continue
-                dead = []
-                for ws in list(client_set):
-                    try:
-                        lock = getattr(ws, "_jarvis_send_lock", None)
-                        if lock is not None:
-                            async with lock:
-                                await ws.send_json(payload)
-                        else:
-                            await ws.send_json(payload)
-                    except Exception:
-                        dead.append(ws)
-                for ws in dead:
-                    try:
-                        client_set.discard(ws)
-                    except Exception:
-                        pass
+            for item in all_payloads:
+                for client_set in (t_clients, w_clients):
+                    if not client_set:
+                        continue
+                    dead = []
+                    for ws in list(client_set):
+                        try:
+                            lock = getattr(ws, "_jarvis_send_lock", None)
+                            if lock is not None:
+                                async with lock:
+                                    await ws.send_json(item)
+                            else:
+                                await ws.send_json(item)
+                        except Exception:
+                            dead.append(ws)
+                    for ws in dead:
+                        try:
+                            client_set.discard(ws)
+                        except Exception:
+                            pass
 
         try:
             asyncio.run_coroutine_threadsafe(_send_all(), target_loop)
@@ -283,6 +329,8 @@ def create_app(jarvis) -> FastAPI:
             ext_runner = getattr(jarvis, "task_runner", None)
             if ext_runner is not None and getattr(mgr, "_default_runner", None) is None:
                 mgr.attach_default_runner(ext_runner)
+            if getattr(mgr, "_event_broadcast_fn", None) is None:
+                mgr.set_event_broadcast_fn(_broadcast_task_event)
         return mgr
 
     _CSP_POLICY = (
@@ -463,6 +511,7 @@ def create_app(jarvis) -> FastAPI:
                 enable_uia=bool(task_intent["enable_uia"]),
                 model=task_intent["model"],
                 no_local_fallback=bool(task_intent["no_local_fallback"]),
+                chat_session_id=sid,
             )
             return {
                 "status": "task_started",
@@ -658,6 +707,8 @@ def create_app(jarvis) -> FastAPI:
                     "error": "Usage: /task [--browser] [--uia] [--model <id>] <goal>",
                 }
             mgr = _get_task_manager()
+            sess = await asyncio.to_thread(ensure_chat_session, req_sid, mode=mode, first_user_text=txt)
+            sid = sess["id"]
             started = await asyncio.to_thread(
                 mgr.start_task,
                 task_intent["goal"],
@@ -665,12 +716,11 @@ def create_app(jarvis) -> FastAPI:
                 enable_uia=bool(task_intent["enable_uia"]),
                 model=task_intent["model"],
                 no_local_fallback=bool(task_intent["no_local_fallback"]),
+                chat_session_id=sid,
             )
             reply_txt = (
                 f"Started autonomous task `{started['task_id']}`: {task_intent['goal']}"
             )
-            sess = await asyncio.to_thread(ensure_chat_session, req_sid, mode=mode, first_user_text=txt)
-            sid = sess["id"]
             await asyncio.to_thread(
                 append_session_turn,
                 paths.MEMORY_JSON,
@@ -1666,6 +1716,7 @@ def create_app(jarvis) -> FastAPI:
                                 "status": task_status,
                                 "cancelled": bool(detail["task"].get("cancelled", False)),
                                 "error": str(detail["task"].get("error_summary") or ""),
+                                "final_output": str(detail["task"].get("final_output") or ""),
                             },
                         )
                     return

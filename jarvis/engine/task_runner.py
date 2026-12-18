@@ -258,6 +258,199 @@ def _format_act_outcome(result: InteractionResult) -> str:
     return "\n".join(chunks).strip()
 
 
+_TOOL_LOG_LINE_RE = re.compile(r"^\s*\[([^\]]+?)\s*->\s*(OK|ERROR|DENIED)\]\s*(.*)$")
+_VERIFY_FAIL_LINE_RE = re.compile(r"^\s*\[VERIFY FAILED\]\s*.*$")
+_GENERIC_VERIFY_REASONS = frozenset({
+    "ok",
+    "done",
+    "passed",
+    "verified",
+    "auto-verified from ok=true tool output",
+})
+_MAX_FINAL_OUTPUT_CHARS = 4000
+
+
+def _strip_tool_result_prefixes(raw: str) -> str:
+    """Remove raw ``[tool -> OK|ERROR|DENIED] {...}`` log lines and return clean prose."""
+    clean_lines: List[str] = []
+    for line in str(raw or "").splitlines():
+        if _TOOL_LOG_LINE_RE.match(line):
+            continue
+        if _VERIFY_FAIL_LINE_RE.match(line):
+            continue
+        clean_lines.append(line)
+    return redact_secrets("\n".join(clean_lines).strip())
+
+
+def _parse_tool_log_entries(raw: str) -> List[Tuple[str, str, Optional[Dict[str, Any]]]]:
+    """Parse ``[tool -> STATUS] {json}`` lines for concise tool-only fallback summaries."""
+    entries: List[Tuple[str, str, Optional[Dict[str, Any]]]] = []
+    for line in str(raw or "").splitlines():
+        m = _TOOL_LOG_LINE_RE.match(line)
+        if not m:
+            continue
+        tname, tstatus, tail = m.group(1).strip(), m.group(2).strip(), m.group(3).strip()
+        payload: Optional[Dict[str, Any]] = None
+        if tail.startswith("{") and tail.endswith("}"):
+            try:
+                loaded = json.loads(tail)
+                if isinstance(loaded, dict):
+                    payload = loaded
+            except Exception:
+                payload = None
+        entries.append((tname, tstatus, payload))
+    return entries
+
+
+def _summarize_tool_entry(tname: str, tstatus: str, payload: Optional[Dict[str, Any]]) -> str:
+    """Build a short human-readable summary for a single tool execution."""
+    if tstatus == "DENIED":
+        reason = str((payload or {}).get("reason") or "denied")
+        return f"{tname} was denied ({reason})"
+    if tstatus == "ERROR":
+        err = str((payload or {}).get("error") or (payload or {}).get("stderr") or "error").strip()
+        return f"{tname} failed ({err[:160]})"
+    if not isinstance(payload, dict):
+        return f"ran {tname}"
+    if tname == "write_file" and payload.get("path"):
+        written = payload.get("bytes_written")
+        if isinstance(written, int):
+            return f"wrote {written} bytes to {payload['path']}"
+        return f"wrote file {payload['path']}"
+    if tname == "read_file" and payload.get("path"):
+        return f"read {payload['path']}"
+    if tname == "list_directory" and payload.get("path"):
+        cnt = payload.get("count")
+        if isinstance(cnt, int):
+            return f"listed {cnt} item(s) in {payload['path']}"
+        return f"listed {payload['path']}"
+    if tname == "search_files":
+        cnt = payload.get("count")
+        root = payload.get("root") or ""
+        if isinstance(cnt, int):
+            return f"found {cnt} matching file(s)" + (f" in {root}" if root else "")
+    if tname == "run_shell_command":
+        rc = payload.get("returncode")
+        out = " ".join(str(payload.get("stdout") or "").split())
+        if out:
+            snippet = (out[:200] + "...") if len(out) > 200 else out
+            return f"command exited {rc}: {snippet}"
+        return f"command exited {rc}"
+    if tname == "browser_navigate" and payload.get("url"):
+        return f"navigated to {payload['url']}"
+    if tname == "browser_click" and payload.get("element"):
+        return f"clicked {payload['element']}"
+    if tname == "uia_list_windows" and isinstance(payload.get("count"), int):
+        return f"listed {payload['count']} window(s)"
+    return f"ran {tname}"
+
+
+def _synthesize_tool_fallback(step: Mapping[str, Any], raw_result: str, verify_hint: str = "") -> str:
+    """Synthesize a concise outcome string when the final step has no model prose."""
+    entries = _parse_tool_log_entries(raw_result)
+    written_paths: List[str] = []
+    summaries: List[str] = []
+    for tname, tstatus, payload in entries:
+        summaries.append(_summarize_tool_entry(tname, tstatus, payload))
+        if tname == "write_file" and tstatus == "OK" and isinstance(payload, dict) and payload.get("path"):
+            written_paths.append(str(payload["path"]))
+
+    if summaries:
+        outcome = "Completed: " + "; ".join(summaries[:4])
+        if not outcome.endswith("."):
+            outcome += "."
+        if verify_hint and verify_hint.lower() not in _GENERIC_VERIFY_REASONS and verify_hint not in outcome:
+            outcome += f" {verify_hint}"
+        return redact_secrets(outcome)
+
+    if verify_hint and verify_hint.lower() not in _GENERIC_VERIFY_REASONS:
+        return redact_secrets(verify_hint)
+
+    desc = str(step.get("description") or "").strip()
+    if written_paths:
+        return redact_secrets(f"Completed: wrote {', '.join(written_paths)}.")
+    if desc:
+        return redact_secrets(f"Completed: {desc}.")
+    return "Task completed."
+
+
+def extract_final_output(
+    steps: Sequence[Mapping[str, Any]],
+    *,
+    last_model_text: str = "",
+    last_verify_observed: str = "",
+    last_verify_reason: str = "",
+) -> str:
+    """Extract a clean, human-readable ``final_output`` for a completed task.
+
+    Prefers non-tool prose from the final verified step (or final model text),
+    stripping raw ``[tool -> OK] {...}`` log lines. If the final step was a
+    file write or tool-only step, synthesizes a concise fallback naming the
+    outcome and any written file path. Always redacts secrets.
+    """
+    verified_steps = [
+        s for s in steps
+        if str(s.get("status") or "").strip().lower() in ("verified", "skipped")
+    ]
+    ordered = verified_steps if verified_steps else list(steps)
+
+    # 1) Check the last completed step's own prose (after stripping raw tool lines)
+    if ordered:
+        last_step = ordered[-1]
+        last_raw = str(last_step.get("actual_result") or "")
+        last_clean = _strip_tool_result_prefixes(last_raw)
+        if last_clean:
+            return redact_secrets(last_clean)[:_MAX_FINAL_OUTPUT_CHARS]
+
+        # 2) Check explicit final model text / verifier observed outcome
+        clean_model = _strip_tool_result_prefixes(last_model_text)
+        if clean_model:
+            return redact_secrets(clean_model)[:_MAX_FINAL_OUTPUT_CHARS]
+
+        clean_observed = _strip_tool_result_prefixes(last_verify_observed)
+        if clean_observed and clean_observed.lower() not in _GENERIC_VERIFY_REASONS:
+            return redact_secrets(clean_observed)[:_MAX_FINAL_OUTPUT_CHARS]
+
+        # 3) If the last step was a write_file or tool-only step, synthesize a concise fallback
+        last_entries = _parse_tool_log_entries(last_raw)
+        clean_reason = str(last_verify_reason or "").strip()
+        if last_entries:
+            has_write = any(t == "write_file" and st == "OK" for t, st, _ in last_entries)
+            if has_write:
+                return _synthesize_tool_fallback(last_step, last_raw, clean_reason)[:_MAX_FINAL_OUTPUT_CHARS]
+            # For non-write tool-only steps, prefer an earlier step's prose if present, else synthesize
+            for prev in reversed(ordered[:-1]):
+                prev_clean = _strip_tool_result_prefixes(str(prev.get("actual_result") or ""))
+                if prev_clean:
+                    tool_note = _synthesize_tool_fallback(last_step, last_raw, "")
+                    return redact_secrets(f"{prev_clean}\n\n{tool_note}")[:_MAX_FINAL_OUTPUT_CHARS]
+            return _synthesize_tool_fallback(last_step, last_raw, clean_reason)[:_MAX_FINAL_OUTPUT_CHARS]
+
+    # 4) Fallback to last non-empty clean prose across earlier verified steps
+    for prev in reversed(ordered):
+        prev_clean = _strip_tool_result_prefixes(str(prev.get("actual_result") or ""))
+        if prev_clean:
+            return redact_secrets(prev_clean)[:_MAX_FINAL_OUTPUT_CHARS]
+
+    clean_model = _strip_tool_result_prefixes(last_model_text)
+    if clean_model:
+        return redact_secrets(clean_model)[:_MAX_FINAL_OUTPUT_CHARS]
+
+    clean_observed = _strip_tool_result_prefixes(last_verify_observed)
+    if clean_observed and clean_observed.lower() not in _GENERIC_VERIFY_REASONS:
+        return redact_secrets(clean_observed)[:_MAX_FINAL_OUTPUT_CHARS]
+
+    clean_reason = str(last_verify_reason or "").strip()
+    if clean_reason and clean_reason.lower() not in _GENERIC_VERIFY_REASONS:
+        return redact_secrets(clean_reason)[:_MAX_FINAL_OUTPUT_CHARS]
+
+    if ordered:
+        return redact_secrets(
+            f"Completed {len(ordered)} step(s): {str(ordered[-1].get('description') or '').strip() or 'done'}."
+        )[:_MAX_FINAL_OUTPUT_CHARS]
+    return "Task completed."
+
+
 def _is_ok_tool_result(result: Any) -> bool:
     return isinstance(result, Mapping) and result.get("ok") is True and not result.get("error")
 
@@ -1075,14 +1268,20 @@ class TaskRunner:
         if task is None:
             raise KeyError(f"Task not found: {task_id}")
         if task["status"] == "completed" and self.store.get_next_unverified_step(task_id) is None:
+            if not str(task.get("final_output") or "").strip():
+                backfilled = extract_final_output(task.get("steps") or [])
+                return self.store.update_task(task_id, final_output=backfilled)
             return task
 
         self._get_pause_event(task_id).clear()
         self._get_cancel_event(task_id).clear()
-        self.store.update_task(task_id, status="running", error_summary="")
+        self.store.update_task(task_id, status="running", error_summary="", final_output="")
         goal = task["goal"]
         replans_used = 0
         iterations = 0
+        last_model_text = ""
+        last_verify_observed = ""
+        last_verify_reason = ""
 
         try:
             if not self.store.get_steps(task_id):
@@ -1102,8 +1301,25 @@ class TaskRunner:
 
                 step = self.store.get_next_unverified_step(task_id)
                 if step is None:
-                    self._emit("task_completed", task_id)
-                    return self.store.update_task(task_id, status="completed", error_summary="")
+                    final_out = extract_final_output(
+                        self.store.get_steps(task_id),
+                        last_model_text=last_model_text,
+                        last_verify_observed=last_verify_observed,
+                        last_verify_reason=last_verify_reason,
+                    )
+                    updated = self.store.update_task(
+                        task_id,
+                        status="completed",
+                        error_summary="",
+                        final_output=final_out,
+                    )
+                    self._emit(
+                        "task_completed",
+                        task_id,
+                        status="completed",
+                        final_output=updated.get("final_output", final_out),
+                    )
+                    return updated
 
                 sidx = int(step["step_index"])
                 total_steps = len(self.store.get_steps(task_id))
@@ -1209,6 +1425,10 @@ class TaskRunner:
                     on_tool_checkpoint=_checkpoint_tool_round,
                 )
                 actual_summary = _format_act_outcome(act_res)
+                if act_res.text:
+                    last_model_text = str(act_res.text).strip()
+                else:
+                    last_model_text = ""
                 self.store.record_step_checkpoint(
                     task_id,
                     sidx,
@@ -1253,6 +1473,8 @@ class TaskRunner:
                 # Skip redundant VERIFY LLM turn when ACT already returned ok=True structured evidence
                 if _should_skip_verify_llm(step, act_res):
                     auto_reason = "Auto-verified from ok=True tool output"
+                    last_verify_observed = ""
+                    last_verify_reason = auto_reason
                     self.store.record_step_checkpoint(
                         task_id,
                         sidx,
@@ -1301,6 +1523,8 @@ class TaskRunner:
                 )
 
                 if verdict.verified:
+                    last_verify_observed = str(verdict.observed_outcome or "").strip()
+                    last_verify_reason = str(verdict.reason or "").strip()
                     combined = actual_summary or verdict.observed_outcome or verdict.reason
                     self.store.record_step_checkpoint(
                         task_id,
@@ -1669,6 +1893,7 @@ __all__ = [
     "VerificationOutput",
     "TaskRunner",
     "clear_model_cooldowns",
+    "extract_final_output",
     "start_task",
     "resume_task",
     "pause_task",

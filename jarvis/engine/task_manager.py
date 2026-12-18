@@ -247,16 +247,23 @@ def _normalize_task_event(raw_event: Mapping[str, Any]) -> Dict[str, Any]:
     elif raw_type == "task_completed":
         ev.setdefault("status", "completed")
         ev.setdefault("cancelled", False)
+        ev["final_output"] = redact_secrets(str(ev.get("final_output") or ""))
     elif raw_type == "task_paused":
         ev.setdefault("status", "paused")
         ev.setdefault("cancelled", False)
     elif raw_type == "task_cancelled":
         ev.setdefault("status", "failed")
         ev["cancelled"] = True
+        ev.setdefault("final_output", "")
     elif raw_type in ("task_failed", "missing_tool"):
         if "error" not in ev and "reason" in ev:
             ev["error"] = redact_secrets(str(ev["reason"]))
         elif "error" in ev:
+            ev["error"] = redact_secrets(str(ev["error"]))
+        ev.setdefault("final_output", "")
+    if mapped == "done":
+        ev["final_output"] = redact_secrets(str(ev.get("final_output") or ""))
+        if "error" in ev and ev["error"] is not None:
             ev["error"] = redact_secrets(str(ev["error"]))
     return ev
 
@@ -434,6 +441,20 @@ class TaskManager:
                 if run is not None:
                     run.done_emitted = True
                     run.planning = False
+                opts_snap = dict(self._task_options.get(tid) or {})
+                if opts_snap.get("chat_session_id") and not ev.get("chat_session_id"):
+                    ev["chat_session_id"] = opts_snap["chat_session_id"]
+                if not ev.get("active_model"):
+                    try:
+                        t_row = self.store.get_task(tid, include_steps=False)
+                    except Exception:
+                        t_row = None
+                    if t_row:
+                        ev["active_model"] = str(t_row.get("active_model") or "")
+                        if ev.get("status") == "completed" and not ev.get("final_output"):
+                            ev["final_output"] = redact_secrets(str(t_row.get("final_output") or ""))
+                        elif ev.get("status") == "failed" and not ev.get("error"):
+                            ev["error"] = redact_secrets(str(t_row.get("error_summary") or ""))
             elif ev_type == "planning":
                 if run is not None:
                     run.planning = True
@@ -611,12 +632,26 @@ class TaskManager:
                     if stop_reason == "task_cancelled":
                         self.record_event(
                             tid,
-                            {"type": "task_cancelled", "status": "failed", "cancelled": True, "reason": "Cancelled by user."},
+                            {
+                                "type": "task_cancelled",
+                                "status": "failed",
+                                "cancelled": True,
+                                "reason": "Cancelled by user.",
+                                "error": "Cancelled by user.",
+                                "final_output": "",
+                            },
                         )
                     elif stop_reason == "task_paused" or st == "paused":
                         self.record_event(tid, {"type": "task_paused", "status": "paused"})
                     elif st == "completed":
-                        self.record_event(tid, {"type": "task_completed", "status": "completed"})
+                        self.record_event(
+                            tid,
+                            {
+                                "type": "task_completed",
+                                "status": "completed",
+                                "final_output": str((final_task or {}).get("final_output") or ""),
+                            },
+                        )
                     else:
                         self.record_event(
                             tid,
@@ -625,6 +660,7 @@ class TaskManager:
                                 "status": st,
                                 "cancelled": False,
                                 "error": str((final_task or {}).get("error_summary") or ""),
+                                "final_output": str((final_task or {}).get("final_output") or ""),
                             },
                         )
 
@@ -642,6 +678,7 @@ class TaskManager:
         model: Optional[str] = None,
         no_local_fallback: bool = False,
         task_id: Optional[str] = None,
+        chat_session_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create a SQLite task ledger row and launch execution in a background thread."""
         clean_goal = str(goal or "").strip()
@@ -653,6 +690,7 @@ class TaskManager:
             "enable_uia": bool(enable_uia),
             "model": (str(model).strip() if model else None),
             "no_local_fallback": bool(no_local_fallback),
+            "chat_session_id": (str(chat_session_id).strip() if chat_session_id else None),
         }
         p_chain, _e_chain = self._chain_pair(options["model"])
         created = self.store.create_task(

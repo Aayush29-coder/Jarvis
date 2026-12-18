@@ -2154,6 +2154,8 @@
   var _taskLastSeq = 0;
   var _taskApprovalTimer = null;
   var _taskReconnectTimer = null;
+  var _expandedTaskSteps = {};
+  var _renderedTaskReplyIds = {};
 
   function _clearTaskApprovalTimer() {
     if (_taskApprovalTimer) {
@@ -2343,6 +2345,15 @@
       errEl.classList.toggle('hidden', !errTxt);
     }
 
+    var resBox = qs('activeTaskResultBox');
+    var resText = qs('activeTaskResultText');
+    if (resBox && resText) {
+      var outTxt = String(_selectedTask.final_output || '').trim();
+      var showOut = Boolean(st === 'completed' && outTxt);
+      resText.textContent = outTxt;
+      resBox.classList.toggle('hidden', !showOut);
+    }
+
     var canPause = (st === 'planning' || st === 'running' || st === 'waiting_approval');
     var canResume = (st === 'paused' || st === 'failed' || st === 'pending');
     var canCancel = (st === 'planning' || st === 'running' || st === 'waiting_approval' || st === 'paused' || st === 'pending');
@@ -2362,13 +2373,22 @@
         stepsBox.appendChild(waitDiv);
       } else {
         steps.forEach(function (s) {
+          var sIdx = (s.step_index != null ? s.step_index : 0);
+          var stepKey = String(_selectedTask.task_id || '') + ':' + String(sIdx);
+          var actualOut = String(s.actual_result || '').trim();
+          var hasOutput = Boolean(actualOut);
+          var isOpen = Boolean(hasOutput && _expandedTaskSteps[stepKey]);
+
           var row = document.createElement('div');
-          row.className = 'task-step-row';
+          row.className = 'task-step-row' + (hasOutput ? ' has-output' : '') + (isOpen ? ' open' : '');
           var sst = String(s.status || 'pending').toLowerCase();
+
+          var head = document.createElement('div');
+          head.className = 'task-step-head';
 
           var icon = document.createElement('span');
           icon.className = 'task-step-icon st-' + sst;
-          icon.textContent = sst === 'verified' ? '✓' : (sst === 'failed' ? '!' : (sst === 'running' ? '•' : String((s.step_index != null ? s.step_index : 0) + 1)));
+          icon.textContent = sst === 'verified' ? '✓' : (sst === 'failed' ? '!' : (sst === 'running' ? '•' : String(sIdx + 1)));
 
           var main = document.createElement('div');
           main.className = 'task-step-main';
@@ -2395,8 +2415,44 @@
           }
           main.appendChild(desc);
           main.appendChild(meta);
-          row.appendChild(icon);
-          row.appendChild(main);
+          head.appendChild(icon);
+          head.appendChild(main);
+
+          if (hasOutput) {
+            var chev = document.createElement('span');
+            chev.className = 'task-step-chev';
+            chev.textContent = '▸';
+            chev.setAttribute('aria-hidden', 'true');
+            head.appendChild(chev);
+
+            var outEl = document.createElement('pre');
+            outEl.className = 'task-step-output';
+            outEl.textContent = actualOut;
+            outEl.addEventListener('click', function (ev) { ev.stopPropagation(); });
+
+            row.setAttribute('role', 'button');
+            row.tabIndex = 0;
+            row.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+            var toggleStep = function () {
+              var nextOpen = !row.classList.contains('open');
+              row.classList.toggle('open', nextOpen);
+              row.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+              _expandedTaskSteps[stepKey] = nextOpen;
+            };
+            row.addEventListener('click', toggleStep);
+            row.addEventListener('keydown', function (ev) {
+              if (ev.key === 'Enter' || ev.key === ' ') {
+                ev.preventDefault();
+                toggleStep();
+              }
+            });
+
+            row.appendChild(head);
+            row.appendChild(outEl);
+          } else {
+            row.appendChild(head);
+          }
+
           stepsBox.appendChild(row);
         });
       }
@@ -2424,7 +2480,9 @@
       var item = document.createElement('div');
       item.className = 'task-history-item' + (_selectedTaskId === t.task_id ? ' selected' : '');
       item.addEventListener('click', function () {
-        selectTask(t.task_id, true);
+        var stNow = String(t.display_status || t.status || '').toLowerCase();
+        var shouldStream = Boolean(t.is_active || stNow === 'running' || stNow === 'planning' || stNow === 'waiting_approval');
+        selectTask(t.task_id, shouldStream);
       });
 
       var main = document.createElement('div');
@@ -2546,6 +2604,16 @@
     }
     if (evType === 'done') {
       _pendingTaskApproval = null;
+      if (_selectedTask) {
+        if (payload && payload.status) _selectedTask.status = payload.status;
+        if (payload && typeof payload.final_output === 'string' && payload.final_output.trim()) {
+          _selectedTask.final_output = payload.final_output;
+        }
+        if (payload && typeof payload.error === 'string' && payload.error.trim()) {
+          _selectedTask.error_summary = payload.error;
+        }
+        _renderActiveTask();
+      }
       refreshTaskDetail(taskId);
       loadTasksList();
     }
@@ -4035,8 +4103,20 @@
             handleApprovalResolved(msg);
           } else if (msg.type === 'cloud_reply' && msg.text) {
             var badgeLbl = msg.model_label || formatModelBadge(msg.model_used);
+            if (msg.source === 'task_engine' && msg.task_id) {
+              var dedupKey = String(msg.task_id) + ':' + (msg.is_error ? 'err' : 'ok');
+              if (_renderedTaskReplyIds[dedupKey]) return;
+              _renderedTaskReplyIds[dedupKey] = true;
+              if (msg.session_id && activeChatSessionId && String(msg.session_id) !== String(activeChatSessionId)) {
+                loadChatSessions({ autoSelectLatest: false });
+                return;
+              }
+              addLogLine('TaskEngine', msg.text);
+              finalizeAssistantTurn('TaskEngine', msg.text, Boolean(msg.is_error), '', badgeLbl || 'TaskEngine');
+              return;
+            }
             addLogLine('Jarvis', (badgeLbl ? '[' + badgeLbl + '] ' : '') + msg.text);
-            finalizeAssistantTurn('Jarvis', msg.text, false, '', badgeLbl);
+            finalizeAssistantTurn('Jarvis', msg.text, Boolean(msg.is_error), '', badgeLbl);
           } else if (msg.type === 'local_reply' && msg.text) {
             finalizeAssistantTurn('Local · Qwen', msg.text, false, '', 'Local · Qwen');
           } else if (msg.type === 'gesture_mode_changed' && msg.mode) {
@@ -4341,6 +4421,11 @@
     onClick(qs('taskPauseBtn'), pauseSelectedTask);
     onClick(qs('taskResumeBtn'), function () { resumeTaskById(_selectedTaskId); });
     onClick(qs('taskCancelBtn'), cancelSelectedTask);
+    onClick(qs('taskCopyResultBtn'), function () {
+      if (_selectedTask && _selectedTask.final_output) {
+        copyToClipboard(String(_selectedTask.final_output), qs('taskCopyResultBtn'));
+      }
+    });
     onClick(qs('chatTaskPauseBtn'), pauseSelectedTask);
     onClick(qs('chatTaskResumeBtn'), function () { resumeTaskById(_selectedTaskId); });
     onClick(qs('chatTaskCancelBtn'), cancelSelectedTask);

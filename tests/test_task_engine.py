@@ -1488,3 +1488,99 @@ def test_transient_cooldown_skips_timed_out_and_503_models_with_expiry_and_fallb
     clear_model_cooldowns()
     assert not runner._is_model_on_cooldown("gemini-4-hydrogen")
 
+
+def test_checkpoint_store_migrates_legacy_db_adding_final_output(isolated_data_dir: Path) -> None:
+    import sqlite3
+
+    legacy_db = isolated_data_dir / "legacy_tasks.db"
+    conn = sqlite3.connect(str(legacy_db))
+    conn.execute(
+        """
+        CREATE TABLE tasks (
+            task_id TEXT PRIMARY KEY,
+            goal TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'running', 'paused', 'completed', 'failed')),
+            active_model TEXT NOT NULL DEFAULT '',
+            last_interaction_id TEXT DEFAULT NULL,
+            plan_json TEXT NOT NULL DEFAULT '[]',
+            current_step_index INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            error_summary TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO tasks (
+            task_id, goal, status, active_model, last_interaction_id,
+            plan_json, current_step_index, created_at, updated_at, error_summary
+        ) VALUES ('legacy_1', 'Old goal', 'completed', 'gemini-4-hydrogen', NULL, '[]', 0, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', '')
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = CheckpointStore(legacy_db)
+    try:
+        migrated = store.get_task("legacy_1")
+        assert migrated is not None
+        assert migrated["final_output"] == ""
+
+        fake_key = "sk-" + ("A" * 24)
+        updated = store.update_task("legacy_1", final_output=f"Report ready (key={fake_key})")
+        assert fake_key not in updated["final_output"]
+        assert "Report ready" in updated["final_output"]
+
+        # Re-initializing schema on an already-migrated DB is idempotent
+        store2 = CheckpointStore(legacy_db)
+        try:
+            again = store2.get_task("legacy_1")
+            assert again is not None
+            assert "Report ready" in again["final_output"]
+        finally:
+            store2.close()
+    finally:
+        store.close()
+
+
+def test_extract_final_output_strips_tool_json_and_synthesizes_write_fallback() -> None:
+    from jarvis.engine.task_runner import extract_final_output
+
+    # 1) Prefers clean prose and strips raw [tool -> OK] {...} lines
+    steps_with_prose = [
+        {
+            "step_index": 0,
+            "status": "verified",
+            "description": "Summarize files",
+            "actual_result": '[list_directory -> OK] {"ok": true, "count": 2}\nFound 2 Markdown notes in workspace.',
+        }
+    ]
+    out_prose = extract_final_output(steps_with_prose)
+    assert out_prose == "Found 2 Markdown notes in workspace."
+    assert "[list_directory -> OK]" not in out_prose
+
+    # 2) Tool-only write_file step synthesizes concise fallback with path and bytes
+    steps_write_only = [
+        {
+            "step_index": 0,
+            "status": "verified",
+            "description": "Write summary",
+            "actual_result": '[write_file -> OK] {"ok": true, "path": "report.md", "bytes_written": 128}',
+        }
+    ]
+    out_write = extract_final_output(steps_write_only)
+    assert "report.md" in out_write
+    assert "128" in out_write
+    assert "[write_file -> OK]" not in out_write
+    assert "{" not in out_write
+
+    # 3) Secret redaction applied cleanly
+    fake_tok = "sk-" + ("Z" * 24)
+    out_redacted = extract_final_output(
+        [{"step_index": 0, "status": "verified", "description": "Done", "actual_result": f"Token was {fake_tok}"}]
+    )
+    assert fake_tok not in out_redacted
+
+

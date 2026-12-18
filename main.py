@@ -2192,6 +2192,7 @@ class JarvisCore:
                             enable_uia=bool(task_intent["enable_uia"]),
                             model=task_intent["model"],
                             no_local_fallback=bool(task_intent["no_local_fallback"]),
+                            chat_session_id=(payload.get("session_id") or self.get_active_chat_id()),
                         )
                         self.log_and_broadcast(
                             "TaskEngine",

@@ -264,14 +264,25 @@ def test_confirm_tool_approve_and_deny_with_sse_stream(isolated_data_dir: Path, 
         final_detail = auth.get(f"/api/tasks/{tid}").json()
         assert final_detail["task"]["status"] == "completed"
         assert final_detail["approval"] is None
+        assert final_detail["task"]["final_output"] == "step finished"
+        assert "[write_file -> OK]" not in final_detail["task"]["final_output"]
 
-        # SSE replay includes expected lifecycle events and closes cleanly on done
+        listed = auth.get("/api/tasks").json()["tasks"]
+        matching = [t for t in listed if t["task_id"] == tid]
+        assert len(matching) == 1
+        assert matching[0]["final_output"] == "step finished"
+
+        # SSE replay includes expected lifecycle events and done carries final_output
         r_sse = auth.get(f"/api/tasks/{tid}/events")
         assert r_sse.status_code == 200
         assert "text/event-stream" in r_sse.headers["content-type"]
-        ev_names = [e["event"] for e in _parse_sse_events(r_sse.text)]
+        parsed_sse = _parse_sse_events(r_sse.text)
+        ev_names = [e["event"] for e in parsed_sse]
         for expected in ("snapshot", "planning", "plan", "act", "approval_required", "approval_resolved", "tool", "verify", "done"):
             assert expected in ev_names, f"Missing SSE event '{expected}' in {ev_names}"
+        done_ev = next(e["data"] for e in parsed_sse if e["event"] == "done")
+        assert done_ev["final_output"] == "step finished"
+        assert "[write_file -> OK]" not in done_ev["final_output"]
     finally:
         mgr.shutdown()
 
@@ -692,3 +703,132 @@ def test_hud_task_panel_and_approval_controls_present() -> None:
     assert "confirm_high_risk" in app_js
     assert "waiting_approval" in app_css
     assert ".task-high-risk-confirm" in app_css
+    assert 'id="activeTaskResultBox"' in hud_html
+    assert 'id="taskCopyResultBtn"' in hud_html
+    assert 'id="activeTaskResultText"' in hud_html
+    assert "final_output" in app_js
+    assert "task-step-output" in app_js
+    assert "task-step-output" in app_css
+
+
+def test_completed_task_final_output_in_rest_sse_ws_and_chat(isolated_data_dir: Path, tmp_path: Path) -> None:
+    from jarvis.memory.memory import get_chat_session_messages
+
+    out_file = tmp_path / "summary.txt"
+
+    def _tool_only_factory(**kwargs: Any) -> TaskRunner:
+        state = {"wrote": False}
+
+        def handler(req: Dict[str, Any], idx: int) -> Any:
+            sys_inst = str(req.get("system_instruction") or "")
+            if req.get("response_format") and "planner" in sys_inst.lower():
+                return _make_interaction(
+                    f"fo_p_{idx}",
+                    output_text=PlanOutput(
+                        steps=[
+                            PlanStep(
+                                description="Write summary file",
+                                phase="act",
+                                tool_name="write_file",
+                                tool_args={"path": str(out_file), "content": "hello output"},
+                                expected_postcondition="summary.txt exists",
+                            )
+                        ]
+                    ).model_dump_json(),
+                )
+            if req.get("response_format") and "verifier" in sys_inst.lower():
+                return _make_interaction(
+                    f"fo_v_{idx}",
+                    output_text=VerificationOutput(
+                        verified=True,
+                        reason="Confirmed file written.",
+                        observed_outcome="summary.txt written with 12 bytes",
+                    ).model_dump_json(),
+                )
+            if not state["wrote"]:
+                state["wrote"] = True
+                return _make_interaction(
+                    f"fo_a_{idx}",
+                    function_calls=[(f"fo_c_{idx}", "write_file", {"path": str(out_file), "content": "hello output"})],
+                )
+            # Tool-only step with no trailing prose -> triggers clean fallback synthesis
+            return _make_interaction(f"fo_end_{idx}", output_text="")
+
+        fake_client, _ = _make_fake_client(handler)
+
+        def _write(path: str, content: str) -> Dict[str, Any]:
+            p = Path(path)
+            p.write_text(content, encoding="utf-8")
+            return {"ok": True, "path": str(p), "bytes_written": len(content)}
+
+        return TaskRunner(
+            interactions_client=InteractionsClient(client=fake_client, permission_broker=kwargs["permission_broker"]),
+            store=kwargs["store"],
+            tool_map={"write_file": _write},
+            permission_broker=kwargs["permission_broker"],
+            enable_local_fallback=False,
+            on_event=kwargs["on_event"],
+        )
+
+    j = JarvisCore(config_path=isolated_data_dir / "nonexistent_config.json")
+    j.load_modules()
+    store = CheckpointStore(isolated_data_dir / "jarvis_memory.db")
+    j.task_manager = TaskManager(store=store, runner_factory=_tool_only_factory, approval_timeout_s=5.0)
+    app = create_app(j)
+    auth = TestClient(app, headers={"X-Jarvis-Session-Token": j.hud_session_token})
+    try:
+        with auth.websocket_connect("/ws/telemetry") as ws:
+            ws.send_text(json.dumps({"type": "auth", "token": j.hud_session_token}))
+            _ = json.loads(ws.receive_text())  # logs_init
+
+            r_cmd = auth.post("/api/hud/command", json={"text": "/task write summary.txt"})
+            assert r_cmd.status_code == 200
+            cmd_body = r_cmd.json()
+            assert cmd_body["source"] == "task_engine"
+            tid = cmd_body["task_id"]
+            sid = cmd_body["session_id"]
+
+            assert _wait_until(lambda: j.task_manager.broker.get_pending_approval(tid) is not None)
+            appr = auth.get(f"/api/tasks/{tid}").json()["approval"]
+            assert auth.post(
+                f"/api/tasks/{tid}/approvals/{appr['approval_id']}",
+                json={"decision": "approve", "confirm_high_risk": False},
+            ).status_code == 200
+
+            assert j.task_manager.wait_for_task(tid, timeout=5.0)
+
+            ws_msgs: List[Dict[str, Any]] = []
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                msg = json.loads(ws.receive_text())
+                ws_msgs.append(msg)
+                if msg.get("type") == "cloud_reply" and msg.get("source") == "task_engine":
+                    break
+
+            detail = auth.get(f"/api/tasks/{tid}").json()["task"]
+            assert detail["status"] == "completed"
+            final_out = detail["final_output"]
+            assert final_out
+            assert "[write_file -> OK]" not in final_out
+            assert str(out_file) in final_out or "summary.txt" in final_out
+
+            # Verify done SSE event includes final_output
+            sse_evs = _parse_sse_events(auth.get(f"/api/tasks/{tid}/events").text)
+            done_ev = next(e["data"] for e in sse_evs if e["event"] == "done")
+            assert done_ev["final_output"] == final_out
+
+            # Verify WS broadcast delivered both task_event(done) and chat cloud_reply
+            cloud_replies = [m for m in ws_msgs if m.get("type") == "cloud_reply" and m.get("source") == "task_engine"]
+            assert len(cloud_replies) == 1
+            assert cloud_replies[0]["text"] == final_out
+            assert cloud_replies[0]["task_id"] == tid
+            assert cloud_replies[0]["session_id"] == sid
+
+            # Verify chat transcript persisted final_output in SQLite
+            chat = get_chat_session_messages(sid)
+            assert chat is not None
+            assistant_texts = [m["content"] for m in chat["messages"] if m["role"] == "assistant"]
+            assert final_out in assistant_texts
+    finally:
+        j.task_manager.shutdown()
+

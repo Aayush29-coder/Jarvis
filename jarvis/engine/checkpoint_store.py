@@ -107,10 +107,20 @@ class CheckpointStore:
                 current_step_index INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                error_summary TEXT NOT NULL DEFAULT ''
+                error_summary TEXT NOT NULL DEFAULT '',
+                final_output TEXT NOT NULL DEFAULT ''
             )
             """
         )
+        # Idempotent migration for existing SQLite databases created before final_output existed.
+        existing_task_cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(tasks)").fetchall()
+        }
+        if "final_output" not in existing_task_cols:
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN final_output TEXT NOT NULL DEFAULT ''"
+            )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS task_steps (
@@ -174,6 +184,7 @@ class CheckpointStore:
             "created_at": str(row["created_at"]),
             "updated_at": str(row["updated_at"]),
             "error_summary": str(row["error_summary"] or ""),
+            "final_output": str(row["final_output"] or "") if "final_output" in row.keys() else "",
         }
         if steps is not None:
             data["steps"] = steps
@@ -228,8 +239,8 @@ class CheckpointStore:
             """
             INSERT INTO tasks (
                 task_id, goal, status, active_model, last_interaction_id,
-                plan_json, current_step_index, created_at, updated_at, error_summary
-            ) VALUES (?, ?, ?, ?, NULL, '[]', 0, ?, ?, '')
+                plan_json, current_step_index, created_at, updated_at, error_summary, final_output
+            ) VALUES (?, ?, ?, ?, NULL, '[]', 0, ?, ?, '', '')
             """,
             (tid, clean_goal, status, str(active_model or ""), now, now),
         )
@@ -276,6 +287,7 @@ class CheckpointStore:
         plan: Optional[Sequence[Dict[str, Any]]] = None,
         current_step_index: Optional[int] = None,
         error_summary: Optional[str] = None,
+        final_output: Optional[str] = None,
     ) -> Dict[str, Any]:
         updates: List[str] = ["updated_at = ?"]
         params: List[Any] = [_utc_now_iso()]
@@ -300,6 +312,9 @@ class CheckpointStore:
         if error_summary is not None:
             updates.append("error_summary = ?")
             params.append(redact_secrets(str(error_summary)))
+        if final_output is not None:
+            updates.append("final_output = ?")
+            params.append(redact_secrets(str(final_output)))
 
         params.append(str(task_id))
         conn = self._get_conn()

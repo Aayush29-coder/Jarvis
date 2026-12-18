@@ -632,6 +632,13 @@
 
                     <div id="activeTaskGoal" class="task-active-goal"></div>
                     <div id="activeTaskError" class="task-error-banner hidden"></div>
+                    <div id="activeTaskResultBox" class="task-result-box hidden" role="region" aria-label="Task result">
+                      <div class="task-result-head">
+                        <span class="task-result-label">Result / Output</span>
+                        <button id="taskCopyResultBtn" class="btn-secondary btn-xs" type="button">Copy</button>
+                      </div>
+                      <pre id="activeTaskResultText" class="task-result-text"></pre>
+                    </div>
 
                     <!-- Interactive Task Approval Card -->
                     <div id="taskApprovalCard" class="approval-card tier-confirm task-approval-card hidden" role="alertdialog"
