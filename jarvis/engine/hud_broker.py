@@ -28,12 +28,16 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from jarvis.security.permission_broker import (
     AUTO_ALLOW,
+    CONFIRM,
+    DEFAULT_AUTONOMY_MODE,
     HIGH_RISK,
     ApprovalDecision,
     PermissionBroker,
     classify_tool,
+    evaluate_effective_tier,
     extract_target,
     format_confirmation_prompt,
+    normalize_autonomy_mode,
 )
 from jarvis.security.secrets_manager import redact_secrets
 
@@ -72,13 +76,18 @@ class _PendingHudApproval:
     prompt: str
     created_at: str
     timeout_sec: float
+    escalated_reason: str = ""
+    autonomy_mode: str = ""
+    allow_similar_available: bool = False
     done_event: threading.Event = field(default_factory=threading.Event)
     approved: bool = False
     reason: str = "hud_timeout"
     source: str = "timeout"
     resolved: bool = False
+    allow_similar_granted: bool = False
 
     def to_public_dict(self) -> Dict[str, Any]:
+        is_high = self.tier == HIGH_RISK
         return {
             "approval_id": self.approval_id,
             "task_id": self.task_id,
@@ -89,6 +98,15 @@ class _PendingHudApproval:
             "prompt": self.prompt,
             "created_at": self.created_at,
             "timeout_sec": round(float(self.timeout_sec), 2),
+            "voice_hint": (
+                "Manual HUD approval required"
+                if is_high
+                else "Voice: say 'approve' or 'deny'"
+            ),
+            "voice_approvable": not is_high,
+            "escalated_reason": self.escalated_reason,
+            "autonomy_mode": self.autonomy_mode,
+            "allow_similar_available": (not is_high) and bool(self.allow_similar_available),
         }
 
 
@@ -99,6 +117,8 @@ class HudPermissionBroker(PermissionBroker):
         self,
         *,
         default_timeout: float = DEFAULT_HUD_APPROVAL_TIMEOUT_S,
+        default_autonomy_mode: Optional[str] = None,
+        notifier: Optional[Any] = None,
         event_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
         is_task_stopped_fn: Optional[Callable[[str], Optional[str]]] = None,
         audit_log_path: Optional[Path] = None,
@@ -109,11 +129,78 @@ class HudPermissionBroker(PermissionBroker):
             hud_connected_fn=lambda: True,
             voice_active_fn=lambda: False,
         )
+        self._explicit_default_mode: Optional[str] = (
+            normalize_autonomy_mode(default_autonomy_mode, strict_validation=True)
+            if default_autonomy_mode is not None
+            else None
+        )
+        self._notifier = notifier
         self._event_cb = event_cb
         self._is_task_stopped_fn = is_task_stopped_fn
         self._hud_lock = threading.Lock()
         self._pending_by_id: Dict[str, _PendingHudApproval] = {}
         self._pending_ids_by_task: Dict[str, List[str]] = {}
+        self._task_autonomy_modes: Dict[str, str] = {}
+        self._allowed_similar_by_task: Dict[str, set[str]] = {}
+
+    def set_default_autonomy_mode(self, mode: Optional[str]) -> str:
+        """Update the broker's fallback autonomy mode (None resets to settings_store)."""
+        if mode is None:
+            with self._hud_lock:
+                self._explicit_default_mode = None
+            return self.get_default_autonomy_mode()
+        norm = normalize_autonomy_mode(mode, strict_validation=True)
+        with self._hud_lock:
+            self._explicit_default_mode = norm
+        return norm
+
+    def get_default_autonomy_mode(self) -> str:
+        with self._hud_lock:
+            explicit = self._explicit_default_mode
+        if explicit is not None:
+            return explicit
+        try:
+            from jarvis.core.settings_store import load_settings
+
+            return normalize_autonomy_mode(load_settings().get("autonomy_mode"), default=DEFAULT_AUTONOMY_MODE)
+        except Exception:
+            return DEFAULT_AUTONOMY_MODE
+
+    def set_task_autonomy_mode(self, task_id: str, mode: Optional[str]) -> str:
+        """Pin a per-task autonomy mode override for ``task_id``."""
+        tid = str(task_id or "").strip()
+        if mode is None or not str(mode).strip():
+            with self._hud_lock:
+                self._task_autonomy_modes.pop(tid, None)
+            return self.get_default_autonomy_mode()
+        norm = normalize_autonomy_mode(mode, strict_validation=True)
+        if tid:
+            with self._hud_lock:
+                self._task_autonomy_modes[tid] = norm
+        return norm
+
+    def get_task_autonomy_mode(self, task_id: str) -> str:
+        tid = str(task_id or "").strip()
+        if tid:
+            with self._hud_lock:
+                pinned = self._task_autonomy_modes.get(tid)
+            if pinned is not None:
+                return pinned
+        return self.get_default_autonomy_mode()
+
+    def get_allowed_similar_tools(self, task_id: str) -> Tuple[str, ...]:
+        tid = str(task_id or "").strip()
+        with self._hud_lock:
+            return tuple(sorted(self._allowed_similar_by_task.get(tid) or ()))
+
+    def clear_task_state(self, task_id: str) -> None:
+        """Remove per-task autonomy overrides and allow-similar grants after terminal completion."""
+        tid = str(task_id or "").strip()
+        if not tid:
+            return
+        with self._hud_lock:
+            self._task_autonomy_modes.pop(tid, None)
+            self._allowed_similar_by_task.pop(tid, None)
 
     def set_event_callback(self, event_cb: Optional[Callable[[Dict[str, Any]], None]]) -> None:
         """Install or replace the callback invoked on approval lifecycle events."""
@@ -179,6 +266,14 @@ class HudPermissionBroker(PermissionBroker):
             pending = next(iter(self._pending_by_id.values()), None)
             return pending.approval_id if pending is not None else None
 
+    def get_first_pending_approval(self) -> Optional[Dict[str, Any]]:
+        """Return the earliest unresolved pending approval dict across all tasks, or None."""
+        with self._hud_lock:
+            for pending in self._pending_by_id.values():
+                if not pending.resolved:
+                    return pending.to_public_dict()
+        return None
+
     def _finalize_hud_pending(
         self,
         approval_id: str,
@@ -231,6 +326,7 @@ class HudPermissionBroker(PermissionBroker):
                 "decision": "approve" if pending.approved else "deny",
                 "reason": pending.reason,
                 "source": pending.source,
+                "allow_similar_for_task": pending.allow_similar_granted,
             }
         )
         return pending
@@ -242,16 +338,17 @@ class HudPermissionBroker(PermissionBroker):
         decision: str,
         *,
         confirm_high_risk: bool = False,
+        allow_similar_for_task: bool = False,
         source: str = "hud",
         reason: str = "",
     ) -> Optional[Dict[str, Any]]:
-        """Resolve a task approval from REST/HUD input.
+        """Resolve a task approval from REST/HUD/voice/toast input.
 
         Returns the resolved payload dict, or ``None`` if no matching pending
         approval exists for ``(task_id, approval_id)``.
         Raises ``ValueError`` for invalid decision values and
         ``HighRiskConfirmationError`` if approving a ``HIGH_RISK`` tool without
-        ``confirm_high_risk=True`` (leaving the approval safely pending).
+        ``confirm_high_risk=True`` or via ``source="voice"`` (leaving it pending).
         """
         tid = str(task_id or "").strip()
         aid = str(approval_id or "").strip()
@@ -261,14 +358,26 @@ class HudPermissionBroker(PermissionBroker):
         if not tid or not aid:
             return None
 
+        norm_source = str(source or "hud").strip().lower()
+        granted_similar = False
         with self._hud_lock:
             pending = self._pending_by_id.get(aid)
             if pending is None or pending.resolved or pending.task_id != tid:
                 return None
-            if norm_decision == "approve" and pending.tier == HIGH_RISK and not bool(confirm_high_risk):
-                raise HighRiskConfirmationError(
-                    f"HIGH_RISK tool '{pending.tool}' requires confirm_high_risk=True to approve."
-                )
+            if norm_decision == "approve" and pending.tier == HIGH_RISK:
+                if norm_source == "voice":
+                    raise HighRiskConfirmationError(
+                        f"HIGH_RISK tool '{pending.tool}' cannot be approved by voice. "
+                        "Manual HUD approval is required."
+                    )
+                if not bool(confirm_high_risk):
+                    raise HighRiskConfirmationError(
+                        f"HIGH_RISK tool '{pending.tool}' requires confirm_high_risk=True to approve."
+                    )
+            if norm_decision == "approve" and pending.tier == CONFIRM and bool(allow_similar_for_task):
+                self._allowed_similar_by_task.setdefault(tid, set()).add(pending.tool)
+                pending.allow_similar_granted = True
+                granted_similar = True
 
         approved = norm_decision == "approve"
         eff_reason = reason or ("user_approved" if approved else "user_denied")
@@ -287,6 +396,7 @@ class HudPermissionBroker(PermissionBroker):
             "decision": "approve" if done.approved else "deny",
             "reason": done.reason,
             "source": done.source,
+            "allow_similar_for_task": granted_similar,
         }
 
     def resolve_approval(
@@ -358,21 +468,45 @@ class HudPermissionBroker(PermissionBroker):
         """Block ONLY the background worker thread awaiting explicit HUD approval."""
         name = str(tool_name or "").strip()
         arg_map = dict(args) if isinstance(args, dict) else {}
-        tier = classify_tool(name, arg_map)
+        base_tier = classify_tool(name, arg_map)
         target = extract_target(name, arg_map)
         question = format_confirmation_prompt(name, arg_map)
         eff_task_id = self._effective_task_id(task_id) or ""
+        eff_mode = self.get_task_autonomy_mode(eff_task_id)
+        with self._hud_lock:
+            similar_tools = frozenset(self._allowed_similar_by_task.get(eff_task_id) or ())
+        tier, eff_reason = evaluate_effective_tier(
+            name,
+            arg_map,
+            autonomy_mode=eff_mode,
+            allowed_similar_tools=similar_tools,
+        )
 
         if tier == AUTO_ALLOW:
+            req_id = ""
+            src = "auto"
+            if base_tier != AUTO_ALLOW:
+                req_id = f"auto_{secrets.token_urlsafe(8)}"
+                src = eff_reason
+                self._write_audit_entry(
+                    tool_name=name,
+                    tier=base_tier,
+                    target=target,
+                    approved=True,
+                    reason=eff_reason,
+                    request_id=req_id,
+                    source=src,
+                    task_id=eff_task_id,
+                )
             return ApprovalDecision(
                 approved=True,
-                tier=tier,
+                tier=base_tier,
                 tool_name=name,
                 target=target,
                 question=question,
-                request_id="",
-                reason="auto_allow",
-                source="auto",
+                request_id=req_id,
+                reason=eff_reason,
+                source=src,
             )
 
         approval_id = f"apr_{secrets.token_urlsafe(12)}"
@@ -400,6 +534,7 @@ class HudPermissionBroker(PermissionBroker):
             )
 
         tout = self.default_timeout if timeout is None else max(0.05, float(timeout))
+        escalated_reason = eff_reason if eff_reason.startswith("sensitive_escalated:") else ""
         pending = _PendingHudApproval(
             approval_id=approval_id,
             task_id=eff_task_id,
@@ -410,6 +545,9 @@ class HudPermissionBroker(PermissionBroker):
             prompt=question,
             created_at=_utc_now_iso(),
             timeout_sec=tout,
+            escalated_reason=escalated_reason,
+            autonomy_mode=eff_mode,
+            allow_similar_available=(tier == CONFIRM),
         )
 
         with self._hud_lock:
@@ -431,7 +569,22 @@ class HudPermissionBroker(PermissionBroker):
                 source="system",
             )
 
-        self._emit_event({"type": "approval_required", **pending.to_public_dict()})
+        pub = pending.to_public_dict()
+        self._emit_event({"type": "approval_required", **pub})
+        if self._notifier is not None:
+            try:
+                self._notifier.notify_approval_required(
+                    pub,
+                    on_decision=lambda tid, aid, dec: self.resolve_task_approval(
+                        tid,
+                        aid,
+                        dec,
+                        confirm_high_risk=False,
+                        source="toast",
+                    ),
+                )
+            except Exception:
+                pass
 
         completed = pending.done_event.wait(timeout=tout)
         if not completed:

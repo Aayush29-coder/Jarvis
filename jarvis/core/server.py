@@ -2,6 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import hmac
 import json
+import os
 import secrets
 import sqlite3
 from typing import Any, Dict, Optional
@@ -502,13 +503,18 @@ def create_app(jarvis) -> FastAPI:
         task_intent = parse_task_command(txt)
         if task_intent is not None:
             if not task_intent["goal"]:
-                return {"status": "ignored", "error": "Usage: /task [--browser] [--uia] [--model <id>] <goal>"}
+                return {"status": "ignored", "error": "Usage: /task [--browser] [--uia] [--vision] [--mode strict|balanced|autonomous] [--model <id>] <goal>"}
             mgr = _get_task_manager()
             started = await asyncio.to_thread(
                 mgr.start_task,
                 task_intent["goal"],
                 enable_browser=bool(task_intent["enable_browser"]),
                 enable_uia=bool(task_intent["enable_uia"]),
+                enable_vision=bool(task_intent.get("enable_vision", False)),
+                autonomy_mode=task_intent.get("autonomy_mode"),
+                api_tier=task_intent.get("api_tier"),
+                service_tier=task_intent.get("service_tier"),
+                deep=bool(task_intent.get("deep", False)),
                 model=task_intent["model"],
                 no_local_fallback=bool(task_intent["no_local_fallback"]),
                 chat_session_id=sid,
@@ -520,6 +526,8 @@ def create_app(jarvis) -> FastAPI:
                 "display_status": started["display_status"],
                 "enable_browser": bool(task_intent["enable_browser"]),
                 "enable_uia": bool(task_intent["enable_uia"]),
+                "enable_vision": bool(task_intent.get("enable_vision", False)),
+                "autonomy_mode": started["task"].get("autonomy_mode"),
                 "text": txt,
                 "session_id": sid,
             }
@@ -704,7 +712,7 @@ def create_app(jarvis) -> FastAPI:
             if not task_intent["goal"]:
                 return {
                     "ok": False,
-                    "error": "Usage: /task [--browser] [--uia] [--model <id>] <goal>",
+                    "error": "Usage: /task [--browser] [--uia] [--vision] [--mode strict|balanced|autonomous] [--model <id>] <goal>",
                 }
             mgr = _get_task_manager()
             sess = await asyncio.to_thread(ensure_chat_session, req_sid, mode=mode, first_user_text=txt)
@@ -714,6 +722,11 @@ def create_app(jarvis) -> FastAPI:
                 task_intent["goal"],
                 enable_browser=bool(task_intent["enable_browser"]),
                 enable_uia=bool(task_intent["enable_uia"]),
+                enable_vision=bool(task_intent.get("enable_vision", False)),
+                autonomy_mode=task_intent.get("autonomy_mode"),
+                api_tier=task_intent.get("api_tier"),
+                service_tier=task_intent.get("service_tier"),
+                deep=bool(task_intent.get("deep", False)),
                 model=task_intent["model"],
                 no_local_fallback=bool(task_intent["no_local_fallback"]),
                 chat_session_id=sid,
@@ -743,6 +756,8 @@ def create_app(jarvis) -> FastAPI:
                 "display_status": started["display_status"],
                 "enable_browser": bool(task_intent["enable_browser"]),
                 "enable_uia": bool(task_intent["enable_uia"]),
+                "enable_vision": bool(task_intent.get("enable_vision", False)),
+                "autonomy_mode": started["task"].get("autonomy_mode"),
                 "task": started["task"],
             }
         if hasattr(jarvis, "_try_tier0_procedure"):
@@ -1111,12 +1126,23 @@ def create_app(jarvis) -> FastAPI:
                 "theme_mode",
                 "accent_color",
                 "pill_position",
+                "autonomy_mode",
+                "notifications_enabled",
+                "api_tier",
+                "browser_profile_mode",
                 "enabled_plugins",
             ):
                 if k in payload:
                     patch[k] = payload[k]
 
             saved = save_settings(patch)
+            if saved.get("browser_profile_mode") != prev.get("browser_profile_mode"):
+                mgr_bp = getattr(jarvis, "task_manager", None)
+                if mgr_bp is not None and callable(getattr(mgr_bp, "close_warm_browser", None)):
+                    try:
+                        await asyncio.to_thread(mgr_bp.close_warm_browser)
+                    except Exception:
+                        pass
             restart_required = (
                 saved.get("enabled_plugins") != prev.get("enabled_plugins")
                 or saved.get("doc_search_root") != prev.get("doc_search_root")
@@ -1521,22 +1547,197 @@ def create_app(jarvis) -> FastAPI:
             subprocess.Popen(["explorer", str(ext_dir)], creationflags=0x08000000)
         return {"ok": True, "path": str(ext_dir)}
 
+    class AutonomySettingsPayload(BaseModel):
+        autonomy_mode: Optional[str] = None
+        notifications_enabled: Optional[bool] = None
+
+    @app.get("/api/settings/autonomy", dependencies=[Depends(verify_hud_session)])
+    async def api_get_autonomy_settings():
+        from jarvis.core.settings_store import load_settings
+        from jarvis.security.permission_broker import AUTONOMY_MODES, DEFAULT_AUTONOMY_MODE, normalize_autonomy_mode
+
+        settings = load_settings()
+        return {
+            "ok": True,
+            "autonomy_mode": normalize_autonomy_mode(settings.get("autonomy_mode"), default=DEFAULT_AUTONOMY_MODE),
+            "notifications_enabled": bool(settings.get("notifications_enabled", True)),
+            "modes": list(AUTONOMY_MODES),
+        }
+
+    @app.put("/api/settings/autonomy", dependencies=[Depends(verify_hud_session)])
+    async def api_update_autonomy_settings(payload: AutonomySettingsPayload):
+        from jarvis.core.settings_store import load_settings, save_settings
+        from jarvis.security.permission_broker import AUTONOMY_MODES, DEFAULT_AUTONOMY_MODE, normalize_autonomy_mode
+
+        patch: Dict[str, Any] = {}
+        if payload.autonomy_mode is not None:
+            try:
+                patch["autonomy_mode"] = normalize_autonomy_mode(
+                    payload.autonomy_mode,
+                    strict_validation=True,
+                )
+            except ValueError as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        if payload.notifications_enabled is not None:
+            patch["notifications_enabled"] = bool(payload.notifications_enabled)
+
+        saved = save_settings(patch) if patch else load_settings()
+        if isinstance(getattr(jarvis, "settings", None), dict):
+            jarvis.settings.update(saved)
+
+        eff_mode = normalize_autonomy_mode(saved.get("autonomy_mode"), default=DEFAULT_AUTONOMY_MODE)
+        mgr = getattr(jarvis, "task_manager", None)
+        if mgr is not None and getattr(mgr, "broker", None) is not None:
+            try:
+                mgr.broker.set_default_autonomy_mode(eff_mode)
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "autonomy_mode": eff_mode,
+            "notifications_enabled": bool(saved.get("notifications_enabled", True)),
+            "modes": list(AUTONOMY_MODES),
+        }
+
+    class ApiTierSettingsPayload(BaseModel):
+        api_tier: str
+
+    @app.get("/api/settings/api-tier", dependencies=[Depends(verify_hud_session)])
+    async def api_get_api_tier_settings():
+        from jarvis.core.settings_store import load_settings
+        from jarvis.engine.interactions_client import API_TIERS, DEFAULT_API_TIER, normalize_api_tier, resolve_api_tier
+
+        settings = load_settings()
+        env_raw = os.environ.get("JARVIS_API_TIER", "").strip()
+        return {
+            "ok": True,
+            "api_tier": resolve_api_tier(),
+            "persisted_api_tier": normalize_api_tier(settings.get("api_tier"), default=DEFAULT_API_TIER),
+            "env_override": bool(env_raw),
+            "tiers": list(API_TIERS),
+        }
+
+    @app.put("/api/settings/api-tier", dependencies=[Depends(verify_hud_session)])
+    async def api_update_api_tier_settings(payload: ApiTierSettingsPayload):
+        from jarvis.core.settings_store import save_settings
+        from jarvis.engine.interactions_client import API_TIERS, normalize_api_tier, resolve_api_tier
+
+        try:
+            clean_tier = normalize_api_tier(payload.api_tier, strict_validation=True)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        saved = save_settings({"api_tier": clean_tier})
+        if isinstance(getattr(jarvis, "settings", None), dict):
+            jarvis.settings.update(saved)
+        env_raw = os.environ.get("JARVIS_API_TIER", "").strip()
+        return {
+            "ok": True,
+            "api_tier": resolve_api_tier(),
+            "persisted_api_tier": saved.get("api_tier", clean_tier),
+            "env_override": bool(env_raw),
+            "tiers": list(API_TIERS),
+        }
+
+    class BrowserProfileSettingsPayload(BaseModel):
+        browser_profile_mode: str
+
+    class OpenSigninBrowserPayload(BaseModel):
+        url: Optional[str] = None
+
+    @app.get("/api/settings/browser-profile", dependencies=[Depends(verify_hud_session)])
+    async def api_get_browser_profile_settings():
+        from jarvis.engine.browser_mcp import (
+            BROWSER_PROFILE_MODES,
+            resolve_browser_profile_dir,
+            resolve_browser_profile_mode,
+        )
+
+        mgr = getattr(jarvis, "task_manager", None)
+        warm_info = mgr.get_warm_browser_status() if (mgr is not None and callable(getattr(mgr, "get_warm_browser_status", None))) else {}
+        return {
+            "ok": True,
+            "browser_profile_mode": resolve_browser_profile_mode(),
+            "profile_dir": str(resolve_browser_profile_dir()),
+            "modes": list(BROWSER_PROFILE_MODES),
+            "warm_browser": warm_info,
+        }
+
+    @app.put("/api/settings/browser-profile", dependencies=[Depends(verify_hud_session)])
+    async def api_update_browser_profile_settings(payload: BrowserProfileSettingsPayload):
+        from jarvis.core.settings_store import load_settings, save_settings
+        from jarvis.engine.browser_mcp import (
+            BROWSER_PROFILE_MODES,
+            normalize_browser_profile_mode,
+            resolve_browser_profile_dir,
+        )
+
+        try:
+            clean_mode = normalize_browser_profile_mode(payload.browser_profile_mode, strict_validation=True)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        prev = load_settings()
+        saved = save_settings({"browser_profile_mode": clean_mode})
+        if isinstance(getattr(jarvis, "settings", None), dict):
+            jarvis.settings.update(saved)
+        if prev.get("browser_profile_mode") != clean_mode:
+            mgr = getattr(jarvis, "task_manager", None)
+            if mgr is not None and callable(getattr(mgr, "close_warm_browser", None)):
+                try:
+                    await asyncio.to_thread(mgr.close_warm_browser)
+                except Exception:
+                    pass
+        return {
+            "ok": True,
+            "browser_profile_mode": clean_mode,
+            "profile_dir": str(resolve_browser_profile_dir()),
+            "modes": list(BROWSER_PROFILE_MODES),
+        }
+
+    @app.post("/api/browser/open-signin", dependencies=[Depends(verify_hud_session)])
+    async def api_open_signin_browser(payload: Optional[OpenSigninBrowserPayload] = Body(default=None)):
+        from jarvis.engine.browser_mcp import DEFAULT_SIGNIN_URL, launch_signin_browser
+
+        mgr = getattr(jarvis, "task_manager", None)
+        if mgr is not None and callable(getattr(mgr, "close_warm_browser", None)):
+            try:
+                await asyncio.to_thread(mgr.close_warm_browser)
+            except Exception:
+                pass
+        target_url = (payload.url if payload and payload.url else DEFAULT_SIGNIN_URL)
+        res = await asyncio.to_thread(launch_signin_browser, target_url)
+        if not res.get("ok"):
+            return JSONResponse(res, status_code=400)
+        return res
+
     class CreateTaskPayload(BaseModel):
         goal: str
         enable_browser: bool = False
         enable_uia: bool = False
+        enable_vision: bool = False
+        autonomy_mode: Optional[str] = None
+        api_tier: Optional[str] = None
+        service_tier: Optional[str] = None
+        deep: bool = False
+        browser_profile_mode: Optional[str] = None
         model: Optional[str] = None
         no_local_fallback: bool = False
 
     class ResumeTaskPayload(BaseModel):
         enable_browser: Optional[bool] = None
         enable_uia: Optional[bool] = None
+        enable_vision: Optional[bool] = None
+        autonomy_mode: Optional[str] = None
+        api_tier: Optional[str] = None
+        service_tier: Optional[str] = None
+        deep: Optional[bool] = None
+        browser_profile_mode: Optional[str] = None
         model: Optional[str] = None
         no_local_fallback: Optional[bool] = None
 
     class TaskApprovalPayload(BaseModel):
         decision: str
         confirm_high_risk: bool = False
+        allow_similar_for_task: bool = False
 
     @app.post("/api/tasks", dependencies=[Depends(verify_hud_session)])
     async def api_tasks_create(payload: CreateTaskPayload):
@@ -1549,6 +1750,12 @@ def create_app(jarvis) -> FastAPI:
                 payload.goal,
                 enable_browser=bool(payload.enable_browser),
                 enable_uia=bool(payload.enable_uia),
+                enable_vision=bool(payload.enable_vision),
+                autonomy_mode=payload.autonomy_mode,
+                api_tier=payload.api_tier,
+                service_tier=payload.service_tier,
+                deep=bool(payload.deep),
+                browser_profile_mode=payload.browser_profile_mode,
                 model=payload.model,
                 no_local_fallback=bool(payload.no_local_fallback),
             )
@@ -1606,6 +1813,12 @@ def create_app(jarvis) -> FastAPI:
                 task_id,
                 enable_browser=(payload.enable_browser if payload else None),
                 enable_uia=(payload.enable_uia if payload else None),
+                enable_vision=(payload.enable_vision if payload else None),
+                autonomy_mode=(payload.autonomy_mode if payload else None),
+                api_tier=(payload.api_tier if payload else None),
+                service_tier=(payload.service_tier if payload else None),
+                deep=(payload.deep if payload else None),
+                browser_profile_mode=(payload.browser_profile_mode if payload else None),
                 model=(payload.model if payload else None),
                 no_local_fallback=(payload.no_local_fallback if payload else None),
             )
@@ -1645,6 +1858,7 @@ def create_app(jarvis) -> FastAPI:
                 approval_id,
                 payload.decision,
                 confirm_high_risk=bool(payload.confirm_high_risk),
+                allow_similar_for_task=bool(payload.allow_similar_for_task),
             )
             if resolved is None:
                 return JSONResponse(
@@ -1707,7 +1921,7 @@ def create_app(jarvis) -> FastAPI:
                 task_status = str(detail["task"].get("status") or "")
                 is_running = mgr.is_task_running(task_id)
                 if not is_running and task_status in ("completed", "failed", "paused"):
-                    if not saw_done:
+                    if not saw_done and not mgr.has_terminal_event(task_id):
                         yield _format_sse(
                             "done",
                             {

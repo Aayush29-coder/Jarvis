@@ -39,6 +39,13 @@ hiddenimports = [
     "python_multipart",
     "multipart",
     "chromadb.utils.embedding_functions.onnx_mini_lm_l6_v2",
+    "windows_toasts",
+    "winrt",
+    "winrt.windows.ui.notifications",
+    "winrt.windows.data.xml.dom",
+    "winrt.windows.foundation",
+    "winrt.windows.foundation.collections",
+    "winrt.windows.storage.streams",
 ]
 
 _COLLECT_ALL_PKGS = [
@@ -57,6 +64,7 @@ _COLLECT_ALL_PKGS = [
     "cv2_enumerate_cameras",
     "openwakeword",
     "rapidocr_onnxruntime",
+    "windows_toasts",
 ]
 
 for pkg in _COLLECT_ALL_PKGS:
@@ -76,7 +84,7 @@ for data_pkg in ("sentencepiece",):
     except Exception:
         pass
 
-for extra_pkg in ("uvicorn", "mcp", "google.genai", "jarvis"):
+for extra_pkg in ("uvicorn", "mcp", "google.genai", "jarvis", "windows_toasts", "winrt"):
     try:
         if importlib.util.find_spec(extra_pkg) is not None:
             hiddenimports += collect_submodules(extra_pkg)

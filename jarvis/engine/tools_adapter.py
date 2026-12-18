@@ -4,10 +4,11 @@ Risk tiers (registered in ``jarvis.security.permission_broker.TOOL_RISK_TIERS``)
   - AUTO_ALLOW: ``list_directory``, ``read_file``, ``search_files``,
                 ``browser_navigate``, ``browser_snapshot``, ``browser_navigate_back``,
                 ``browser_wait_for``, ``browser_close``,
-                ``uia_list_windows``, ``uia_inspect_window``
+                ``uia_list_windows``, ``uia_inspect_window``,
+                ``screen_capture``, ``screen_analyze``
   - CONFIRM:    ``write_file`` (strictly restricted to allowed workspace/data roots),
                 ``browser_click``, ``browser_type``, ``browser_press_key``,
-                ``uia_click_control``, ``uia_type_text``
+                ``uia_click_control``, ``uia_type_text``, ``screen_click_point``
   - HIGH_RISK:  ``run_shell_command`` (windowless on Windows via CREATE_NO_WINDOW),
                 ``uia_send_keys``
 """
@@ -30,8 +31,10 @@ from jarvis.security.permission_broker import (
     ApprovalDecision,
     PermissionBroker,
     classify_tool,
+    evaluate_effective_tier,
     extract_target,
     format_confirmation_prompt,
+    normalize_autonomy_mode,
 )
 from jarvis.security.secrets_manager import redact_secrets
 
@@ -55,8 +58,15 @@ UIA_MUTATION_TOOLS: Tuple[str, ...] = (
     "uia_type_text",
     "uia_send_keys",
 )
+VISION_SAFE_READ_TOOLS: Tuple[str, ...] = (
+    "screen_capture",
+    "screen_analyze",
+)
+VISION_MUTATION_TOOLS: Tuple[str, ...] = (
+    "screen_click_point",
+)
 ALL_MUTATION_TOOLS: frozenset[str] = frozenset(
-    BUILTIN_GATED_WRITE_TOOLS + BROWSER_MUTATION_TOOLS + UIA_MUTATION_TOOLS
+    BUILTIN_GATED_WRITE_TOOLS + BROWSER_MUTATION_TOOLS + UIA_MUTATION_TOOLS + VISION_MUTATION_TOOLS
 )
 
 _CREATE_NO_WINDOW = 0x08000000
@@ -103,11 +113,19 @@ def build_default_tool_map(
     jarvis_tool_registry: Optional[Mapping[str, Callable[..., Any]]] = None,
     enable_browser: bool = False,
     enable_uia: bool = False,
+    enable_vision: bool = False,
     browser_headless: bool = False,
+    browser_profile_mode: Optional[str] = None,
     browser_manager: Optional[Any] = None,
     uia_desktop_factory: Optional[Callable[[], Any]] = None,
+    vision_manager: Optional[Any] = None,
+    vision_interactions_client: Optional[Any] = None,
+    vision_sct_factory: Optional[Callable[[], Any]] = None,
+    vision_window_finder: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+    vision_foreground_checker: Optional[Callable[[Mapping[str, Any]], bool]] = None,
+    vision_click_fn: Optional[Callable[[int, int, str, bool], None]] = None,
 ) -> Dict[str, Callable[..., Any]]:
-    """Build the default TaskRunner tool registry with optional browser & UIA adapters."""
+    """Build the default TaskRunner tool registry with optional browser, UIA & vision adapters."""
     eff_base = Path(base_dir).expanduser().resolve() if base_dir is not None else Path.cwd().resolve()
     if allowed_write_roots is not None:
         eff_roots: Tuple[Path, ...] = tuple(Path(r).expanduser().resolve() for r in allowed_write_roots)
@@ -279,12 +297,29 @@ def build_default_tool_map(
     if enable_browser:
         from jarvis.engine.browser_mcp import PlaywrightMCPManager, build_browser_tool_map
 
-        mgr = browser_manager if browser_manager is not None else PlaywrightMCPManager(headless=browser_headless)
+        mgr = (
+            browser_manager
+            if browser_manager is not None
+            else PlaywrightMCPManager(headless=browser_headless, profile_mode=browser_profile_mode)
+        )
         tool_map.update(build_browser_tool_map(mgr))
     if enable_uia:
         from jarvis.engine.uia_tools import build_uia_tool_map
 
         tool_map.update(build_uia_tool_map(desktop_factory=uia_desktop_factory))
+    if enable_vision:
+        from jarvis.engine.vision_tools import build_vision_tool_map
+
+        tool_map.update(
+            build_vision_tool_map(
+                manager=vision_manager,
+                interactions_client=vision_interactions_client,
+                sct_factory=vision_sct_factory,
+                window_finder=vision_window_finder,
+                foreground_checker=vision_foreground_checker,
+                click_fn=vision_click_fn,
+            )
+        )
     if jarvis_tool_registry:
         for name, fn in jarvis_tool_registry.items():
             if name not in tool_map and callable(fn):
@@ -308,6 +343,7 @@ class CliPermissionBroker(PermissionBroker):
         self,
         *,
         auto_approve_safe: bool = False,
+        autonomy_mode: Optional[str] = None,
         interactive: Optional[bool] = None,
         input_fn: Optional[Callable[[str], str]] = None,
         output_fn: Optional[Callable[[str], None]] = None,
@@ -319,6 +355,11 @@ class CliPermissionBroker(PermissionBroker):
             voice_active_fn=lambda: False,
         )
         self.auto_approve_safe = bool(auto_approve_safe)
+        self.autonomy_mode: Optional[str] = (
+            normalize_autonomy_mode(autonomy_mode, strict_validation=True)
+            if autonomy_mode is not None
+            else None
+        )
         self._interactive = sys.stdin.isatty() if interactive is None else bool(interactive)
         self._input_fn = input_fn or input
         self._output_fn = output_fn or (lambda msg: print(msg, file=sys.stderr, flush=True))
@@ -326,10 +367,41 @@ class CliPermissionBroker(PermissionBroker):
     def _decide(self, tool_name: str, args: Optional[Dict[str, Any]], task_id: Optional[str]) -> ApprovalDecision:
         name = str(tool_name or "").strip()
         arg_map = dict(args) if isinstance(args, dict) else {}
-        tier = classify_tool(name, arg_map)
+        base_tier = classify_tool(name, arg_map)
         target = extract_target(name, arg_map)
         question = format_confirmation_prompt(name, arg_map)
         eff_task_id = self._effective_task_id(task_id)
+
+        if self.autonomy_mode is not None:
+            tier, eff_reason = evaluate_effective_tier(name, arg_map, autonomy_mode=self.autonomy_mode)
+            if tier == AUTO_ALLOW:
+                req_id = ""
+                src = "auto"
+                if base_tier != AUTO_ALLOW:
+                    req_id = f"cli_{secrets.token_urlsafe(8)}"
+                    src = eff_reason
+                    self._write_audit_entry(
+                        tool_name=name,
+                        tier=base_tier,
+                        target=target,
+                        approved=True,
+                        reason=eff_reason,
+                        request_id=req_id,
+                        source=src,
+                        task_id=eff_task_id,
+                    )
+                return ApprovalDecision(
+                    approved=True,
+                    tier=base_tier,
+                    tool_name=name,
+                    target=target,
+                    question=question,
+                    request_id=req_id,
+                    reason=eff_reason,
+                    source=src,
+                )
+        else:
+            tier = base_tier
 
         if tier == AUTO_ALLOW:
             return ApprovalDecision(
@@ -445,6 +517,8 @@ __all__ = [
     "BUILTIN_TOOL_NAMES",
     "BROWSER_MUTATION_TOOLS",
     "UIA_MUTATION_TOOLS",
+    "VISION_SAFE_READ_TOOLS",
+    "VISION_MUTATION_TOOLS",
     "ALL_MUTATION_TOOLS",
     "CliPermissionBroker",
     "build_default_tool_map",

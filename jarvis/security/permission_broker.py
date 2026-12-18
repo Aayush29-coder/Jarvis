@@ -26,6 +26,123 @@ CONFIRM = "CONFIRM"
 HIGH_RISK = "HIGH_RISK"
 VALID_TIERS = frozenset({AUTO_ALLOW, CONFIRM, HIGH_RISK})
 
+AUTONOMY_STRICT = "strict"
+AUTONOMY_BALANCED = "balanced"
+AUTONOMY_AUTONOMOUS = "autonomous"
+AUTONOMY_MODES = (AUTONOMY_STRICT, AUTONOMY_BALANCED, AUTONOMY_AUTONOMOUS)
+DEFAULT_AUTONOMY_MODE = AUTONOMY_BALANCED
+
+# Routine UI/browser/screen-click actions eligible for auto-allow in 'balanced' mode
+# ONLY when they do NOT match the Sensitive-Action Escalator.
+BALANCED_AUTO_ALLOW_TOOLS = frozenset({
+    "browser_click",
+    "browser_type",
+    "browser_press_key",
+    "uia_click_control",
+    "uia_type_text",
+    "screen_click_point",
+})
+
+# Sensitive-action keyword escalator (destructive, financial, auth, outbound-send).
+# Checked on normalized tool target/element/text/URL/description/path/command fields.
+SENSITIVE_ACTION_KEYWORDS: Tuple[str, ...] = (
+    "place order",
+    "card number",
+    "sign out",
+    "log out",
+    "logout",
+    "factory reset",
+    "drop table",
+    "clear all",
+    "empty trash",
+    "credit card",
+    "routing number",
+    "verification code",
+    "security code",
+    "secret key",
+    "api key",
+    "private key",
+    "force push",
+    "upgrade plan",
+    "buy",
+    "pay",
+    "payment",
+    "checkout",
+    "purchase",
+    "billing",
+    "refund",
+    "transfer",
+    "invoice",
+    "subscribe",
+    "delete",
+    "remove",
+    "uninstall",
+    "format",
+    "erase",
+    "wipe",
+    "destroy",
+    "purge",
+    "truncate",
+    "reset",
+    "send",
+    "post",
+    "publish",
+    "submit",
+    "reply",
+    "forward",
+    "broadcast",
+    "tweet",
+    "deploy",
+    "merge",
+    "password",
+    "passcode",
+    "otp",
+    "2fa",
+    "mfa",
+    "cvv",
+    "credential",
+    "token",
+    "ssn",
+)
+
+_SENSITIVE_ACTION_RE = re.compile(
+    r"(?<!\w)(?:"
+    + "|".join(re.escape(k) for k in sorted(SENSITIVE_ACTION_KEYWORDS, key=len, reverse=True))
+    + r")(?!\w)",
+    re.IGNORECASE,
+)
+
+_SENSITIVE_INSPECT_KEYS: Tuple[str, ...] = (
+    "target",
+    "element",
+    "text",
+    "url",
+    "description",
+    "path",
+    "file_path",
+    "filepath",
+    "filename",
+    "dest",
+    "destination",
+    "target_path",
+    "folder_name",
+    "folder_path",
+    "folder",
+    "to",
+    "to_email",
+    "subject",
+    "title",
+    "title_re",
+    "window_title_re",
+    "name",
+    "auto_id",
+    "query",
+    "command",
+    "keys",
+    "label",
+    "ref",
+)
+
 TTS_COOLDOWN_SEC = 0.30
 TASK_IDLE_TIMEOUT_SEC = 120.0
 
@@ -79,12 +196,16 @@ TOOL_RISK_TIERS: Dict[str, str] = {
     # Task engine Phase 2: Playwright-MCP browser read/nav/lifecycle tools
     "browser_navigate": AUTO_ALLOW,
     "browser_snapshot": AUTO_ALLOW,
+    "browser_find": AUTO_ALLOW,
     "browser_navigate_back": AUTO_ALLOW,
     "browser_wait_for": AUTO_ALLOW,
     "browser_close": AUTO_ALLOW,
     # Task engine Phase 2: Native Windows UIA read-only tools
     "uia_list_windows": AUTO_ALLOW,
     "uia_inspect_window": AUTO_ALLOW,
+    # Task engine Phase 4: Strict fallback screen-vision read-only tools
+    "screen_capture": AUTO_ALLOW,
+    "screen_analyze": AUTO_ALLOW,
 
     # ── CONFIRM: File/folder changes, comms, browser DOM writes, plan/memory/macro writes, MCP/CAD ──
     "organize_folder": CONFIRM,
@@ -97,6 +218,7 @@ TOOL_RISK_TIERS: Dict[str, str] = {
     "browser_press_key": CONFIRM,
     "uia_click_control": CONFIRM,
     "uia_type_text": CONFIRM,
+    "screen_click_point": CONFIRM,
     "open_windows_setting": CONFIRM,
     "teach_macro": CONFIRM,
     "take_screen_snip": CONFIRM,
@@ -170,6 +292,87 @@ def classify_tool(tool_name: str, args: Optional[Dict[str, Any]] = None) -> str:
             return HIGH_RISK
 
     return base_tier
+
+
+def normalize_autonomy_mode(mode: Optional[str], *, default: str = DEFAULT_AUTONOMY_MODE, strict_validation: bool = False) -> str:
+    """Normalize an autonomy mode string to 'strict', 'balanced', or 'autonomous'."""
+    raw = str(mode or "").strip().lower()
+    if not raw:
+        return default
+    if raw in AUTONOMY_MODES:
+        return raw
+    if strict_validation:
+        raise ValueError(
+            f"Invalid autonomy_mode '{mode}'. Expected one of: {', '.join(AUTONOMY_MODES)}."
+        )
+    return default
+
+
+def find_sensitive_action_match(tool_name: str, args: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """Inspect target/element/text/URL/description fields for sensitive-action keywords.
+
+    Returns the matched normalized keyword/phrase if escalation is required, else None.
+    """
+    arg_map = args if isinstance(args, dict) else {}
+    parts: List[str] = []
+    target_str = extract_target(tool_name, arg_map)
+    if target_str and target_str != tool_name:
+        parts.append(target_str)
+    for key in _SENSITIVE_INSPECT_KEYS:
+        val = arg_map.get(key)
+        if val is None:
+            continue
+        text = str(val).strip()
+        if text:
+            parts.append(text[:2000])
+    if not parts:
+        return None
+    blob = re.sub(r"[_\-]+", " ", " ".join(parts))
+    blob = re.sub(r"\s+", " ", blob)
+    m = _SENSITIVE_ACTION_RE.search(blob)
+    if not m:
+        return None
+    return m.group(0).strip().lower()
+
+
+def evaluate_effective_tier(
+    tool_name: str,
+    args: Optional[Dict[str, Any]] = None,
+    *,
+    autonomy_mode: str = AUTONOMY_STRICT,
+    allowed_similar_tools: Optional[Any] = None,
+) -> Tuple[str, str]:
+    """Evaluate effective risk tier under an autonomy mode, escalator, and task grants.
+
+    Returns ``(effective_tier, reason)`` where:
+      - ``AUTO_ALLOW`` tools always auto-run.
+      - ``HIGH_RISK`` tools ALWAYS remain ``HIGH_RISK`` (hard floor across all modes
+        and never bypassed by ``allow_similar_for_task``).
+      - Sensitive keyword matches ALWAYS escalate back to ``CONFIRM`` even in
+        ``balanced`` / ``autonomous`` modes or with an allow-similar task grant.
+    """
+    name = str(tool_name or "").strip()
+    arg_map = args if isinstance(args, dict) else {}
+    base_tier = classify_tool(name, arg_map)
+
+    if base_tier == AUTO_ALLOW:
+        return AUTO_ALLOW, "auto_allow"
+    if base_tier == HIGH_RISK:
+        return HIGH_RISK, "high_risk_floor"
+
+    sensitive_hit = find_sensitive_action_match(name, arg_map)
+    if sensitive_hit is not None:
+        return CONFIRM, f"sensitive_escalated:{sensitive_hit}"
+
+    if allowed_similar_tools and name in allowed_similar_tools:
+        return AUTO_ALLOW, "allow_similar_task_grant"
+
+    eff_mode = normalize_autonomy_mode(autonomy_mode, default=AUTONOMY_STRICT)
+    if eff_mode == AUTONOMY_AUTONOMOUS:
+        return AUTO_ALLOW, "autonomy_autonomous"
+    if eff_mode == AUTONOMY_BALANCED and name in BALANCED_AUTO_ALLOW_TOOLS:
+        return AUTO_ALLOW, "autonomy_balanced"
+    return CONFIRM, "confirm_required"
 
 
 def _is_file_or_folder_tool(tool_name: str, arg_map: Dict[str, Any]) -> bool:
@@ -300,6 +503,23 @@ def extract_target(tool_name: str, args: Optional[Dict[str, Any]] = None) -> str
         keys = _truncate_preview(arg_map.get("keys") or "")
         return f'window="{win}" keys="{keys}"'
 
+    if name == "screen_capture":
+        win = str(arg_map.get("window_title_re") or "").strip()
+        return f'window="{win}"' if win else "primary monitor"
+
+    if name == "screen_analyze":
+        q = _truncate_preview(arg_map.get("question") or "(screen analysis)")
+        win = str(arg_map.get("window_title_re") or "").strip()
+        return f'window="{win}" "{q}"' if win else q
+
+    if name == "screen_click_point":
+        x_val = arg_map.get("x")
+        y_val = arg_map.get("y")
+        desc = _truncate_preview(arg_map.get("description") or "(unspecified target)")
+        win = str(arg_map.get("window_title_re") or "").strip()
+        base = f'({x_val}, {y_val}) "{desc}"'
+        return f'{base} in "{win}"' if win else base
+
     if name == "execute_system_script":
         lang = str(arg_map.get("language") or "script").strip()
         code = " ".join(str(arg_map.get("code") or "").split())
@@ -413,6 +633,14 @@ def format_confirmation_prompt(tool_name: str, args: Optional[Dict[str, Any]] = 
         keys = _truncate_preview(arg_map.get("keys") or "", limit=120)
         return f'Send keys "{keys}" to window matching "{win}"?'
 
+    if name == "screen_click_point":
+        x_val = arg_map.get("x")
+        y_val = arg_map.get("y")
+        desc = _truncate_preview(arg_map.get("description") or "(unspecified target)", limit=120)
+        win = str(arg_map.get("window_title_re") or "").strip()
+        prompt = f'Click screen point ({x_val}, {y_val}) \u2014 "{desc}"'
+        return f'{prompt} (window: "{win}")' if win else prompt
+
     if name == "execute_system_script":
         lang = str(arg_map.get("language") or "system").strip()
         code = str(arg_map.get("code") or "").strip()
@@ -515,6 +743,12 @@ def format_spoken_prompt(
         win = str(arg_map.get("title_re") or "window").strip()
         txt = _truncate_preview(arg_map.get("text") or "")
         return f'Type "{txt}" into "{win}". Say approve or deny.'
+
+    if name == "screen_click_point":
+        x_val = arg_map.get("x")
+        y_val = arg_map.get("y")
+        desc = _truncate_preview(arg_map.get("description") or "screen point", limit=80)
+        return f'Click screen point {x_val}, {y_val} for "{desc}". Say approve or deny.'
 
     label = name.replace("_", " ") if name else "this action"
     if target and target != name:

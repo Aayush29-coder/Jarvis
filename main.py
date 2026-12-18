@@ -569,6 +569,41 @@ class JarvisCore:
             return bool(broker.is_live_mic_paused())
         return self.is_approval_mic_suppressed()
 
+    def _get_active_task_manager(self) -> Any:
+        tm = getattr(self, "task_manager", None)
+        if tm is not None:
+            return tm
+        try:
+            from jarvis.engine.task_manager import peek_task_manager
+
+            return peek_task_manager()
+        except Exception:
+            return None
+
+    def handle_voice_approval_transcript(self, text: str) -> Optional[Dict[str, Any]]:
+        """Route a spoken transcript to PermissionBroker or pending TaskManager approvals.
+
+        Returns a structured dict when consumed (including ``blocked_high_risk`` when a
+        user attempts to voice-approve a ``HIGH_RISK`` task card), or ``None`` otherwise.
+        """
+        broker = getattr(self, "permission_broker", None)
+        if broker is not None and broker.has_pending_approval():
+            if broker.handle_voice_transcript(text):
+                return {"handled": True, "source": "permission_broker", "action": "resolved"}
+
+        tm = self._get_active_task_manager()
+        if tm is None or not callable(getattr(tm, "has_pending_approval", None)):
+            return None
+        if not tm.has_pending_approval():
+            return None
+        if broker is not None and hasattr(broker, "is_tts_cooldown_active") and broker.is_tts_cooldown_active():
+            return None
+        res = tm.handle_voice_approval(text)
+        if isinstance(res, dict) and res.get("handled"):
+            res.setdefault("source", "task_manager")
+            return res
+        return None
+
     @staticmethod
     def _format_live_tool_response(result: Any, status_str: str) -> Dict[str, Any]:
         """Normalize tool output with explicit completed/failed/denied status for Gemini Live."""
@@ -1362,10 +1397,18 @@ class JarvisCore:
                 return None
             transcript = stt_check.text
 
-            if self.permission_broker.handle_voice_transcript(transcript):
-                self.log_and_broadcast("VoiceCmd", f"Consumed approval voice response: {transcript}")
+            voice_appr = self.handle_voice_approval_transcript(transcript)
+            if voice_appr is not None:
+                msg = str(voice_appr.get("message") or f"Consumed approval voice response: {transcript}")
+                self.log_and_broadcast("VoiceCmd", msg)
+                if voice_appr.get("action") == "blocked_high_risk":
+                    self.speak_offline(msg)
+                    self.set_state("SETUP_REQUIRED" if self.setup_required else "ASLEEP")
+                    return msg
+                if voice_appr.get("source") == "task_manager":
+                    self.speak_offline(msg)
                 self.set_state("SETUP_REQUIRED" if self.setup_required else "ASLEEP")
-                return None
+                return msg if voice_appr.get("source") == "task_manager" else None
 
             self.log_and_broadcast("UserText", transcript)
             t0_res = await self._try_tier0_procedure(transcript, speak=True)
@@ -1770,8 +1813,22 @@ class JarvisCore:
                                     in_tx = getattr(sc, "input_transcription", None)
                                     if in_tx and getattr(in_tx, "text", None):
                                         self.last_activity = time.monotonic()
-                                        if self.permission_broker.has_pending_approval():
-                                            cur_pid = self.permission_broker.get_active_pending_id()
+                                        tm_active = self._get_active_task_manager()
+                                        task_approval_pending = bool(
+                                            tm_active is not None
+                                            and callable(getattr(tm_active, "has_pending_approval", None))
+                                            and tm_active.has_pending_approval()
+                                        )
+                                        if self.permission_broker.has_pending_approval() or task_approval_pending:
+                                            cur_pid = (
+                                                self.permission_broker.get_active_pending_id()
+                                                if self.permission_broker.has_pending_approval()
+                                                else (
+                                                    (tm_active.get_active_pending_approval() or {}).get("approval_id")
+                                                    if tm_active is not None
+                                                    else None
+                                                )
+                                            )
                                             if cur_pid != approval_tx_pid:
                                                 approval_tx_pid = cur_pid
                                                 approval_tx_buf = ""
@@ -1779,15 +1836,22 @@ class JarvisCore:
                                                 # Ignore echo transcripts during TTS playback + 300ms cooldown
                                                 continue
                                             approval_tx_buf = f"{approval_tx_buf} {in_tx.text}".strip()[-180:]
-                                            if (
-                                                self.permission_broker.handle_voice_transcript(approval_tx_buf)
-                                                or self.permission_broker.handle_voice_transcript(in_tx.text)
-                                            ):
+                                            appr_res = (
+                                                self.handle_voice_approval_transcript(approval_tx_buf)
+                                                or self.handle_voice_approval_transcript(in_tx.text)
+                                            )
+                                            if appr_res is not None:
                                                 approval_tx_buf = ""
                                                 user_tx_buf = ""
                                                 user_tx_full.clear()
                                                 consumed_by_approval = True
-                                                self.log_and_broadcast("Permission", f"Voice approval transcript consumed: {in_tx.text.strip()}")
+                                                appr_msg = str(
+                                                    appr_res.get("message")
+                                                    or f"Voice approval transcript consumed: {in_tx.text.strip()}"
+                                                )
+                                                self.log_and_broadcast("Permission", appr_msg)
+                                                if appr_res.get("action") == "blocked_high_risk":
+                                                    self.speak_offline(appr_msg)
                                                 continue
                                         else:
                                             approval_tx_pid = None
@@ -2190,6 +2254,11 @@ class JarvisCore:
                             task_intent["goal"],
                             enable_browser=bool(task_intent["enable_browser"]),
                             enable_uia=bool(task_intent["enable_uia"]),
+                            enable_vision=bool(task_intent.get("enable_vision", False)),
+                            autonomy_mode=task_intent.get("autonomy_mode"),
+                            api_tier=task_intent.get("api_tier"),
+                            service_tier=task_intent.get("service_tier"),
+                            deep=bool(task_intent.get("deep", False)),
                             model=task_intent["model"],
                             no_local_fallback=bool(task_intent["no_local_fallback"]),
                             chat_session_id=(payload.get("session_id") or self.get_active_chat_id()),

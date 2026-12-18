@@ -16,6 +16,7 @@ pyautogui
 uiautomation
 pywin32
 pywinauto==0.6.9
+windows-toasts==1.4.0
 comtypes
 mcp==2.3.0
 pycaw

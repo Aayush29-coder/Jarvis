@@ -592,13 +592,33 @@
                     <p class="section-desc">Run multi-step goals with SQLite checkpoints, live progress, and gated tool
                       approvals.</p>
                   </div>
-                  <button id="refreshTasksBtn" class="btn-secondary" type="button">Refresh</button>
+                  <div class="task-global-controls">
+                    <label class="task-global-mode-wrap" title="Global default autonomy mode for new tasks">
+                      <span class="task-global-label">Autonomy</span>
+                      <select id="globalAutonomySelect" class="field-select task-mode-select" aria-label="Global autonomy mode">
+                        <option value="strict">Strict</option>
+                        <option value="balanced" selected>Balanced</option>
+                        <option value="autonomous">Autonomous</option>
+                      </select>
+                    </label>
+                    <label class="task-opt-chip" title="Show native Windows toast notifications for approvals and task completion">
+                      <input id="globalNotificationsToggle" type="checkbox" checked />
+                      <span>Toasts</span>
+                    </label>
+                    <button id="refreshTasksBtn" class="btn-secondary" type="button">Refresh</button>
+                  </div>
                 </div>
 
                 <!-- Compact Task Launcher -->
                 <form id="taskLaunchForm" class="task-launch-card">
                   <input id="taskGoalInput" class="field-input task-goal-input" type="text" autocomplete="off"
                     placeholder="Describe a multi-step task (or use /task in Chat)..." aria-label="Task goal" />
+                  <select id="taskAutonomyMode" class="field-select task-mode-select" aria-label="Per-task autonomy mode"
+                    title="Autonomy mode override for this task (defaults to global mode)">
+                    <option value="strict">Strict</option>
+                    <option value="balanced" selected>Balanced</option>
+                    <option value="autonomous">Autonomous</option>
+                  </select>
                   <label class="task-opt-chip" title="Enable Playwright-MCP isolated browser tools">
                     <input id="taskEnableBrowser" type="checkbox" />
                     <span>Browser</span>
@@ -606,6 +626,10 @@
                   <label class="task-opt-chip" title="Enable native Windows UI Automation tools">
                     <input id="taskEnableUia" type="checkbox" />
                     <span>UIA</span>
+                  </label>
+                  <label class="task-opt-chip" title="Enable fallback screen-vision tools (capture, analyze, click point)">
+                    <input id="taskEnableVision" type="checkbox" />
+                    <span>Vision</span>
                   </label>
                   <button id="taskStartBtn" class="btn-primary" type="submit">Start Task</button>
                 </form>
@@ -647,6 +671,8 @@
                         <div class="approval-head-left">
                           <span id="taskApprovalTierBadge" class="approval-badge confirm">CONFIRM</span>
                           <span id="taskApprovalTool" class="approval-tool">tool_name</span>
+                          <span id="taskApprovalVoiceBadge" class="approval-voice-badge is-voice">Voice: say 'approve' or 'deny'</span>
+                          <span id="taskApprovalEscalatedBadge" class="approval-escalated-badge hidden"></span>
                         </div>
                         <div class="approval-head-right">
                           <span id="taskApprovalTimer" class="approval-timer">300s</span>
@@ -667,6 +693,8 @@
                       </div>
                       <div class="approval-actions">
                         <button id="taskApprovalDenyBtn" class="approval-btn-deny" type="button">Deny</button>
+                        <button id="taskApprovalAllowSimilarBtn" class="approval-btn-similar" type="button"
+                          title="Approve and auto-allow future non-sensitive calls to this tool for this task only">Approve &amp; Allow Similar (This Task)</button>
                         <button id="taskApprovalApproveBtn" class="approval-btn-approve" type="button">Approve</button>
                       </div>
                     </div>
@@ -684,6 +712,10 @@
                       <summary class="task-subhead task-events-summary">Live Event Stream</summary>
                       <div id="activeTaskEvents" class="task-events-log"></div>
                     </details>
+
+                    <div id="activeTaskUsageFooter" class="task-usage-footer hidden">
+                      <span id="activeTaskUsageBadge" class="task-usage-badge"></span>
+                    </div>
                   </div>
                 </div>
 
@@ -801,6 +833,29 @@
                           <option value="balanced">Balanced · 4 Hydrogen</option>
                           <option value="deep">Deep · 4 Carbon</option>
                         </select>
+                      </div>
+                      <div class="field">
+                        <div class="field-label-row">
+                          <label class="field-label" for="setApiTier">API Routing Tier</label>
+                          <span id="apiTierEnvBadge" class="status-chip hidden">Env Override</span>
+                        </div>
+                        <select id="setApiTier" class="field-select">
+                          <option value="free">Free (BYOK Safe · Flash Executor)</option>
+                          <option value="paid">Paid (Neon / Carbon + Implicit Caching)</option>
+                          <option value="paid_priority">Paid Priority (service_tier=priority)</option>
+                        </select>
+                      </div>
+                      <div class="field">
+                        <label class="field-label" for="setBrowserProfileMode">Browser Automation Profile</label>
+                        <div class="input-row">
+                          <select id="setBrowserProfileMode" class="field-select">
+                            <option value="persistent">Persistent (Keep Sign-Ins)</option>
+                            <option value="isolated">Isolated (Clean Temporary Session)</option>
+                            <option value="extension">Extension (Attach Existing Browser)</option>
+                          </select>
+                          <button id="openJarvisBrowserBtn" class="btn-secondary" type="button">Open Jarvis Browser (Sign In)</button>
+                        </div>
+                        <div id="browserProfileStatusMsg" class="inline-msg"></div>
                       </div>
                       <div class="field">
                         <label class="field-label" for="setResponseStyle">Response Style</label>

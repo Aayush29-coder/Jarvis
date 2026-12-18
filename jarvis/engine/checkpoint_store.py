@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import uuid
@@ -31,6 +32,37 @@ STEP_STATUSES = frozenset({"pending", "running", "verified", "failed", "skipped"
 _UNSET: Any = object()
 _DEFAULT_STORE_LOCK = threading.Lock()
 _DEFAULT_STORE: Optional["CheckpointStore"] = None
+
+_DATA_URI_BLOB_RE = re.compile(
+    r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{120,}",
+    re.IGNORECASE,
+)
+_JSON_B64_FIELD_RE = re.compile(
+    r'("(?:image_base64|base64|image_b64|b64_image|raw_image|screenshot_b64|data)"\s*:\s*")([A-Za-z0-9+/=]{256,})(")',
+    re.IGNORECASE,
+)
+_LONG_B64_RUN_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/]{1024,}={0,2}(?![A-Za-z0-9+/=_-])")
+
+
+def strip_base64_blobs(text: str) -> str:
+    """Replace embedded base64 image payloads with compact placeholders to prevent SQLite bloat."""
+    raw = str(text or "")
+    if not raw or len(raw) < 120:
+        return raw
+    cleaned = _DATA_URI_BLOB_RE.sub(
+        lambda m: f"[image_data_uri_omitted:{len(m.group(0))}chars]",
+        raw,
+    )
+    cleaned = _JSON_B64_FIELD_RE.sub(
+        lambda m: f"{m.group(1)}[base64_omitted:{len(m.group(2))}chars]{m.group(3)}",
+        cleaned,
+    )
+    if len(cleaned) >= 1024:
+        cleaned = _LONG_B64_RUN_RE.sub(
+            lambda m: f"[base64_omitted:{len(m.group(0))}chars]",
+            cleaned,
+        )
+    return cleaned
 
 
 def _utc_now_iso() -> str:
@@ -108,19 +140,29 @@ class CheckpointStore:
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 error_summary TEXT NOT NULL DEFAULT '',
-                final_output TEXT NOT NULL DEFAULT ''
+                final_output TEXT NOT NULL DEFAULT '',
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                estimated_cost_usd REAL NOT NULL DEFAULT 0.0
             )
             """
         )
-        # Idempotent migration for existing SQLite databases created before final_output existed.
+        # Idempotent migration for existing SQLite databases created before final_output / usage metering existed.
         existing_task_cols = {
             str(r["name"])
             for r in conn.execute("PRAGMA table_info(tasks)").fetchall()
         }
-        if "final_output" not in existing_task_cols:
-            conn.execute(
-                "ALTER TABLE tasks ADD COLUMN final_output TEXT NOT NULL DEFAULT ''"
-            )
+        migrations = (
+            ("final_output", "TEXT NOT NULL DEFAULT ''"),
+            ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("cached_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ("estimated_cost_usd", "REAL NOT NULL DEFAULT 0.0"),
+        )
+        for col_name, col_def in migrations:
+            if col_name not in existing_task_cols:
+                conn.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_def}")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS task_steps (
@@ -185,6 +227,10 @@ class CheckpointStore:
             "updated_at": str(row["updated_at"]),
             "error_summary": str(row["error_summary"] or ""),
             "final_output": str(row["final_output"] or "") if "final_output" in row.keys() else "",
+            "input_tokens": int(row["input_tokens"] or 0) if "input_tokens" in row.keys() else 0,
+            "cached_input_tokens": int(row["cached_input_tokens"] or 0) if "cached_input_tokens" in row.keys() else 0,
+            "output_tokens": int(row["output_tokens"] or 0) if "output_tokens" in row.keys() else 0,
+            "estimated_cost_usd": float(row["estimated_cost_usd"] or 0.0) if "estimated_cost_usd" in row.keys() else 0.0,
         }
         if steps is not None:
             data["steps"] = steps
@@ -239,8 +285,9 @@ class CheckpointStore:
             """
             INSERT INTO tasks (
                 task_id, goal, status, active_model, last_interaction_id,
-                plan_json, current_step_index, created_at, updated_at, error_summary, final_output
-            ) VALUES (?, ?, ?, ?, NULL, '[]', 0, ?, ?, '', '')
+                plan_json, current_step_index, created_at, updated_at, error_summary, final_output,
+                input_tokens, cached_input_tokens, output_tokens, estimated_cost_usd
+            ) VALUES (?, ?, ?, ?, NULL, '[]', 0, ?, ?, '', '', 0, 0, 0, 0.0)
             """,
             (tid, clean_goal, status, str(active_model or ""), now, now),
         )
@@ -323,6 +370,38 @@ class CheckpointStore:
             raise KeyError(f"Task not found: {task_id}")
         conn.commit()
         return self.get_task(task_id) or {}
+
+    def add_task_usage(
+        self,
+        task_id: str,
+        *,
+        input_tokens: int = 0,
+        cached_input_tokens: int = 0,
+        output_tokens: int = 0,
+        estimated_cost_usd: float = 0.0,
+    ) -> Dict[str, Any]:
+        """Atomically accumulate token usage and estimated USD cost on a task row."""
+        in_tok = max(0, int(input_tokens or 0))
+        cached_tok = max(0, int(cached_input_tokens or 0))
+        out_tok = max(0, int(output_tokens or 0))
+        cost = max(0.0, float(estimated_cost_usd or 0.0))
+        conn = self._get_conn()
+        cur = conn.execute(
+            """
+            UPDATE tasks
+            SET input_tokens = input_tokens + ?,
+                cached_input_tokens = cached_input_tokens + ?,
+                output_tokens = output_tokens + ?,
+                estimated_cost_usd = ROUND(estimated_cost_usd + ?, 8),
+                updated_at = ?
+            WHERE task_id = ?
+            """,
+            (in_tok, cached_tok, out_tok, cost, _utc_now_iso(), str(task_id)),
+        )
+        if cur.rowcount == 0:
+            raise KeyError(f"Task not found: {task_id}")
+        conn.commit()
+        return self.get_task(task_id, include_steps=False) or {}
 
     def clear_interaction_id(self, task_id: str) -> None:
         """Clear persisted ``last_interaction_id`` (e.g., on 400 expiry or model failover)."""
@@ -531,7 +610,7 @@ class CheckpointStore:
                 except Exception:
                     res_str = str(actual_result)
             updates.append("actual_result = ?")
-            params.append(redact_secrets(res_str))
+            params.append(redact_secrets(strip_base64_blobs(res_str)))
         if attempts is not None:
             updates.append("attempts = ?")
             params.append(max(0, int(attempts)))
@@ -625,4 +704,5 @@ __all__ = [
     "STEP_STATUSES",
     "CheckpointStore",
     "get_checkpoint_store",
+    "strip_base64_blobs",
 ]

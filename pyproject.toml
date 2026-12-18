@@ -40,6 +40,7 @@ dependencies = [
     "uiautomation>=2.0.29,<3.0.0",
     "uvicorn>=0.54.0,<1.0.0",
     "websockets>=16.0.0,<17.0.0",
+    "windows-toasts>=1.4.0,<2.0.0",
 ]
 
 [project.optional-dependencies]

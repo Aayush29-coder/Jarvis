@@ -53,6 +53,7 @@ CHROMA_DIR: Path = DATA_DIR / "chroma_db"
 MEMORY_JSON: Path = DATA_DIR / "memory.json"
 MACROS_JSON: Path = DATA_DIR / "macros.json"
 CHROME_PROFILE_DIR: Path = DATA_DIR / "chrome_profile"
+BROWSER_PROFILE_DIR: Path = DATA_DIR / "browser_profile"
 LOG_DIR: Path = DATA_DIR / "logs"
 AUDIT_LOG_JSONL: Path = DATA_DIR / "audit_log.jsonl"
 DEFAULT_PROCEDURES_JSON: Path = RESOURCE_DIR / "config" / "default_procedures.json"
@@ -70,6 +71,7 @@ __all__ = [
     "MEMORY_JSON",
     "MACROS_JSON",
     "CHROME_PROFILE_DIR",
+    "BROWSER_PROFILE_DIR",
     "LOG_DIR",
     "AUDIT_LOG_JSONL",
     "DEFAULT_PROCEDURES_JSON",

@@ -123,6 +123,7 @@ _ALLOWED_SHORT_WORDS = frozenset({
     "no",
     "nope",
     "deny",
+    "reject",
     "cancel",
     "stop",
     "approve",

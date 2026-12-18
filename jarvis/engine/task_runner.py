@@ -7,7 +7,7 @@ Features:
     - ``PLANNER_CHAIN`` (``plan`` / ``replan``):
       ``["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]``
     - ``EXECUTOR_CHAIN`` (routine ``act`` / ``verify``):
-      ``["gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-hydrogen"]``
+      ``["gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.1-flash-lite"]``
     followed by Jarvis's local Ollama Qwen provider when reachable with the model installed.
   - Full-chain rotation on resume (``[active_model, *all_other_chain_models]``),
     per-process daily-quota ``429`` cooldown skipping, and 1 short ``2.5s`` retry
@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from datetime import datetime
+import inspect
 import json
 import logging
 from pathlib import Path
@@ -39,21 +40,33 @@ import httpx
 from pydantic import BaseModel, Field, model_validator
 import requests
 
-from jarvis.engine.checkpoint_store import CheckpointStore, get_checkpoint_store
+from jarvis.core.model_router import is_coding_prompt
+from jarvis.engine.checkpoint_store import CheckpointStore, get_checkpoint_store, strip_base64_blobs
 from jarvis.engine.interactions_client import (
+    API_TIERS,
+    DEFAULT_API_TIER,
     DEFAULT_FAILOVER_CHAIN,
+    DEFAULT_MAX_CHAIN_CHARS,
     EXECUTOR_CHAIN,
     ExpiredInteractionError,
     InteractionResult,
     InteractionsClient,
     PLANNER_CHAIN,
+    SERVICE_TIERS,
     ToolCallEvent,
     build_tool_declarations,
     extract_http_status,
+    get_chains_for_tier,
     is_daily_quota_error,
     is_failover_error,
+    is_model_access_error,
     is_transient_503_error,
+    normalize_api_tier,
+    normalize_service_tier,
+    resolve_api_tier,
+    resolve_max_chain_chars,
     select_thinking_level,
+    timeout_for_phase_and_model,
 )
 from jarvis.engine.tools_adapter import (
     ALL_MUTATION_TOOLS,
@@ -62,7 +75,14 @@ from jarvis.engine.tools_adapter import (
     CliPermissionBroker,
     build_default_tool_map,
 )
-from jarvis.security.permission_broker import PermissionBroker
+from jarvis.security.permission_broker import (
+    AUTO_ALLOW,
+    AUTONOMY_MODES,
+    PermissionBroker,
+    classify_tool,
+    find_sensitive_action_match,
+    normalize_autonomy_mode,
+)
 from jarvis.security.secrets_manager import redact_secrets
 
 logger = logging.getLogger(__name__)
@@ -79,6 +99,19 @@ OLLAMA_HEALTH_CHECK_TIMEOUT_S = 2.0
 OLLAMA_COLD_LOAD_TIMEOUT_S = 120.0
 
 _PHASE2_SAFE_READ_AUTO_VERIFY_TOOLS = frozenset({
+    "uia_list_windows",
+    "uia_inspect_window",
+    "browser_navigate",
+    "browser_snapshot",
+})
+_PHASE4_SAFE_READ_AUTO_VERIFY_TOOLS = frozenset({
+    "screen_capture",
+    "screen_analyze",
+})
+_DIRECT_EXEC_AUTO_ALLOW_TOOLS = frozenset({
+    "list_directory",
+    "read_file",
+    "search_files",
     "uia_list_windows",
     "uia_inspect_window",
     "browser_navigate",
@@ -160,6 +193,12 @@ _PLANNER_SYSTEM_PROMPT = (
     "Available tools (or no tools are available for a required local/external action), "
     "do NOT invent tool names — populate missing_tools with the missing capability "
     "names and explain why in rationale. "
+    "Speed & batching: Group tightly coupled UI or browser actions (for example, "
+    "Calculator button sequences or YouTube search + click) into ONE logical step "
+    "executed in a single multi-tool ACT turn with ONE thorough VERIFY check on the "
+    "outcome. When navigating to a website search, prefer direct search or target "
+    "URLs (for example, https://www.youtube.com/results?search_query=...) instead of "
+    "typing into a search box first. "
     f"{_RUNTIME_RULES} "
     "Return strictly valid JSON matching the requested schema."
 )
@@ -179,6 +218,21 @@ _VERIFIER_SYSTEM_PROMPT = (
     "clearly satisfies the postcondition; otherwise set verified=false and explain "
     "the exact gap or error. Return strictly valid JSON matching the requested schema."
 )
+
+_FINAL_VERIFIER_SYSTEM_PROMPT = (
+    "You are Jarvis's strict step verifier performing FINAL goal verification. "
+    "Because this is the FINAL step of the plan, you MUST verify BOTH this step's "
+    "expected_postcondition AND whether the ENTIRE overall GOAL was actually satisfied "
+    "by the combined evidence across all completed steps. "
+    "If the final step passed its own narrow tool call (for example, navigating to a website homepage) "
+    "but leaves ANY part of the overall GOAL undone (for example, never searched, clicked, opened "
+    "the requested item, or produced the requested output because a plan was incomplete or a stub), "
+    "you MUST set verified=false and goal_satisfied=false and explain specifically which parts of "
+    "the GOAL remain undone so a replan can run. Set verified=true and goal_satisfied=true "
+    "ONLY when the entire overall GOAL is complete. Return strictly valid JSON matching the requested schema."
+)
+
+_TERMINAL_EVENT_TYPES = frozenset({"task_completed", "task_paused", "task_cancelled"})
 
 
 class PlanStep(BaseModel):
@@ -215,6 +269,7 @@ class VerificationOutput(BaseModel):
     verified: bool
     reason: str
     observed_outcome: str = Field(default="")
+    goal_satisfied: Optional[bool] = Field(default=None)
 
 
 def _strip_json_fences(raw: str) -> str:
@@ -244,7 +299,7 @@ def _format_tool_events(events: Sequence[ToolCallEvent]) -> str:
             res_str = ev.result if isinstance(ev.result, str) else json.dumps(ev.result, ensure_ascii=False, default=str)
         except Exception:
             res_str = str(ev.result)
-        parts.append(f"[{ev.name} -> {status}] {redact_secrets(res_str)}")
+        parts.append(f"[{ev.name} -> {status}] {redact_secrets(strip_base64_blobs(res_str))}")
     return "\n".join(parts)
 
 
@@ -342,6 +397,16 @@ def _summarize_tool_entry(tname: str, tstatus: str, payload: Optional[Dict[str, 
         return f"clicked {payload['element']}"
     if tname == "uia_list_windows" and isinstance(payload.get("count"), int):
         return f"listed {payload['count']} window(s)"
+    if tname == "screen_capture" and payload.get("path"):
+        return f"captured {payload.get('width', '?')}x{payload.get('height', '?')} screen to {payload['path']}"
+    if tname == "screen_analyze" and payload.get("description"):
+        desc = " ".join(str(payload["description"]).split())
+        snippet = (desc[:180] + "...") if len(desc) > 180 else desc
+        if payload.get("x") is not None and payload.get("y") is not None:
+            return f"analyzed screen (point {payload['x']}, {payload['y']}): {snippet}"
+        return f"analyzed screen: {snippet}"
+    if tname == "screen_click_point" and payload.get("x") is not None and payload.get("y") is not None:
+        return f"clicked screen point ({payload['x']}, {payload['y']})"
     return f"ran {tname}"
 
 
@@ -485,6 +550,14 @@ def _has_nonempty_payload(ev: ToolCallEvent) -> bool:
         tree = res.get("tree")
         node_count = int(res.get("node_count", 0) or 0)
         return isinstance(tree, Mapping) and len(tree) > 0 and node_count > 0
+    if ev.name == "screen_capture":
+        return (
+            bool(str(res.get("path") or "").strip())
+            and int(res.get("width", 0) or 0) > 0
+            and int(res.get("height", 0) or 0) > 0
+        )
+    if ev.name == "screen_analyze":
+        return bool(str(res.get("description") or res.get("analysis") or "").strip())
 
     # Generic non-mutation verification tool payload check
     for key in ("content", "entries", "matches", "output", "data", "items", "results"):
@@ -498,22 +571,105 @@ def _has_nonempty_payload(ev: ToolCallEvent) -> bool:
     return any(k != "ok" and bool(v) for k, v in res.items())
 
 
-def _should_skip_verify_llm(step: Mapping[str, Any], act_res: InteractionResult) -> bool:
-    """Allow skipping LLM VERIFY ONLY for clean non-mutation read/verification steps with real data.
+def _can_direct_exec_step(
+    step: Mapping[str, Any],
+    tool_map: Mapping[str, Callable[..., Any]],
+) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Return ``(tool_name, args)`` when a concrete AUTO_ALLOW step can bypass the ACT LLM."""
+    req_tool = str(step.get("tool_name") or "").strip()
+    if req_tool not in _DIRECT_EXEC_AUTO_ALLOW_TOOLS:
+        return None
+    fn = tool_map.get(req_tool)
+    if fn is None or not callable(fn):
+        return None
+
+    raw_args = step.get("tool_args")
+    if isinstance(raw_args, Mapping):
+        args = dict(raw_args)
+    else:
+        raw_json = str(step.get("tool_args_json") or "").strip()
+        if not raw_json or raw_json == "{}":
+            args = {}
+        else:
+            try:
+                loaded = json.loads(raw_json)
+                args = dict(loaded) if isinstance(loaded, Mapping) else {}
+            except Exception:
+                return None
+
+    if classify_tool(req_tool, args) != AUTO_ALLOW:
+        return None
+
+    # Validate signature compatibility & required parameters cleanly before bypassing LLM.
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return None
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if not has_var_kw:
+        for key in args:
+            if key not in sig.parameters:
+                return None
+    for pname, param in sig.parameters.items():
+        if pname in ("self", "cls"):
+            continue
+        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            continue
+        if param.default is inspect.Parameter.empty:
+            if pname not in args or args[pname] is None:
+                return None
+            if isinstance(args[pname], str) and not args[pname].strip():
+                return None
+
+    # Tool-specific concrete argument sanity checks.
+    if req_tool == "read_file":
+        if not str(args.get("path") or "").strip():
+            return None
+    elif req_tool == "browser_navigate":
+        url = str(args.get("url") or "").strip().lower()
+        if not url.startswith(("http://", "https://")):
+            return None
+    elif req_tool == "uia_inspect_window":
+        if not (
+            str(args.get("title_re") or "").strip()
+            or str(args.get("title") or "").strip()
+            or args.get("handle")
+        ):
+            return None
+
+    return req_tool, args
+
+
+def _should_skip_verify_llm(
+    step: Mapping[str, Any],
+    act_res: InteractionResult,
+    *,
+    is_final_step: bool = False,
+) -> bool:
+    """Allow skipping LLM VERIFY ONLY for clean non-final, non-sensitive read steps with real data.
 
     Always returns False (forcing real LLM verification at thinking_level='medium') for:
       - mutations (``write_file``, ``run_shell_command``, ``browser_click``,
         ``browser_type``, ``browser_press_key``, ``uia_click_control``,
-        ``uia_type_text``, ``uia_send_keys``)
+        ``uia_type_text``, ``uia_send_keys``, ``screen_click_point``)
+      - sensitive/escalated tool arguments
+      - final outcome steps (when ``is_final_step=True``)
       - any denied or errored tool call
       - empty search/read/list results (e.g., ``matches=[]`` / ``count=0``)
       - multi-tool synthesis steps (``len(events) > 1``)
     """
+    if is_final_step:
+        return False
     events = act_res.tool_events
     if not events or any(ev.denied or ev.is_error for ev in events):
         return False
-    # Never auto-verify filesystem, shell, browser, or UIA mutations
-    if any(ev.name in ALL_MUTATION_TOOLS or ev.name in BUILTIN_GATED_WRITE_TOOLS for ev in events):
+    # Never auto-verify filesystem, shell, browser, UIA, or vision mutations or sensitive calls
+    if any(
+        ev.name in ALL_MUTATION_TOOLS
+        or ev.name in BUILTIN_GATED_WRITE_TOOLS
+        or find_sensitive_action_match(ev.name, ev.arguments)
+        for ev in events
+    ):
         return False
     # Multi-tool synthesis steps always need a real LLM verification turn
     if len(events) != 1:
@@ -526,9 +682,37 @@ def _should_skip_verify_llm(step: Mapping[str, Any], act_res: InteractionResult)
     step_phase = str(step.get("phase") or "").strip().lower()
     if step_phase == "verification":
         return _has_nonempty_payload(ev)
-    if ev.name in BUILTIN_SAFE_READ_TOOLS or ev.name in _PHASE2_SAFE_READ_AUTO_VERIFY_TOOLS:
+    if (
+        ev.name in BUILTIN_SAFE_READ_TOOLS
+        or ev.name in _PHASE2_SAFE_READ_AUTO_VERIFY_TOOLS
+        or ev.name in _PHASE4_SAFE_READ_AUTO_VERIFY_TOOLS
+    ):
         return _has_nonempty_payload(ev)
     return False
+
+
+def _uia_needs_vision_fallback(events: Sequence[ToolCallEvent]) -> Optional[str]:
+    """Return a reason string when UIA inspection failed or returned an empty control tree."""
+    for ev in events:
+        if ev.name != "uia_inspect_window":
+            continue
+        res = ev.result
+        if ev.denied:
+            continue
+        if ev.is_error or (isinstance(res, Mapping) and res.get("ok") is False):
+            err_text = str(res.get("error") if isinstance(res, Mapping) else res or "")
+            if "browser_snapshot" in err_text.lower():
+                continue
+            return f"uia_inspect_window failed ({err_text[:120] or 'error'})"
+        if isinstance(res, Mapping) and res.get("ok") is True:
+            node_count = int(res.get("node_count", 0) or 0)
+            tree = res.get("tree")
+            has_children = isinstance(tree, Mapping) and bool(tree.get("children"))
+            if node_count == 0 or not isinstance(tree, Mapping) or len(tree) == 0:
+                return "uia_inspect_window returned an empty control tree"
+            if node_count <= 1 and not has_children:
+                return "uia_inspect_window returned only a bare root node with no child controls"
+    return None
 
 
 def _host_label(host: str) -> str:
@@ -586,10 +770,20 @@ class TaskRunner:
         workspace_dir: Optional[Path] = None,
         allowed_write_roots: Optional[Sequence[Path]] = None,
         permission_broker: Optional[PermissionBroker] = None,
+        autonomy_mode: Optional[str] = None,
+        api_tier: Optional[str] = None,
+        service_tier: Optional[str] = None,
+        deep: bool = False,
+        max_chain_chars: Optional[int] = None,
         enable_browser: bool = False,
         enable_uia: bool = False,
+        enable_vision: bool = False,
+        auto_enable_vision: Optional[bool] = None,
         browser_headless: bool = False,
+        browser_profile_mode: Optional[str] = None,
         browser_manager: Optional[Any] = None,
+        close_browser_on_exit: bool = True,
+        vision_manager: Optional[Any] = None,
         model_chain: Optional[Sequence[str]] = None,
         planner_chain: Optional[Sequence[str]] = None,
         executor_chain: Optional[Sequence[str]] = None,
@@ -608,24 +802,67 @@ class TaskRunner:
             permission_broker=permission_broker
         )
         self.permission_broker = permission_broker
+        self.autonomy_mode: Optional[str] = (
+            normalize_autonomy_mode(autonomy_mode, strict_validation=True)
+            if autonomy_mode is not None
+            else None
+        )
+        self.api_tier: str = resolve_api_tier(api_tier)
+        self.deep: bool = bool(deep)
+        if service_tier is not None and str(service_tier).strip():
+            self.service_tier: Optional[str] = normalize_service_tier(service_tier, strict_validation=True)
+        elif self.api_tier == "paid_priority":
+            self.service_tier = "priority"
+        else:
+            self.service_tier = None
+        self.max_chain_chars: int = resolve_max_chain_chars(max_chain_chars)
+        self.browser_profile_mode: Optional[str] = (
+            str(browser_profile_mode).strip().lower() if browser_profile_mode else None
+        )
+        self._close_browser_on_exit: bool = bool(close_browser_on_exit)
+        self._has_explicit_planner_chain: bool = planner_chain is not None or model_chain is not None
+        self._has_explicit_executor_chain: bool = executor_chain is not None or model_chain is not None
         self.enable_browser = bool(enable_browser)
         self.enable_uia = bool(enable_uia)
+        self.enable_vision = bool(enable_vision)
+        self._auto_enable_vision_allowed = (
+            bool(use_default_tools and tool_map is None)
+            if auto_enable_vision is None
+            else bool(auto_enable_vision)
+        )
         self.browser_headless = bool(browser_headless)
         self._browser_manager: Optional[Any] = browser_manager
+        self._vision_manager: Optional[Any] = vision_manager
+        tier_p_chain, tier_e_chain = get_chains_for_tier(self.api_tier, deep=self.deep, is_coding=False)
         if tool_map is not None:
             self.tool_map: Dict[str, Callable[..., Any]] = dict(tool_map)
+            if self.enable_vision and not any(k in self.tool_map for k in ("screen_capture", "screen_analyze")):
+                self._attach_vision_tools()
         elif use_default_tools:
             if self.enable_browser and self._browser_manager is None:
                 from jarvis.engine.browser_mcp import PlaywrightMCPManager
 
-                self._browser_manager = PlaywrightMCPManager(headless=self.browser_headless)
+                self._browser_manager = PlaywrightMCPManager(
+                    headless=self.browser_headless,
+                    profile_mode=self.browser_profile_mode,
+                )
+            if self.enable_vision and self._vision_manager is None:
+                from jarvis.engine.vision_tools import VisionToolsManager
+
+                self._vision_manager = VisionToolsManager(
+                    interactions_client=self.interactions,
+                    model_chain=executor_chain or model_chain or tier_e_chain,
+                )
             self.tool_map = build_default_tool_map(
                 base_dir=workspace_dir,
                 allowed_write_roots=allowed_write_roots,
                 enable_browser=self.enable_browser,
                 enable_uia=self.enable_uia,
+                enable_vision=self.enable_vision,
                 browser_headless=self.browser_headless,
+                browser_profile_mode=self.browser_profile_mode,
                 browser_manager=self._browser_manager,
+                vision_manager=self._vision_manager,
             )
         else:
             self.tool_map = {}
@@ -638,7 +875,7 @@ class TaskRunner:
                 dict.fromkeys(str(m).strip() for m in model_chain if str(m).strip())
             )
         else:
-            self.planner_chain = PLANNER_CHAIN
+            self.planner_chain = tier_p_chain
 
         if executor_chain is not None:
             self.executor_chain: Tuple[str, ...] = tuple(
@@ -649,13 +886,14 @@ class TaskRunner:
                 dict.fromkeys(str(m).strip() for m in model_chain if str(m).strip())
             )
         else:
-            self.executor_chain = EXECUTOR_CHAIN
+            self.executor_chain = tier_e_chain
 
         if not self.planner_chain or not self.executor_chain:
             raise ValueError("planner_chain and executor_chain must each contain at least one model ID.")
         # Keep model_chain attribute pointing to planner_chain for backwards compatibility
         self.model_chain: Tuple[str, ...] = self.planner_chain
         self._last_turn_role_by_task: Dict[str, str] = {}
+        self._task_is_coding: Dict[str, bool] = {}
         self.max_replans = max(0, int(max_replans))
         self.max_step_attempts = max(1, int(max_step_attempts))
         self.max_tool_rounds = max(1, int(max_tool_rounds))
@@ -671,10 +909,16 @@ class TaskRunner:
         self._lock = threading.Lock()
         self._pause_events: Dict[str, threading.Event] = {}
         self._cancel_events: Dict[str, threading.Event] = {}
+        self._terminal_emitted: set[str] = set()
         self._daily_cooldown_models: set[str] = set()
         self._transient_cooldown_until: Dict[str, float] = {}
 
     def _emit(self, event_type: str, task_id: str, **payload: Any) -> None:
+        if event_type in _TERMINAL_EVENT_TYPES:
+            with self._lock:
+                if task_id in self._terminal_emitted:
+                    return
+                self._terminal_emitted.add(task_id)
         if not callable(self._on_event):
             return
         try:
@@ -930,12 +1174,29 @@ class TaskRunner:
           rebuilds compact checkpoint summary, and fails over cleanly to the next
           model in ``self.model_chain`` (and then Local Qwen if enabled).
         """
-        task = self.store.get_task(task_id, include_steps=False) or {}
+        task = self.store.get_task(task_id, include_steps=True) or {}
         persisted_model = str(task.get("active_model") or "").strip()
         persisted_prev_id = task.get("last_interaction_id")
         role = "planner" if self._is_planner_phase(phase) else "executor"
-        role_chain = self._chain_for_phase(phase)
+        is_coding_task = bool(self._task_is_coding.get(task_id) or is_coding_prompt(str(task.get("goal") or "")))
+        is_replan_turn = str(phase or "").strip().lower() in ("replan", "re_plan", "re-plan", "recovery", "recover")
+        if role == "planner" and not self._has_explicit_planner_chain:
+            role_chain, _ = get_chains_for_tier(
+                self.api_tier,
+                deep=(self.deep or is_replan_turn),
+                is_coding=is_coding_task,
+            )
+        else:
+            role_chain = self._chain_for_phase(phase)
         last_role = self._last_turn_role_by_task.get(task_id)
+        accumulated_step_chars = sum(
+            len(str(s.get("actual_result") or ""))
+            for s in (task.get("steps") or ())
+        )
+        chain_budget_exceeded = bool(
+            self.api_tier in ("paid", "paid_priority")
+            and accumulated_step_chars > self.max_chain_chars
+        )
 
         if role == "planner":
             # Planning & re-planning always prefer the top of PLANNER_CHAIN (gemini-4-hydrogen first).
@@ -980,20 +1241,33 @@ class TaskRunner:
             if self._is_stopped(task_id):
                 break
             is_model_switch = bool(idx > 0 or (persisted_model and persisted_model != model_name))
-            # Only pass previous_interaction_id when staying on the exact same model.
-            prev_id = str(persisted_prev_id) if (persisted_prev_id and not is_model_switch) else None
-            if is_model_switch and persisted_prev_id:
+            # Free tier resets previous_interaction_id at turn/step boundaries so TPM doesn't choke
+            # on stale DOM/UIA dumps (while keeping it chained within run_with_tools' tool loop).
+            # Paid / Paid-Priority keeps previous_interaction_id chained across steps on the same model
+            # until switching models or exceeding max_chain_chars (default 80,000 chars).
+            reset_for_free_boundary = bool(self.api_tier == "free")
+            should_reset_chain = bool(is_model_switch or reset_for_free_boundary or chain_budget_exceeded)
+            prev_id = str(persisted_prev_id) if (persisted_prev_id and not should_reset_chain) else None
+            if (is_model_switch or chain_budget_exceeded) and persisted_prev_id:
                 self.store.clear_interaction_id(task_id)
                 persisted_prev_id = None
 
-            if is_model_switch:
+            if is_model_switch or chain_budget_exceeded:
                 checkpoint_ctx = self.store.build_checkpoint_summary(
                     task_id,
                     current_failure=current_failure or (redact_secrets(str(last_error)) if last_error else ""),
                 )
                 turn_input = f"{checkpoint_ctx}\n\n---\n{prompt}"
                 self.store.update_task(task_id, active_model=model_name, last_interaction_id=None)
-                if last_error is not None:
+                if chain_budget_exceeded and not is_model_switch:
+                    self._emit(
+                        "context_compacted",
+                        task_id,
+                        model=model_name,
+                        accumulated_chars=accumulated_step_chars,
+                        budget_chars=self.max_chain_chars,
+                    )
+                if last_error is not None and is_model_switch:
                     err_status = extract_http_status(last_error)
                     self._emit(
                         "model_failover",
@@ -1009,6 +1283,20 @@ class TaskRunner:
             # Track one expired-ID replay and one transient 503 retry per model.
             expired_replayed = False
             retried_503 = False
+            turn_thinking = select_thinking_level(
+                phase,
+                model_name,
+                api_tier=self.api_tier,
+                deep=self.deep,
+                is_coding=is_coding_task,
+            )
+            turn_timeout = timeout_for_phase_and_model(
+                phase,
+                model_name,
+                api_tier=self.api_tier,
+                deep=self.deep,
+                is_coding=is_coding_task,
+            )
             while True:
                 if self._is_stopped(task_id):
                     break
@@ -1017,7 +1305,7 @@ class TaskRunner:
                         "planning_started",
                         task_id,
                         model=model_name,
-                        thinking_level=select_thinking_level(phase, model_name),
+                        thinking_level=turn_thinking,
                         phase=phase,
                     )
                 try:
@@ -1028,23 +1316,45 @@ class TaskRunner:
                         system_instruction=system_instruction,
                         tool_map=tool_map,
                         tool_declarations=tool_decls,
+                        thinking_level=turn_thinking,
                         response_schema=response_schema,
                         previous_interaction_id=prev_id,
                         task_id=task_id,
                         max_tool_rounds=self.max_tool_rounds,
                         on_turn=on_tool_checkpoint,
+                        service_tier=self.service_tier,
+                        timeout=turn_timeout,
                         should_stop=lambda: self._is_stopped(task_id),
                     )
+                    if (
+                        result.input_tokens
+                        or result.cached_input_tokens
+                        or result.output_tokens
+                        or result.thought_tokens
+                        or result.estimated_cost_usd
+                    ):
+                        try:
+                            self.store.add_task_usage(
+                                task_id,
+                                input_tokens=result.input_tokens,
+                                cached_input_tokens=result.cached_input_tokens,
+                                output_tokens=result.output_tokens + result.thought_tokens,
+                                estimated_cost_usd=result.estimated_cost_usd,
+                            )
+                        except Exception:
+                            pass
                     if self._is_stopped(task_id):
                         return result
                     if response_schema is not None and result.parsed is None:
                         result.parsed = _parse_json_model(result.text, response_schema)
 
                     self._last_turn_role_by_task[task_id] = role
+                    # Keep last_interaction_id in SQLite for paid cross-step caching; clear on free tier.
+                    next_persisted_id = None if self.api_tier == "free" else result.interaction_id
                     self.store.update_task(
                         task_id,
                         active_model=model_name,
-                        last_interaction_id=result.interaction_id,
+                        last_interaction_id=next_persisted_id,
                     )
                     return result
                 except ExpiredInteractionError as exp_exc:
@@ -1069,6 +1379,27 @@ class TaskRunner:
                     continue
                 except Exception as exc:
                     last_error = exc
+                    if is_model_access_error(exc):
+                        self._mark_model_daily_exhausted(model_name)
+                        access_status = extract_http_status(exc) or 403
+                        logger.warning(
+                            "Task %s model '%s' returned HTTP %s access error (%s); advancing chain.",
+                            task_id,
+                            model_name,
+                            access_status,
+                            redact_secrets(str(exc)),
+                        )
+                        self._emit(
+                            "model_cooldown",
+                            task_id,
+                            model=model_name,
+                            status_code=access_status,
+                            reason="model_access_denied",
+                        )
+                        self.store.clear_interaction_id(task_id)
+                        persisted_prev_id = None
+                        persisted_model = model_name
+                        break
                     if is_daily_quota_error(exc):
                         self._mark_model_daily_exhausted(model_name)
                         logger.warning(
@@ -1200,9 +1531,9 @@ class TaskRunner:
             summary = self.store.build_checkpoint_summary(task_id, current_failure=failure_reason)
             prompt = (
                 f"{summary}\n\n"
-                f"A step failed verification repeatedly: {failure_reason}\n"
+                f"Verification failed: {failure_reason}\n"
                 f"Revise ONLY the remaining unverified steps starting from step {start_step_index} "
-                f"to accomplish the original goal.\nAvailable tools: {tools_hint}"
+                f"to fully accomplish the original goal.\nAvailable tools: {tools_hint}"
             )
         else:
             prompt = (
@@ -1275,8 +1606,17 @@ class TaskRunner:
 
         self._get_pause_event(task_id).clear()
         self._get_cancel_event(task_id).clear()
+        with self._lock:
+            self._terminal_emitted.discard(task_id)
+        if (
+            self.autonomy_mode is not None
+            and self.permission_broker is not None
+            and callable(getattr(self.permission_broker, "set_task_autonomy_mode", None))
+        ):
+            self.permission_broker.set_task_autonomy_mode(task_id, self.autonomy_mode)
         self.store.update_task(task_id, status="running", error_summary="", final_output="")
         goal = task["goal"]
+        self._task_is_coding[task_id] = is_coding_prompt(goal)
         replans_used = 0
         iterations = 0
         last_model_text = ""
@@ -1323,6 +1663,7 @@ class TaskRunner:
 
                 sidx = int(step["step_index"])
                 total_steps = len(self.store.get_steps(task_id))
+                is_final_step = sidx >= (total_steps - 1)
                 req_tool = str(step.get("tool_name") or "").strip()
                 if req_tool and req_tool not in self.tool_map:
                     msg = (
@@ -1348,7 +1689,13 @@ class TaskRunner:
                 else:
                     active_model = persisted_act_model
                 act_phase = str(step.get("phase") or "act")
-                act_thinking = select_thinking_level(act_phase, active_model)
+                act_thinking = select_thinking_level(
+                    act_phase,
+                    active_model,
+                    api_tier=self.api_tier,
+                    deep=self.deep,
+                    is_coding=bool(self._task_is_coding.get(task_id)),
+                )
 
                 # Mark running & increment attempt counter BEFORE invoking the model/tool
                 step = self.store.record_step_checkpoint(
@@ -1370,6 +1717,58 @@ class TaskRunner:
                     description=step["description"],
                 )
 
+                # Universal Zero-Waste Speedup: direct-execute concrete AUTO_ALLOW read steps
+                # via PermissionBroker before calling the ACT LLM. Fall through cleanly on error/empty.
+                act_res: Optional[InteractionResult] = None
+                direct_spec = _can_direct_exec_step(step, self.tool_map)
+                if direct_spec is not None:
+                    d_name, d_args = direct_spec
+                    d_ev = self.interactions._execute_single_tool(
+                        call_id=f"direct_{sidx}_{step['attempts']}",
+                        name=d_name,
+                        arguments=d_args,
+                        tool_map=self.tool_map,
+                        task_id=task_id,
+                    )
+                    self._emit(
+                        "tool_executed",
+                        task_id,
+                        step_index=sidx,
+                        model="direct",
+                        thinking_level="none",
+                        tool_name=d_ev.name,
+                        tool_args=d_ev.arguments,
+                        is_error=d_ev.is_error,
+                        denied=d_ev.denied,
+                        latency_ms=d_ev.latency_ms,
+                        direct_exec=True,
+                    )
+                    d_fb_reason = None
+                    if self._auto_enable_vision_allowed and not self.enable_vision:
+                        d_fb_reason = _uia_needs_vision_fallback([d_ev])
+                        if d_fb_reason:
+                            self._auto_enable_vision(task_id, d_fb_reason)
+                    if not d_fb_reason and not d_ev.denied and not d_ev.is_error and _has_nonempty_payload(d_ev):
+                        act_res = InteractionResult(
+                            interaction=None,
+                            interaction_id=None,
+                            model="direct",
+                            thinking_level="none",
+                            text="",
+                            parsed=None,
+                            tool_events=[d_ev],
+                            latency_ms=d_ev.latency_ms,
+                            rounds=0,
+                        )
+                    else:
+                        self._emit(
+                            "direct_exec_fallback",
+                            task_id,
+                            step_index=sidx,
+                            tool_name=d_name,
+                            reason=("denied" if d_ev.denied else ("error" if d_ev.is_error else (d_fb_reason or "empty_result"))),
+                        )
+
                 def _checkpoint_tool_round(
                     interaction: Any,
                     used_model: str,
@@ -1380,7 +1779,7 @@ class TaskRunner:
                     iid = getattr(interaction, "id", None) if interaction is not None else None
                     if isinstance(interaction, Mapping):
                         iid = interaction.get("id", iid)
-                    if iid:
+                    if iid and self.api_tier != "free":
                         self.store.update_task(task_id, active_model=used_model, last_interaction_id=str(iid))
                     if events:
                         self.store.record_step_checkpoint(
@@ -1405,25 +1804,26 @@ class TaskRunner:
                                 latency_ms=ev.latency_ms,
                             )
 
-                act_prompt = (
-                    f"GOAL: {goal}\n"
-                    f"CURRENT STEP ({sidx}): {step['description']}\n"
-                    f"AVAILABLE TOOLS: {self._tools_prompt_label()}\n"
-                    f"SUGGESTED TOOL: {step['tool_name'] or '(choose best tool or none)'}\n"
-                    f"SUGGESTED ARGS: {step['tool_args_json']}\n"
-                    f"EXPECTED POSTCONDITION: {step['expected_postcondition']}\n"
-                    "Execute this step now and report the observed result."
-                )
+                if act_res is None:
+                    act_prompt = (
+                        f"GOAL: {goal}\n"
+                        f"CURRENT STEP ({sidx}): {step['description']}\n"
+                        f"AVAILABLE TOOLS: {self._tools_prompt_label()}\n"
+                        f"SUGGESTED TOOL: {step['tool_name'] or '(choose best tool or none)'}\n"
+                        f"SUGGESTED ARGS: {step['tool_args_json']}\n"
+                        f"EXPECTED POSTCONDITION: {step['expected_postcondition']}\n"
+                        "Execute this step now and report the observed result."
+                    )
 
-                act_res = self._run_turn_with_resilience(
-                    task_id=task_id,
-                    phase=act_phase,
-                    prompt=act_prompt,
-                    system_instruction=_ACTOR_SYSTEM_PROMPT,
-                    response_schema=None,
-                    with_tools=bool(self.tool_map),
-                    on_tool_checkpoint=_checkpoint_tool_round,
-                )
+                    act_res = self._run_turn_with_resilience(
+                        task_id=task_id,
+                        phase=act_phase,
+                        prompt=act_prompt,
+                        system_instruction=_ACTOR_SYSTEM_PROMPT,
+                        response_schema=None,
+                        with_tools=bool(self.tool_map),
+                        on_tool_checkpoint=_checkpoint_tool_round,
+                    )
                 actual_summary = _format_act_outcome(act_res)
                 if act_res.text:
                     last_model_text = str(act_res.text).strip()
@@ -1466,13 +1866,25 @@ class TaskRunner:
                     )
                     return self.store.update_task(task_id, status="failed", error_summary=msg)
 
+                # Auto-enable strict fallback screen-vision when UIA fails or returns empty tree
+                fb_reason: Optional[str] = None
+                if self._auto_enable_vision_allowed and not self.enable_vision:
+                    fb_reason = _uia_needs_vision_fallback(act_res.tool_events)
+                    if fb_reason:
+                        self._auto_enable_vision(task_id, fb_reason)
+
                 stopped = self._finalize_stopped(task_id)
                 if stopped is not None:
                     return stopped
 
                 # Skip redundant VERIFY LLM turn when ACT already returned ok=True structured evidence
-                if _should_skip_verify_llm(step, act_res):
-                    auto_reason = "Auto-verified from ok=True tool output"
+                if not fb_reason and _should_skip_verify_llm(step, act_res, is_final_step=is_final_step):
+                    was_direct = act_res.model == "direct"
+                    auto_reason = (
+                        "Direct-executed and auto-verified AUTO_ALLOW tool"
+                        if was_direct
+                        else "Auto-verified from ok=True tool output"
+                    )
                     last_verify_observed = ""
                     last_verify_reason = auto_reason
                     self.store.record_step_checkpoint(
@@ -1492,23 +1904,55 @@ class TaskRunner:
                         thinking_level=act_res.thinking_level,
                         latency_ms=act_res.latency_ms,
                         skipped_verify_llm=True,
+                        skipped_act_llm=was_direct,
+                        direct_exec=was_direct,
                         reason=auto_reason,
                     )
                     continue
 
-                # Verify actual outcome against expected_postcondition
-                verify_prompt = (
-                    f"GOAL: {goal}\n"
-                    f"STEP ({sidx}): {step['description']}\n"
-                    f"EXPECTED POSTCONDITION: {step['expected_postcondition']}\n"
-                    f"ACTUAL RESULT:\n{actual_summary or '(empty output)'}\n\n"
-                    "Does the actual result satisfy the expected postcondition?"
-                )
+                # Verify actual outcome against expected_postcondition (and overall GOAL on the final step)
+                if is_final_step:
+                    prior_lines: List[str] = []
+                    for prev_step in self.store.get_steps(task_id):
+                        p_idx = int(prev_step["step_index"])
+                        if p_idx == sidx:
+                            continue
+                        p_res = str(prev_step.get("actual_result") or "").strip()
+                        if len(p_res) > 400:
+                            p_res = p_res[:400] + "..."
+                        prior_lines.append(
+                            f"- Step {p_idx} [{prev_step.get('status', 'pending')}]: "
+                            f"{prev_step.get('description', '')} | outcome: {p_res or '(none)'}"
+                        )
+                    progress_block = "\n".join(prior_lines) if prior_lines else "(none — this was the only planned step)"
+                    verify_prompt = (
+                        f"GOAL: {goal}\n"
+                        f"COMPLETED PLAN PROGRESS:\n{progress_block}\n"
+                        f"FINAL STEP ({sidx}): {step['description']}\n"
+                        f"EXPECTED POSTCONDITION: {step['expected_postcondition']}\n"
+                        f"ACTUAL RESULT:\n{actual_summary or '(empty output)'}\n\n"
+                        "This is the FINAL step of the plan. Check BOTH:\n"
+                        "1. Does the actual result satisfy this step's expected postcondition?\n"
+                        "2. Does the combined evidence across ALL steps satisfy the ENTIRE overall GOAL?\n"
+                        "If ANY part of the overall GOAL is still undone (for example, only navigated to a "
+                        "homepage without performing the requested search, click, extraction, or output), "
+                        "set verified=false and goal_satisfied=false and list exactly what remains undone."
+                    )
+                    verify_sys_prompt = _FINAL_VERIFIER_SYSTEM_PROMPT
+                else:
+                    verify_prompt = (
+                        f"GOAL: {goal}\n"
+                        f"STEP ({sidx}): {step['description']}\n"
+                        f"EXPECTED POSTCONDITION: {step['expected_postcondition']}\n"
+                        f"ACTUAL RESULT:\n{actual_summary or '(empty output)'}\n\n"
+                        "Does the actual result satisfy the expected postcondition?"
+                    )
+                    verify_sys_prompt = _VERIFIER_SYSTEM_PROMPT
                 verify_res = self._run_turn_with_resilience(
                     task_id=task_id,
                     phase="verify",
                     prompt=verify_prompt,
-                    system_instruction=_VERIFIER_SYSTEM_PROMPT,
+                    system_instruction=verify_sys_prompt,
                     response_schema=VerificationOutput,
                     with_tools=False,
                 )
@@ -1522,7 +1966,8 @@ class TaskRunner:
                     else _parse_json_model(verify_res.text, VerificationOutput)
                 )
 
-                if verdict.verified:
+                final_goal_gap = is_final_step and (verdict.goal_satisfied is False)
+                if verdict.verified and not final_goal_gap:
                     last_verify_observed = str(verdict.observed_outcome or "").strip()
                     last_verify_reason = str(verdict.reason or "").strip()
                     combined = actual_summary or verdict.observed_outcome or verdict.reason
@@ -1547,7 +1992,12 @@ class TaskRunner:
                     continue
 
                 # Verification failed -> checkpoint failure and decide retry vs bounded re-plan
-                fail_msg = redact_secrets(verdict.reason or "Step failed verification.")
+                default_fail_msg = (
+                    "Final verification failed: overall goal is not yet satisfied."
+                    if final_goal_gap
+                    else "Step failed verification."
+                )
+                fail_msg = redact_secrets(verdict.reason or default_fail_msg)
                 step = self.store.record_step_checkpoint(
                     task_id,
                     sidx,
@@ -1569,7 +2019,16 @@ class TaskRunner:
                     reason=fail_msg,
                 )
 
-                if int(step["attempts"]) >= self.max_step_attempts:
+                # On the final step, if the step's own tool call(s) succeeded cleanly or goal_satisfied=False,
+                # repeating the same stub step won't finish missing goal work -> replan immediately.
+                clean_tool_only_final_gap = is_final_step and (
+                    final_goal_gap
+                    or (
+                        bool(act_res.tool_events)
+                        and all((not ev.is_error and not ev.denied) for ev in act_res.tool_events)
+                    )
+                )
+                if int(step["attempts"]) >= self.max_step_attempts or clean_tool_only_final_gap:
                     stopped = self._finalize_stopped(task_id)
                     if stopped is not None:
                         return stopped
@@ -1615,15 +2074,37 @@ class TaskRunner:
         finally:
             self.close()
 
-    def close(self) -> None:
-        """Cleanly tear down any managed browser MCP subprocess."""
-        mgr = self._browser_manager
-        if mgr is None:
+    def _attach_vision_tools(self) -> None:
+        from jarvis.engine.vision_tools import VisionToolsManager, build_vision_tool_map
+
+        if self._vision_manager is None:
+            self._vision_manager = VisionToolsManager(
+                interactions_client=self.interactions,
+                model_chain=getattr(self, "executor_chain", EXECUTOR_CHAIN),
+            )
+        self.tool_map.update(build_vision_tool_map(manager=self._vision_manager))
+
+    def _auto_enable_vision(self, task_id: str, reason: str) -> None:
+        if self.enable_vision:
             return
-        try:
-            mgr.close()
-        except Exception as exc:
-            logger.warning("Browser MCP cleanup warning: %s", redact_secrets(str(exc)))
+        self._attach_vision_tools()
+        self.enable_vision = True
+        self._emit("vision_auto_enabled", task_id, reason=reason)
+
+    def close(self) -> None:
+        """Cleanly tear down any managed browser MCP subprocess (when owned) and temp vision captures."""
+        mgr = self._browser_manager
+        if mgr is not None and self._close_browser_on_exit:
+            try:
+                mgr.close()
+            except Exception as exc:
+                logger.warning("Browser MCP cleanup warning: %s", redact_secrets(str(exc)))
+        vmgr = self._vision_manager
+        if vmgr is not None:
+            try:
+                vmgr.close()
+            except Exception as exc:
+                logger.warning("Vision tmp cleanup warning: %s", redact_secrets(str(exc)))
 
     # ------------------------------------------------------------------
     # Public Sync & Async API
@@ -1782,6 +2263,10 @@ def _format_cli_event(evt: Dict[str, Any]) -> str:
         )
     if etype == "local_fallback":
         return f"[{ts}] [FALLBACK] cloud exhausted -> local model={model}"
+    if etype == "vision_auto_enabled":
+        return f"[{ts}] [VISION] auto-enabled fallback vision tools ({str(evt.get('reason') or '')[:120]})"
+    if etype == "approval_voice_blocked":
+        return f"[{ts}] [APPROVAL] {str(evt.get('message') or 'Manual HUD approval required for HIGH_RISK action.')}"
     if etype == "missing_tool":
         return f"[{ts}] [ABORT] model={model} thinking={thinking} step={step_str} {evt.get('reason', 'missing_tool')}"
     if etype == "task_completed":
@@ -1821,6 +2306,44 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Enable native Windows UI Automation tools via pywinauto (uia_*).",
     )
+    parser.add_argument(
+        "--enable-vision",
+        action="store_true",
+        help="Enable strict fallback screen-vision tools (screen_capture, screen_analyze, screen_click_point).",
+    )
+    parser.add_argument(
+        "--mode",
+        type=str,
+        choices=list(AUTONOMY_MODES),
+        default=None,
+        help="Per-task autonomy mode: strict, balanced, or autonomous.",
+    )
+    parser.add_argument(
+        "--api-tier",
+        type=str,
+        choices=list(API_TIERS),
+        default=None,
+        help="Routing API tier override: free, paid, or paid_priority.",
+    )
+    parser.add_argument(
+        "--service-tier",
+        type=str,
+        choices=list(SERVICE_TIERS),
+        default=None,
+        help="Optional Interactions API service_tier: standard, priority, or flex.",
+    )
+    parser.add_argument(
+        "--deep",
+        action="store_true",
+        help="Enable deep planning mode (high thinking / Carbon escalation on paid tiers).",
+    )
+    parser.add_argument(
+        "--browser-profile",
+        type=str,
+        choices=["persistent", "isolated", "extension"],
+        default=None,
+        help="Playwright MCP browser profile mode: persistent, isolated, or extension.",
+    )
     parser.add_argument("--no-local-fallback", action="store_true", help="Disable Ollama fallback.")
     args = parser.parse_args(argv)
 
@@ -1830,21 +2353,30 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
     workspace_path = Path(args.workspace).expanduser().resolve() if args.workspace else Path.cwd().resolve()
     broker = CliPermissionBroker(
         auto_approve_safe=bool(args.auto_approve_safe),
+        autonomy_mode=args.mode,
         interactive=False if args.non_interactive else None,
     )
+    eff_tier = resolve_api_tier(args.api_tier)
+    tier_p, tier_e = get_chains_for_tier(eff_tier, deep=bool(args.deep))
     if args.model and args.model.strip():
         override = args.model.strip()
-        p_chain = tuple(dict.fromkeys([override, *PLANNER_CHAIN]))
-        e_chain = tuple(dict.fromkeys([override, *EXECUTOR_CHAIN]))
+        p_chain = tuple(dict.fromkeys([override, *tier_p]))
+        e_chain = tuple(dict.fromkeys([override, *tier_e]))
     else:
-        p_chain = PLANNER_CHAIN
-        e_chain = EXECUTOR_CHAIN
+        p_chain = None
+        e_chain = None
     runner = TaskRunner(
         planner_chain=p_chain,
         executor_chain=e_chain,
         workspace_dir=workspace_path,
         enable_browser=bool(args.enable_browser),
         enable_uia=bool(args.enable_uia),
+        enable_vision=bool(args.enable_vision),
+        autonomy_mode=args.mode,
+        api_tier=eff_tier,
+        service_tier=args.service_tier,
+        deep=bool(args.deep),
+        browser_profile_mode=args.browser_profile,
         permission_broker=broker,
         max_replans=args.max_replans,
         enable_local_fallback=not args.no_local_fallback,
@@ -1867,7 +2399,9 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
     if isinstance(out, dict) and "task_id" in out:
         print(
             f"[{ts}] [SUMMARY] task_id={out['task_id']} status={out.get('status')} "
-            f"model={out.get('active_model') or '-'} steps={len(out.get('steps') or [])}",
+            f"model={out.get('active_model') or '-'} steps={len(out.get('steps') or [])} "
+            f"tokens={int(out.get('input_tokens') or 0)}in/{int(out.get('cached_input_tokens') or 0)}cached/{int(out.get('output_tokens') or 0)}out "
+            f"cost=${float(out.get('estimated_cost_usd') or 0.0):.6f}",
             flush=True,
         )
     print(json.dumps(out, indent=2, ensure_ascii=False, default=str), flush=True)

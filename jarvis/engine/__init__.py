@@ -32,6 +32,7 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
     "InteractionsClient": ("jarvis.engine.interactions_client", "InteractionsClient"),
     "ToolCallEvent": ("jarvis.engine.interactions_client", "ToolCallEvent"),
     "build_interactions_client": ("jarvis.engine.interactions_client", "build_interactions_client"),
+    "build_multimodal_input": ("jarvis.engine.interactions_client", "build_multimodal_input"),
     "build_response_format": ("jarvis.engine.interactions_client", "build_response_format"),
     "build_tool_declarations": ("jarvis.engine.interactions_client", "build_tool_declarations"),
     "extract_http_status": ("jarvis.engine.interactions_client", "extract_http_status"),
@@ -43,6 +44,7 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
     "is_interactions_available": ("jarvis.engine.interactions_client", "is_interactions_available"),
     "is_transient_503_error": ("jarvis.engine.interactions_client", "is_transient_503_error"),
     "load_gemini_api_key": ("jarvis.engine.interactions_client", "load_gemini_api_key"),
+    "normalize_input_payload": ("jarvis.engine.interactions_client", "normalize_input_payload"),
     "parse_structured_output": ("jarvis.engine.interactions_client", "parse_structured_output"),
     "select_thinking_level": ("jarvis.engine.interactions_client", "select_thinking_level"),
     "timeout_for_phase": ("jarvis.engine.interactions_client", "timeout_for_phase"),
@@ -52,6 +54,8 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
     "BUILTIN_TOOL_NAMES": ("jarvis.engine.tools_adapter", "BUILTIN_TOOL_NAMES"),
     "BROWSER_MUTATION_TOOLS": ("jarvis.engine.tools_adapter", "BROWSER_MUTATION_TOOLS"),
     "UIA_MUTATION_TOOLS": ("jarvis.engine.tools_adapter", "UIA_MUTATION_TOOLS"),
+    "VISION_SAFE_READ_TOOLS": ("jarvis.engine.tools_adapter", "VISION_SAFE_READ_TOOLS"),
+    "VISION_MUTATION_TOOLS": ("jarvis.engine.tools_adapter", "VISION_MUTATION_TOOLS"),
     "ALL_MUTATION_TOOLS": ("jarvis.engine.tools_adapter", "ALL_MUTATION_TOOLS"),
     "CliPermissionBroker": ("jarvis.engine.tools_adapter", "CliPermissionBroker"),
     "build_default_tool_map": ("jarvis.engine.tools_adapter", "build_default_tool_map"),
@@ -88,8 +92,17 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
     "compute_step_counts": ("jarvis.engine.task_manager", "compute_step_counts"),
     "get_task_manager": ("jarvis.engine.task_manager", "get_task_manager"),
     "parse_task_command": ("jarvis.engine.task_manager", "parse_task_command"),
+    "peek_task_manager": ("jarvis.engine.task_manager", "peek_task_manager"),
     "reset_task_manager": ("jarvis.engine.task_manager", "reset_task_manager"),
     "set_task_manager": ("jarvis.engine.task_manager", "set_task_manager"),
+    # vision_tools (Phase 4)
+    "VISION_TOOL_NAMES": ("jarvis.engine.vision_tools", "VISION_TOOL_NAMES"),
+    "ScreenAnalysisOutput": ("jarvis.engine.vision_tools", "ScreenAnalysisOutput"),
+    "VisionToolsManager": ("jarvis.engine.vision_tools", "VisionToolsManager"),
+    "build_vision_tool_map": ("jarvis.engine.vision_tools", "build_vision_tool_map"),
+    "cleanup_vision_tmp": ("jarvis.engine.vision_tools", "cleanup_vision_tmp"),
+    "get_vision_tmp_dir": ("jarvis.engine.vision_tools", "get_vision_tmp_dir"),
+    "strip_base64_blobs": ("jarvis.engine.checkpoint_store", "strip_base64_blobs"),
 }
 
 __all__ = list(_EXPORTS.keys())

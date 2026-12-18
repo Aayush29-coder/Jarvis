@@ -2270,6 +2270,19 @@
       tierEl.textContent = isHigh ? 'HIGH_RISK' : 'CONFIRM';
       tierEl.className = 'approval-badge ' + (isHigh ? 'high-risk' : 'confirm');
     }
+    var voiceBadgeEl = qs('taskApprovalVoiceBadge');
+    if (voiceBadgeEl) {
+      voiceBadgeEl.textContent = approval.voice_hint
+        ? String(approval.voice_hint)
+        : (isHigh ? 'Manual HUD approval required' : "Voice: say 'approve' or 'deny'");
+      voiceBadgeEl.className = 'approval-voice-badge ' + (isHigh ? 'is-manual' : 'is-voice');
+    }
+    var escBadgeEl = qs('taskApprovalEscalatedBadge');
+    if (escBadgeEl) {
+      var escReason = String(approval.escalated_reason || '').trim();
+      escBadgeEl.textContent = escReason ? escReason.replace('sensitive_escalated:', 'Sensitive: ') : '';
+      escBadgeEl.classList.toggle('hidden', !escReason);
+    }
     if (qs('taskApprovalTool')) qs('taskApprovalTool').textContent = String(approval.tool || 'unknown');
     if (qs('taskApprovalPrompt')) qs('taskApprovalPrompt').textContent = String(approval.prompt || 'Approve this action?');
     if (qs('taskApprovalTarget')) qs('taskApprovalTarget').textContent = String(approval.target || '(unspecified)');
@@ -2278,9 +2291,11 @@
     var confirmWrap = qs('taskHighRiskConfirmWrap');
     var confirmChk = qs('taskHighRiskConfirmCheck');
     var approveBtn = qs('taskApprovalApproveBtn');
+    var allowSimilarBtn = qs('taskApprovalAllowSimilarBtn');
     if (confirmChk) confirmChk.checked = false;
     if (confirmWrap) confirmWrap.classList.toggle('hidden', !isHigh);
     if (approveBtn) approveBtn.disabled = isHigh;
+    if (allowSimilarBtn) allowSimilarBtn.classList.toggle('hidden', isHigh);
 
     var timerEl = qs('taskApprovalTimer');
     var barEl = qs('taskApprovalCountdownBar');
@@ -2460,6 +2475,25 @@
 
     _renderChatActiveTaskBar();
     _updateTaskNavBadge();
+
+    var usageFooter = qs('activeTaskUsageFooter');
+    var usageBadge = qs('activeTaskUsageBadge');
+    if (usageFooter && usageBadge) {
+      var uIn = Number(_selectedTask.input_tokens || 0);
+      var uCached = Number(_selectedTask.cached_input_tokens || 0);
+      var uOut = Number(_selectedTask.output_tokens || 0);
+      var uCost = Number(_selectedTask.estimated_cost_usd || 0);
+      var hasUsage = (uIn > 0 || uOut > 0 || uCost > 0);
+      if (hasUsage) {
+        var cachedPart = uCached > 0 ? (' (' + uCached.toLocaleString() + ' cached)') : '';
+        usageBadge.textContent =
+          uIn.toLocaleString() + ' in' + cachedPart + ' · ' +
+          uOut.toLocaleString() + ' out · ~$' + uCost.toFixed(4);
+      } else {
+        usageBadge.textContent = '';
+      }
+      usageFooter.classList.toggle('hidden', !hasUsage);
+    }
   }
 
   function _renderTaskHistory() {
@@ -2531,7 +2565,53 @@
     });
   }
 
+  var _globalAutonomyMode = 'balanced';
+  var _taskModeManuallyPicked = false;
+
+  function loadAutonomySettings() {
+    return apiFetch('/api/settings/autonomy')
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (!res || !res.ok) return;
+        _globalAutonomyMode = String(res.autonomy_mode || 'balanced').toLowerCase();
+        var gSel = qs('globalAutonomySelect');
+        if (gSel) gSel.value = _globalAutonomyMode;
+        var tSel = qs('taskAutonomyMode');
+        if (tSel && !_taskModeManuallyPicked) tSel.value = _globalAutonomyMode;
+        var nChk = qs('globalNotificationsToggle');
+        if (nChk) nChk.checked = (res.notifications_enabled !== false);
+      })
+      .catch(function () {});
+  }
+
+  function updateAutonomySettings(patch) {
+    return apiFetch('/api/settings/autonomy', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch || {})
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (!res || !res.ok) {
+          showToast(formatApiError(res, null, 'Failed updating autonomy settings'));
+          return;
+        }
+        _globalAutonomyMode = String(res.autonomy_mode || 'balanced').toLowerCase();
+        var gSel = qs('globalAutonomySelect');
+        if (gSel) gSel.value = _globalAutonomyMode;
+        var tSel = qs('taskAutonomyMode');
+        if (tSel && !_taskModeManuallyPicked) tSel.value = _globalAutonomyMode;
+        var nChk = qs('globalNotificationsToggle');
+        if (nChk) nChk.checked = (res.notifications_enabled !== false);
+        showToast('Autonomy: ' + _globalAutonomyMode + (res.notifications_enabled ? ' · toasts on' : ' · toasts off'));
+      })
+      .catch(function () {
+        showToast('Failed updating autonomy settings');
+      });
+  }
+
   function loadTasksList() {
+    loadAutonomySettings();
     return apiFetch('/api/tasks?limit=30')
       .then(function (r) { return r.json(); })
       .then(function (res) {
@@ -2592,6 +2672,10 @@
       _renderActiveTask();
       return;
     }
+    if (evType === 'approval_voice_blocked') {
+      showToast(String(payload.message || 'Manual HUD approval required for HIGH_RISK action.'));
+      return;
+    }
     if (evType === 'planning' && _selectedTask) {
       _selectedTask.display_status = 'planning';
       if (payload.model) _selectedTask.active_model = payload.model;
@@ -2605,6 +2689,7 @@
     if (evType === 'done') {
       _pendingTaskApproval = null;
       if (_selectedTask) {
+        _selectedTask.is_active = false;
         if (payload && payload.status) _selectedTask.status = payload.status;
         if (payload && typeof payload.final_output === 'string' && payload.final_output.trim()) {
           _selectedTask.final_output = payload.final_output;
@@ -2716,6 +2801,8 @@
     }
     var enableBrowser = Boolean(qs('taskEnableBrowser') && qs('taskEnableBrowser').checked);
     var enableUia = Boolean(qs('taskEnableUia') && qs('taskEnableUia').checked);
+    var enableVision = Boolean(qs('taskEnableVision') && qs('taskEnableVision').checked);
+    var autonomyMode = (qs('taskAutonomyMode') && qs('taskAutonomyMode').value) || _globalAutonomyMode || 'balanced';
     if (inp) inp.value = '';
 
     apiFetch('/api/tasks', {
@@ -2724,7 +2811,9 @@
       body: JSON.stringify({
         goal: goal,
         enable_browser: enableBrowser,
-        enable_uia: enableUia
+        enable_uia: enableUia,
+        enable_vision: enableVision,
+        autonomy_mode: autonomyMode
       })
     })
       .then(function (r) { return r.json(); })
@@ -2791,7 +2880,7 @@
       .catch(function () {});
   }
 
-  function submitTaskApproval(decision) {
+  function submitTaskApproval(decision, allowSimilar) {
     if (!_selectedTaskId || !_pendingTaskApproval || !_pendingTaskApproval.approval_id) return;
     var appr = _pendingTaskApproval;
     var isHigh = String(appr.tier || '').toUpperCase() === 'HIGH_RISK';
@@ -2801,13 +2890,15 @@
       showToast('Confirm the HIGH_RISK checkbox first');
       return;
     }
+    var useAllowSimilar = Boolean(decision === 'approve' && !isHigh && allowSimilar);
     var url = '/api/tasks/' + encodeURIComponent(_selectedTaskId) + '/approvals/' + encodeURIComponent(appr.approval_id);
     apiFetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         decision: decision,
-        confirm_high_risk: confirmedHigh
+        confirm_high_risk: confirmedHigh,
+        allow_similar_for_task: useAllowSimilar
       })
     })
       .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); })
@@ -3446,6 +3537,14 @@
     applyState(_currentState, _currentMuted, currentOfflineMode, currentOfflineMode ? 'local' : 'cloud', _liveCallActive);
 
     if (qs('setResponseStyle')) qs('setResponseStyle').value = s.response_style === 'concise' ? 'concise' : 'detailed';
+    if (qs('setApiTier')) {
+      var at = String(s.api_tier || 'free').toLowerCase();
+      qs('setApiTier').value = ['free', 'paid', 'paid_priority'].indexOf(at) !== -1 ? at : 'free';
+    }
+    if (qs('setBrowserProfileMode')) {
+      var bpm = String(s.browser_profile_mode || 'persistent').toLowerCase();
+      qs('setBrowserProfileMode').value = ['persistent', 'isolated', 'extension'].indexOf(bpm) !== -1 ? bpm : 'persistent';
+    }
     populateModelSelect(qs('setOllamaSelect'), models, activeModel);
     qs('setOllamaCustom').value = activeModel;
     if (data && data.ollama_installed !== undefined) {
@@ -3720,6 +3819,8 @@
       user_context: qs('setUserContext').value.trim(),
       default_mode: setDefaultModeVal,
       cloud_model_mode: qs('setCloudModelMode') ? (qs('setCloudModelMode').value || 'auto') : 'auto',
+      api_tier: qs('setApiTier') ? (qs('setApiTier').value || 'free') : 'free',
+      browser_profile_mode: qs('setBrowserProfileMode') ? (qs('setBrowserProfileMode').value || 'persistent') : 'persistent',
       response_style: qs('setResponseStyle') ? (qs('setResponseStyle').value || 'detailed') : 'detailed',
       theme_mode: themeMode,
       accent_color: accentColor,
@@ -4430,8 +4531,28 @@
     onClick(qs('chatTaskResumeBtn'), function () { resumeTaskById(_selectedTaskId); });
     onClick(qs('chatTaskCancelBtn'), cancelSelectedTask);
     onClick(qs('chatTaskOpenBtn'), function () { switchView('tasks'); });
-    onClick(qs('taskApprovalApproveBtn'), function () { submitTaskApproval('approve'); });
-    onClick(qs('taskApprovalDenyBtn'), function () { submitTaskApproval('deny'); });
+    onClick(qs('taskApprovalApproveBtn'), function () { submitTaskApproval('approve', false); });
+    onClick(qs('taskApprovalAllowSimilarBtn'), function () { submitTaskApproval('approve', true); });
+    onClick(qs('taskApprovalDenyBtn'), function () { submitTaskApproval('deny', false); });
+    var gAutoSel = qs('globalAutonomySelect');
+    if (gAutoSel) {
+      gAutoSel.addEventListener('change', function () {
+        _taskModeManuallyPicked = false;
+        updateAutonomySettings({ autonomy_mode: gAutoSel.value });
+      });
+    }
+    var tAutoSel = qs('taskAutonomyMode');
+    if (tAutoSel) {
+      tAutoSel.addEventListener('change', function () {
+        _taskModeManuallyPicked = true;
+      });
+    }
+    var gNotifChk = qs('globalNotificationsToggle');
+    if (gNotifChk) {
+      gNotifChk.addEventListener('change', function () {
+        updateAutonomySettings({ notifications_enabled: Boolean(gNotifChk.checked) });
+      });
+    }
     var hrCheck = qs('taskHighRiskConfirmCheck');
     if (hrCheck) {
       hrCheck.addEventListener('change', function () {
@@ -4537,6 +4658,67 @@
 
     onClick(qs('factoryResetBtn'), triggerFactoryReset);
     onClick(qs('saveSettingsBtn'), saveSettingsForm);
+    var apiTierSel = qs('setApiTier');
+    if (apiTierSel) {
+      apiTierSel.addEventListener('change', function () {
+        apiFetch('/api/settings/api-tier', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ api_tier: apiTierSel.value })
+        })
+          .then(function (r) { return r.json(); })
+          .then(function (res) {
+            if (!res || !res.ok) {
+              showToast(formatApiError(res, null, 'Failed updating API tier'));
+              return;
+            }
+            var envBadge = qs('apiTierEnvBadge');
+            if (envBadge) envBadge.classList.toggle('hidden', !res.env_override);
+            showToast('API Tier: ' + String(res.api_tier || apiTierSel.value));
+          })
+          .catch(function () { showToast('Failed updating API tier'); });
+      });
+    }
+    var bpSel = qs('setBrowserProfileMode');
+    if (bpSel) {
+      bpSel.addEventListener('change', function () {
+        apiFetch('/api/settings/browser-profile', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ browser_profile_mode: bpSel.value })
+        })
+          .then(function (r) { return r.json(); })
+          .then(function (res) {
+            if (!res || !res.ok) {
+              setInlineMsg('browserProfileStatusMsg', formatApiError(res, null, 'Failed updating browser profile'), 'err');
+              return;
+            }
+            setInlineMsg('browserProfileStatusMsg', 'Browser profile: ' + res.browser_profile_mode, 'ok');
+          })
+          .catch(function () {
+            setInlineMsg('browserProfileStatusMsg', 'Failed updating browser profile', 'err');
+          });
+      });
+    }
+    onClick(qs('openJarvisBrowserBtn'), function () {
+      setInlineMsg('browserProfileStatusMsg', 'Launching Jarvis browser for sign-in...', '');
+      apiFetch('/api/browser/open-signin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({})
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (res) {
+          if (!res || !res.ok) {
+            setInlineMsg('browserProfileStatusMsg', formatApiError(res, null, 'Failed launching browser'), 'err');
+            return;
+          }
+          setInlineMsg('browserProfileStatusMsg', 'Opened ' + (res.exe || 'browser') + ' on persistent profile. Sign in, then close it before running tasks.', 'ok');
+        })
+        .catch(function () {
+          setInlineMsg('browserProfileStatusMsg', 'Failed launching browser', 'err');
+        });
+    });
     onClick(qs('wizModeCloud'), function () { setWizMode('cloud'); });
     onClick(qs('wizModeLocal'), function () { setWizMode('local'); });
     onClick(qs('finishSetupBtn'), finishSetup);

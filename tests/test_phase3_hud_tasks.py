@@ -483,8 +483,11 @@ def test_pause_resume_cancel_and_timeout_cleanup(isolated_data_dir: Path) -> Non
         approval_timeout_s=5.0,
     )
     try:
-        # 1) Pause wakes pending approval immediately
-        tid = auth.post("/api/tasks", json={"goal": "Pause test", "enable_browser": True}).json()["task_id"]
+        # 1) Pause wakes pending approval immediately (strict mode so non-sensitive 'Continue' prompts)
+        tid = auth.post(
+            "/api/tasks",
+            json={"goal": "Pause test", "enable_browser": True, "autonomy_mode": "strict"},
+        ).json()["task_id"]
         assert _wait_until(lambda: mgr.broker.get_pending_approval(tid) is not None)
         t0 = time.monotonic()
         r_pause = auth.post(f"/api/tasks/{tid}/pause")

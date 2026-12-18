@@ -27,6 +27,7 @@ from contextlib import AsyncExitStack
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import threading
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, TextIO, Tuple
@@ -37,9 +38,14 @@ from mcp import Client, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from jarvis.core import paths
-from jarvis.security.secrets_manager import redact_secrets
+from jarvis.security.secrets_manager import get_secret, redact_secrets
 
 DEFAULT_PLAYWRIGHT_MCP_PACKAGE = "@playwright/mcp@latest"
+BROWSER_PROFILE_MODES: Tuple[str, ...] = ("persistent", "isolated", "extension")
+DEFAULT_BROWSER_PROFILE_MODE = "persistent"
+DEFAULT_WARM_IDLE_TIMEOUT_S = 300.0
+DEFAULT_SIGNIN_URL = "https://accounts.google.com"
+SIGNIN_BROWSER_LOCK_MESSAGE = "Close the Jarvis Sign-In browser window before running browser tasks"
 DEFAULT_MAX_SNAPSHOT_CHARS = 12_000
 MAX_SNAPSHOT_CHARS_LIMIT = 50_000
 DEFAULT_CONNECT_TIMEOUT_S = 60.0
@@ -52,6 +58,9 @@ BROWSER_SAFE_READ_TOOLS: Tuple[str, ...] = (
     "browser_navigate_back",
     "browser_wait_for",
     "browser_close",
+)
+BROWSER_OPTIONAL_READ_TOOLS: Tuple[str, ...] = (
+    "browser_find",
 )
 BROWSER_MUTATION_TOOLS: Tuple[str, ...] = (
     "browser_click",
@@ -67,10 +76,23 @@ BLOCKED_BROWSER_TOOL_NAMES: frozenset[str] = frozenset({
 BLOCKED_BROWSER_TOOL_PREFIXES: Tuple[str, ...] = ("webmcp_",)
 
 _ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
+_PROFILE_LOCK_ERROR_PATTERNS: Tuple[str, ...] = (
+    "processsingleton",
+    "singletonlock",
+    "profile is already in use",
+    "profile appears to be in use",
+    "browser is already in use",
+    "user data directory is already in use",
+    "already running",
+)
 
 # Weak-ref registry so unclosed managers are cleaned up on interpreter exit without leaking references.
 _ACTIVE_MANAGERS: "weakref.WeakSet[PlaywrightMCPManager]" = weakref.WeakSet()
 _ACTIVE_LOCK = threading.Lock()
+
+# Tracks sign-in browser Popen handles launched by launch_signin_browser(), keyed by normalized profile dir.
+_SIGNIN_PROCS_LOCK = threading.Lock()
+_SIGNIN_PROCS: Dict[str, List[subprocess.Popen[Any]]] = {}
 
 
 def _cleanup_active_managers() -> None:
@@ -141,25 +163,176 @@ def resolve_npx_executable() -> str:
     )
 
 
+def normalize_browser_profile_mode(
+    value: Optional[str],
+    *,
+    default: str = DEFAULT_BROWSER_PROFILE_MODE,
+    strict_validation: bool = False,
+) -> str:
+    """Normalize browser profile mode to ``persistent``, ``isolated``, or ``extension``."""
+    raw = str(value if value is not None else "").strip().lower()
+    if not raw:
+        return default
+    if raw in BROWSER_PROFILE_MODES:
+        return raw
+    if strict_validation:
+        raise ValueError(
+            f"Invalid browser_profile_mode '{value}'. Expected one of: {', '.join(BROWSER_PROFILE_MODES)}."
+        )
+    return default
+
+
+def resolve_browser_profile_mode(explicit: Optional[str] = None) -> str:
+    """Resolve effective profile mode: explicit arg -> settings.json -> ``'persistent'``."""
+    if explicit is not None and str(explicit).strip():
+        return normalize_browser_profile_mode(explicit, strict_validation=True)
+    try:
+        from jarvis.core.settings_store import load_settings
+
+        settings = load_settings()
+        return normalize_browser_profile_mode(
+            settings.get("browser_profile_mode"),
+            default=DEFAULT_BROWSER_PROFILE_MODE,
+        )
+    except Exception:
+        return DEFAULT_BROWSER_PROFILE_MODE
+
+
+def resolve_browser_profile_dir(explicit: Optional[str | Path] = None) -> Path:
+    """Resolve persistent Playwright browser profile directory (respects ``JARVIS_DATA_DIR``)."""
+    if explicit is not None and str(explicit).strip():
+        return Path(explicit)
+    override = os.environ.get("JARVIS_DATA_DIR", "").strip()
+    if override:
+        return Path(override) / "browser_profile"
+    return paths.BROWSER_PROFILE_DIR
+
+
+def load_extension_token() -> str:
+    """Load optional ``PLAYWRIGHT_MCP_EXTENSION_TOKEN`` from DPAPI vault or env var."""
+    for vault_key in ("playwright_mcp_extension_token", "PLAYWRIGHT_MCP_EXTENSION_TOKEN"):
+        try:
+            tok = str(get_secret(vault_key) or "").strip()
+            if tok:
+                return tok
+        except Exception:
+            pass
+    return str(os.environ.get("PLAYWRIGHT_MCP_EXTENSION_TOKEN", "") or "").strip()
+
+
 def build_playwright_mcp_args(
     *,
+    profile_mode: Optional[str] = None,
+    user_data_dir: Optional[str | Path] = None,
     headless: bool = False,
     package: str = DEFAULT_PLAYWRIGHT_MCP_PACKAGE,
     output_dir: Optional[str | Path] = None,
     extra_args: Optional[Sequence[str]] = None,
 ) -> List[str]:
-    """Build stdio launch arguments for ``@playwright/mcp`` with safety flags enforced."""
-    args: List[str] = [str(package or DEFAULT_PLAYWRIGHT_MCP_PACKAGE).strip(), "--isolated", "--no-webmcp"]
+    """Build stdio launch args for ``@playwright/mcp`` with mutually exclusive profile flags.
+
+    Modes:
+      - ``"persistent"`` (default): ``--user-data-dir=<dir> --no-webmcp`` (never ``--isolated``).
+      - ``"isolated"``: ``--isolated --no-webmcp``.
+      - ``"extension"``: ``--extension --no-webmcp`` (never ``--isolated`` or ``--user-data-dir``).
+    """
+    eff_mode = normalize_browser_profile_mode(profile_mode, default=DEFAULT_BROWSER_PROFILE_MODE)
+    args: List[str] = [str(package or DEFAULT_PLAYWRIGHT_MCP_PACKAGE).strip()]
+    if eff_mode == "persistent":
+        eff_dir = resolve_browser_profile_dir(user_data_dir)
+        args.extend([f"--user-data-dir={eff_dir}", "--no-webmcp"])
+    elif eff_mode == "isolated":
+        args.extend(["--isolated", "--no-webmcp"])
+    else:
+        args.extend(["--extension", "--no-webmcp"])
+
     if headless:
         args.append("--headless")
     if output_dir is not None and str(output_dir).strip():
         args.extend(["--output-dir", str(output_dir)])
     if extra_args:
+        forbidden_prefixes = ("--isolated", "--extension", "--user-data-dir")
         for item in extra_args:
             val = str(item).strip()
-            if val and val not in args:
+            if not val:
+                continue
+            if any(val == p or val.startswith(f"{p}=") for p in forbidden_prefixes):
+                continue
+            if val not in args:
                 args.append(val)
     return args
+
+
+def _normalize_profile_key(profile_dir: str | Path) -> str:
+    return os.path.normcase(os.path.abspath(str(profile_dir)))
+
+
+def _is_proc_alive(proc: Any) -> bool:
+    try:
+        return proc is not None and proc.poll() is None
+    except Exception:
+        return False
+
+
+def _is_profile_lock_error(message: str) -> bool:
+    low = str(message or "").lower()
+    return any(pat in low for pat in _PROFILE_LOCK_ERROR_PATTERNS)
+
+
+def is_signin_browser_running(user_data_dir: Optional[str | Path] = None) -> bool:
+    """Return True if a Jarvis Sign-In browser launched for ``user_data_dir`` is still running."""
+    key = _normalize_profile_key(resolve_browser_profile_dir(user_data_dir))
+    with _SIGNIN_PROCS_LOCK:
+        procs = _SIGNIN_PROCS.get(key)
+        if not procs:
+            return False
+        alive = [p for p in procs if _is_proc_alive(p)]
+        if alive:
+            _SIGNIN_PROCS[key] = alive
+            return True
+        _SIGNIN_PROCS.pop(key, None)
+        return False
+
+
+def launch_signin_browser(
+    url: str = DEFAULT_SIGNIN_URL,
+    *,
+    user_data_dir: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Launch Chrome/Edge windowlessly on the persistent Jarvis browser profile for manual sign-in."""
+    from jarvis.tools.actions import _find_chromium_exe
+
+    ok, checked_url = validate_navigation_url(url or DEFAULT_SIGNIN_URL)
+    if not ok:
+        return {"ok": False, "error": checked_url}
+    exe = _find_chromium_exe()
+    if not exe:
+        return {"ok": False, "error": "Could not find chrome.exe or msedge.exe on this PC."}
+    eff_dir = resolve_browser_profile_dir(user_data_dir)
+    eff_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        exe,
+        f"--user-data-dir={eff_dir}",
+        "--no-first-run",
+        "--start-maximized",
+        checked_url,
+    ]
+    kwargs: Dict[str, Any] = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = 0x08000000
+    proc = subprocess.Popen(cmd, **kwargs)
+    key = _normalize_profile_key(eff_dir)
+    with _SIGNIN_PROCS_LOCK:
+        existing = [p for p in _SIGNIN_PROCS.get(key, []) if _is_proc_alive(p)]
+        existing.append(proc)
+        _SIGNIN_PROCS[key] = existing
+    return {
+        "ok": True,
+        "status": "launched",
+        "exe": Path(exe).name,
+        "profile_dir": str(eff_dir),
+        "url": checked_url,
+    }
 
 
 def _extract_tool_input_properties(tool_obj: Any) -> Dict[str, Any]:
@@ -289,6 +462,8 @@ class PlaywrightMCPManager:
         self,
         *,
         headless: bool = False,
+        profile_mode: Optional[str] = None,
+        user_data_dir: Optional[str | Path] = None,
         package: str = DEFAULT_PLAYWRIGHT_MCP_PACKAGE,
         extra_args: Optional[Sequence[str]] = None,
         output_dir: Optional[str | Path] = None,
@@ -302,6 +477,8 @@ class PlaywrightMCPManager:
         npx_resolver: Optional[Callable[[], str]] = None,
     ) -> None:
         self.headless = bool(headless)
+        self.profile_mode: str = resolve_browser_profile_mode(profile_mode)
+        self._user_data_dir: Optional[Path] = Path(user_data_dir) if user_data_dir is not None else None
         self.package = str(package or DEFAULT_PLAYWRIGHT_MCP_PACKAGE).strip()
         self.extra_args: Tuple[str, ...] = tuple(str(a) for a in (extra_args or ()))
         self._output_dir: Optional[Path] = Path(output_dir) if output_dir is not None else None
@@ -332,6 +509,14 @@ class PlaywrightMCPManager:
         with self._state_lock:
             return self._client is not None
 
+    def has_tool(self, tool_name: str) -> bool:
+        """Return True if ``list_tools()`` advertised the given allowed tool name."""
+        name = str(tool_name or "").strip()
+        if not name or is_blocked_browser_tool(name):
+            return False
+        with self._state_lock:
+            return bool(self._available_tools and name in self._available_tools)
+
     def get_tool_schema_properties(self, tool_name: str) -> Optional[Dict[str, Any]]:
         """Return cached ``inputSchema['properties']`` dict for an allowed MCP tool."""
         with self._state_lock:
@@ -345,7 +530,23 @@ class PlaywrightMCPManager:
             eff_output_dir.mkdir(parents=True, exist_ok=True)
         except OSError:
             pass
+        eff_user_data_dir: Optional[Path] = None
+        if self.profile_mode == "persistent":
+            eff_user_data_dir = resolve_browser_profile_dir(self._user_data_dir)
+            try:
+                eff_user_data_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+        eff_env = dict(self._env) if self._env is not None else None
+        if self.profile_mode == "extension":
+            ext_tok = load_extension_token()
+            if ext_tok:
+                if eff_env is None:
+                    eff_env = dict(os.environ)
+                eff_env["PLAYWRIGHT_MCP_EXTENSION_TOKEN"] = ext_tok
         args = build_playwright_mcp_args(
+            profile_mode=self.profile_mode,
+            user_data_dir=eff_user_data_dir,
             headless=self.headless,
             package=self.package,
             output_dir=eff_output_dir,
@@ -354,7 +555,7 @@ class PlaywrightMCPManager:
         return StdioServerParameters(
             command=command,
             args=args,
-            env=self._env,
+            env=eff_env,
             cwd=self._cwd,
         )
 
@@ -401,9 +602,20 @@ class PlaywrightMCPManager:
                 future.cancel()
             raise
 
+    def _format_error(self, exc: BaseException) -> str:
+        msg = str(exc or "")
+        if self.profile_mode == "persistent" and (
+            msg == SIGNIN_BROWSER_LOCK_MESSAGE or _is_profile_lock_error(msg)
+        ):
+            return SIGNIN_BROWSER_LOCK_MESSAGE
+        return redact_secrets(f"{type(exc).__name__}: {exc}")
+
     async def _async_ensure_connected(self) -> Any:
         if self._client is not None:
             return self._client
+
+        if self.profile_mode == "persistent" and is_signin_browser_running(self._user_data_dir):
+            raise RuntimeError(SIGNIN_BROWSER_LOCK_MESSAGE)
 
         params = self._build_server_params()
         self.last_server_params = params
@@ -487,7 +699,11 @@ class PlaywrightMCPManager:
             names = self._run_coro(_op(), timeout=self.connect_timeout_s)
             return {"ok": True, "tools": names, "count": len(names)}
         except Exception as exc:
-            return {"ok": False, "error": redact_secrets(f"{type(exc).__name__}: {exc}")}
+            err_msg = self._format_error(exc)
+            out: Dict[str, Any] = {"ok": False, "error": err_msg}
+            if err_msg == SIGNIN_BROWSER_LOCK_MESSAGE:
+                out["profile_locked"] = True
+            return out
 
     def call_tool(
         self,
@@ -521,7 +737,12 @@ class PlaywrightMCPManager:
                 "output": text,
             }
             if is_err:
-                payload["error"] = text or f"Browser tool '{name}' reported an error."
+                if self.profile_mode == "persistent" and _is_profile_lock_error(text):
+                    payload["output"] = SIGNIN_BROWSER_LOCK_MESSAGE
+                    payload["error"] = SIGNIN_BROWSER_LOCK_MESSAGE
+                    payload["profile_locked"] = True
+                else:
+                    payload["error"] = text or f"Browser tool '{name}' reported an error."
             structured = getattr(result, "structured_content", None)
             if structured is not None:
                 payload["structured"] = structured
@@ -532,11 +753,15 @@ class PlaywrightMCPManager:
         except Exception as exc:
             # Drop broken session state cleanly so a subsequent call won't hang on a dead pipe.
             self.close()
-            return {
+            err_msg = self._format_error(exc)
+            out: Dict[str, Any] = {
                 "ok": False,
                 "tool": name,
-                "error": redact_secrets(f"{type(exc).__name__}: {exc}"),
+                "error": err_msg,
             }
+            if err_msg == SIGNIN_BROWSER_LOCK_MESSAGE:
+                out["profile_locked"] = True
+            return out
 
     def close(self, *, call_remote_close: bool = True) -> bool:
         """Cleanly shut down the Playwright-MCP subprocess and background event loop.
@@ -676,8 +901,18 @@ def build_browser_tool_map(manager: PlaywrightMCPManager) -> Dict[str, Callable[
             return {"ok": False, "error": "Provide 'text' or 'time_seconds' to wait for."}
         return manager.call_tool("browser_wait_for", args)
 
+    def browser_find(query: str) -> Dict[str, Any]:
+        """Search the current browser page snapshot for matching text or elements."""
+        q_str = str(query or "").strip()
+        if not q_str:
+            return {"ok": False, "error": "Search 'query' must not be empty."}
+        props = manager.get_tool_schema_properties("browser_find") or {}
+        if "text" in props and "query" not in props:
+            return manager.call_tool("browser_find", {"text": q_str})
+        return manager.call_tool("browser_find", {"query": q_str})
+
     def browser_close() -> Dict[str, Any]:
-        """Close the isolated Playwright browser session and stop its MCP subprocess."""
+        """Close the Playwright browser session and stop its MCP subprocess."""
         if not manager.is_connected:
             manager.close(call_remote_close=False)
             return {"ok": True, "closed": False, "message": "Browser session was not active."}
@@ -694,14 +929,22 @@ def build_browser_tool_map(manager: PlaywrightMCPManager) -> Dict[str, Callable[
         "browser_wait_for": browser_wait_for,
         "browser_close": browser_close,
     }
+    if manager.has_tool("browser_find"):
+        candidates["browser_find"] = browser_find
     return {k: v for k, v in candidates.items() if not is_blocked_browser_tool(k)}
 
 
 __all__ = [
     "DEFAULT_PLAYWRIGHT_MCP_PACKAGE",
+    "BROWSER_PROFILE_MODES",
+    "DEFAULT_BROWSER_PROFILE_MODE",
+    "DEFAULT_WARM_IDLE_TIMEOUT_S",
+    "DEFAULT_SIGNIN_URL",
+    "SIGNIN_BROWSER_LOCK_MESSAGE",
     "DEFAULT_MAX_SNAPSHOT_CHARS",
     "MAX_SNAPSHOT_CHARS_LIMIT",
     "BROWSER_SAFE_READ_TOOLS",
+    "BROWSER_OPTIONAL_READ_TOOLS",
     "BROWSER_MUTATION_TOOLS",
     "BROWSER_TOOL_NAMES",
     "BLOCKED_BROWSER_TOOL_NAMES",
@@ -711,7 +954,13 @@ __all__ = [
     "filter_allowed_browser_tools",
     "validate_navigation_url",
     "resolve_npx_executable",
+    "normalize_browser_profile_mode",
+    "resolve_browser_profile_mode",
+    "resolve_browser_profile_dir",
+    "load_extension_token",
     "build_playwright_mcp_args",
+    "is_signin_browser_running",
+    "launch_signin_browser",
     "adapt_browser_tool_args",
     "truncate_snapshot",
     "build_browser_tool_map",

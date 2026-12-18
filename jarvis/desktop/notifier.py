@@ -1,0 +1,390 @@
+"""Thread-safe, non-blocking native Windows Toast Notifier for Jarvis.
+
+Uses ``windows-toasts`` (WinRT ``InteractableWindowsToaster`` with graceful
+fallback to ``WindowsToaster``) and safely degrades to a no-op off Windows,
+when disabled in settings, during headless/CI runs, or whenever toast delivery
+fails.
+
+Security guarantees:
+  - ``CONFIRM`` approval toasts attach inline ``Approve`` and ``Deny`` buttons
+    (when the interactive WinRT backend is active).
+  - ``HIGH_RISK`` approval toasts NEVER include an inline Approve button;
+    clicking the toast body only opens/focuses the Jarvis HUD.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import sys
+import threading
+from typing import Any, Callable, Dict, Mapping, Optional
+
+from jarvis.security.secrets_manager import redact_secrets
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_APP_NAME = "Jarvis"
+HUD_SHOW_EVENT_NAME = r"Local\JarvisHudShowEvent"
+
+
+def _default_notifications_enabled() -> bool:
+    try:
+        from jarvis.core.settings_store import load_settings
+
+        return bool(load_settings().get("notifications_enabled", True))
+    except Exception:
+        return True
+
+
+def is_hud_window_focused(title_hint: str = "Jarvis") -> bool:
+    """Return True if the active Windows foreground window title contains ``title_hint``."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False
+        length = int(user32.GetWindowTextLengthW(hwnd) or 0)
+        if length <= 0:
+            return False
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        return title_hint.lower() in str(buf.value or "").lower()
+    except Exception:
+        return False
+
+
+def bring_hud_to_front() -> bool:
+    """Signal the existing ``Local\\JarvisHudShowEvent`` so the Jarvis HUD rises to foreground."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        EVENT_MODIFY_STATE = 0x0002
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenEventW(EVENT_MODIFY_STATE, False, HUD_SHOW_EVENT_NAME)
+        if not handle:
+            return False
+        try:
+            return bool(kernel32.SetEvent(handle))
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return False
+
+
+def _clip(text: str, limit: int = 140) -> str:
+    clean = " ".join(redact_secrets(str(text or "")).split())
+    return (clean[:limit].rstrip() + "...") if len(clean) > limit else clean
+
+
+def _load_windows_toasts_module() -> Optional[Any]:
+    try:
+        import windows_toasts  # type: ignore[import-untyped]
+
+        return windows_toasts
+    except Exception:
+        return None
+
+
+class WindowsNotifier:
+    """Non-blocking wrapper around ``windows-toasts`` with strict HIGH_RISK button guards."""
+
+    def __init__(
+        self,
+        *,
+        app_name: str = DEFAULT_APP_NAME,
+        is_enabled_fn: Optional[Callable[[], bool]] = None,
+        is_hud_focused_fn: Optional[Callable[[], bool]] = None,
+        focus_hud_fn: Optional[Callable[[], Any]] = None,
+        toaster_factory: Optional[Callable[[str], Any]] = None,
+        async_dispatch: bool = True,
+    ) -> None:
+        self.app_name = str(app_name or DEFAULT_APP_NAME).strip() or DEFAULT_APP_NAME
+        self._is_enabled_fn = is_enabled_fn or _default_notifications_enabled
+        self._is_hud_focused_fn = is_hud_focused_fn or is_hud_window_focused
+        self._focus_hud_fn = focus_hud_fn or bring_hud_to_front
+        self._toaster_factory = toaster_factory
+        self._async_dispatch = bool(async_dispatch)
+        self._lock = threading.Lock()
+        self._toaster: Any = None
+        self._interactive: bool = False
+        self._wt_mod: Any = None
+        self._init_attempted: bool = False
+
+    def is_enabled(self) -> bool:
+        try:
+            return bool(self._is_enabled_fn())
+        except Exception:
+            return True
+
+    def is_hud_focused(self) -> bool:
+        try:
+            return bool(self._is_hud_focused_fn())
+        except Exception:
+            return False
+
+    def focus_hud(self) -> bool:
+        try:
+            res = self._focus_hud_fn()
+            return True if res is None else bool(res)
+        except Exception as exc:
+            logger.debug("HUD focus callback failed: %s", redact_secrets(str(exc)))
+            return False
+
+    def _ensure_toaster(self) -> tuple[Any, bool, Any]:
+        """Lazily initialize the toast backend; returns ``(toaster, interactive, module)``."""
+        with self._lock:
+            if self._init_attempted:
+                return self._toaster, self._interactive, self._wt_mod
+            self._init_attempted = True
+
+            if self._toaster_factory is not None:
+                try:
+                    built = self._toaster_factory(self.app_name)
+                    if isinstance(built, tuple) and len(built) == 2:
+                        self._toaster, self._interactive = built[0], bool(built[1])
+                    else:
+                        self._toaster = built
+                        self._interactive = True
+                    self._wt_mod = _load_windows_toasts_module()
+                except Exception as exc:
+                    logger.warning("Custom toast backend init failed: %s", redact_secrets(str(exc)))
+                    self._toaster = None
+                    self._interactive = False
+                return self._toaster, self._interactive, self._wt_mod
+
+            if sys.platform != "win32" or os.environ.get("PYTEST_CURRENT_TEST"):
+                return None, False, None
+
+            wt = _load_windows_toasts_module()
+            if wt is None:
+                return None, False, None
+
+            self._wt_mod = wt
+            try:
+                self._toaster = wt.InteractableWindowsToaster(self.app_name)
+                self._interactive = True
+            except Exception:
+                try:
+                    self._toaster = wt.WindowsToaster(self.app_name)
+                    self._interactive = False
+                except Exception as exc:
+                    logger.warning("Windows toast backend unavailable: %s", redact_secrets(str(exc)))
+                    self._toaster = None
+                    self._interactive = False
+            return self._toaster, self._interactive, self._wt_mod
+
+    def _build_toast(
+        self,
+        *,
+        title: str,
+        body: str,
+        buttons: Optional[list[tuple[str, str]]] = None,
+        on_activated: Optional[Callable[[Any], None]] = None,
+        wt_mod: Any = None,
+    ) -> Any:
+        if wt_mod is not None and hasattr(wt_mod, "Toast"):
+            actions = []
+            if buttons and hasattr(wt_mod, "ToastButton"):
+                for label, arg in buttons:
+                    actions.append(wt_mod.ToastButton(content=label, arguments=arg))
+            toast = wt_mod.Toast(
+                text_fields=[title, body],
+                actions=actions,
+                on_activated=on_activated,
+            )
+            return toast
+        # Fallback plain dict representation for custom mocked toaster backends without windows-toasts.
+        return {
+            "title": title,
+            "body": body,
+            "buttons": [{"label": lbl, "arguments": arg} for lbl, arg in (buttons or ())],
+            "on_activated": on_activated,
+        }
+
+    def _dispatch_send(
+        self,
+        *,
+        title: str,
+        body: str,
+        buttons: Optional[list[tuple[str, str]]] = None,
+        on_activated: Optional[Callable[[Any], None]] = None,
+    ) -> bool:
+        def _send() -> bool:
+            try:
+                toaster, interactive, wt_mod = self._ensure_toaster()
+                if toaster is None:
+                    return False
+                eff_buttons = buttons if interactive else None
+                toast = self._build_toast(
+                    title=title,
+                    body=body,
+                    buttons=eff_buttons,
+                    on_activated=on_activated,
+                    wt_mod=wt_mod,
+                )
+                toaster.show_toast(toast)
+                return True
+            except Exception as exc:
+                logger.warning("Windows toast notification failed: %s", redact_secrets(str(exc)))
+                return False
+
+        if self._async_dispatch:
+            t = threading.Thread(target=_send, daemon=True, name="jarvis-toast")
+            t.start()
+            return True
+        return _send()
+
+    def notify_approval_required(
+        self,
+        approval: Mapping[str, Any],
+        *,
+        on_decision: Optional[Callable[[str, str, str], Any]] = None,
+        on_focus: Optional[Callable[[], Any]] = None,
+    ) -> bool:
+        """Fire a toast notification for a pending task approval.
+
+        - ``CONFIRM``: attaches inline ``Approve`` and ``Deny`` buttons when interactive.
+        - ``HIGH_RISK``: NEVER attaches an inline Approve button — clicking only focuses the HUD.
+        """
+        if not self.is_enabled():
+            return False
+
+        tid = str(approval.get("task_id") or "").strip()
+        aid = str(approval.get("approval_id") or "").strip()
+        tier = str(approval.get("tier") or "HIGH_RISK").strip().upper()
+        tool = str(approval.get("tool") or approval.get("tool_name") or "action").strip()
+        target = _clip(str(approval.get("target") or approval.get("prompt") or ""), limit=120)
+        is_high = tier == "HIGH_RISK"
+
+        title = "Jarvis High-Risk Approval" if is_high else "Jarvis Needs Approval"
+        body = f"{tool}: {target}" if target else tool
+        if is_high:
+            body = f"{body} (open HUD to review)"
+
+        if not self._async_dispatch:
+            toaster, interactive, _wt = self._ensure_toaster()
+            if toaster is None:
+                return False
+        else:
+            with self._lock:
+                already_failed = self._init_attempted and self._toaster is None
+                interactive = self._interactive
+            if already_failed:
+                return False
+            if self._toaster_factory is not None and not self._init_attempted:
+                toaster, interactive, _wt = self._ensure_toaster()
+                if toaster is None:
+                    return False
+
+        buttons: Optional[list[tuple[str, str]]] = None
+        if not is_high and interactive and on_decision is not None and tid and aid:
+            buttons = [
+                ("Approve", f"approve:{tid}:{aid}"),
+                ("Deny", f"deny:{tid}:{aid}"),
+            ]
+
+        def _focus() -> None:
+            if callable(on_focus):
+                try:
+                    on_focus()
+                    return
+                except Exception:
+                    pass
+            self.focus_hud()
+
+        def _on_activated(evt: Any) -> None:
+            raw_arg = str(getattr(evt, "arguments", None) or (evt.get("arguments") if isinstance(evt, Mapping) else "") or "").strip()
+            if not is_high and on_decision is not None and raw_arg.startswith(("approve:", "deny:")):
+                parts = raw_arg.split(":", 2)
+                if len(parts) == 3:
+                    action, ev_tid, ev_aid = parts
+                    try:
+                        on_decision(ev_tid, ev_aid, action)
+                    except Exception as exc:
+                        logger.warning("Toast approval callback failed: %s", redact_secrets(str(exc)))
+                    return
+            _focus()
+
+        return self._dispatch_send(
+            title=title,
+            body=body,
+            buttons=buttons,
+            on_activated=_on_activated,
+        )
+
+    def notify_task_finished(
+        self,
+        task_id: str,
+        status: str,
+        summary: str = "",
+        *,
+        goal: str = "",
+        on_focus: Optional[Callable[[], Any]] = None,
+    ) -> bool:
+        """Fire a completion/failure toast when notifications are enabled and HUD is unfocused."""
+        if not self.is_enabled():
+            return False
+        if self.is_hud_focused():
+            return False
+
+        norm_status = str(status or "").strip().lower()
+        if norm_status == "completed":
+            title = "Jarvis Task Completed"
+        elif norm_status == "failed":
+            title = "Jarvis Task Failed"
+        else:
+            return False
+
+        detail = _clip(summary or goal or f"Task {task_id} {norm_status}.", limit=150)
+
+        def _on_activated(_evt: Any) -> None:
+            if callable(on_focus):
+                try:
+                    on_focus()
+                    return
+                except Exception:
+                    pass
+            self.focus_hud()
+
+        return self._dispatch_send(
+            title=title,
+            body=detail,
+            buttons=None,
+            on_activated=_on_activated,
+        )
+
+
+_NOTIFIER_LOCK = threading.Lock()
+_DEFAULT_NOTIFIER: Optional[WindowsNotifier] = None
+
+
+def get_windows_notifier() -> WindowsNotifier:
+    global _DEFAULT_NOTIFIER
+    with _NOTIFIER_LOCK:
+        if _DEFAULT_NOTIFIER is None:
+            _DEFAULT_NOTIFIER = WindowsNotifier()
+        return _DEFAULT_NOTIFIER
+
+
+def reset_windows_notifier() -> None:
+    global _DEFAULT_NOTIFIER
+    with _NOTIFIER_LOCK:
+        _DEFAULT_NOTIFIER = None
+
+
+__all__ = [
+    "DEFAULT_APP_NAME",
+    "HUD_SHOW_EVENT_NAME",
+    "WindowsNotifier",
+    "bring_hud_to_front",
+    "get_windows_notifier",
+    "is_hud_window_focused",
+    "reset_windows_notifier",
+]

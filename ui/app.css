@@ -1809,6 +1809,92 @@ html.dark ::-webkit-scrollbar-thumb:hover {
   border: 1px solid var(--status-red-border);
   color: var(--status-red);
 }
+.approval-voice-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-full);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+.approval-voice-badge.is-voice {
+  border-color: var(--status-amber-border);
+  color: var(--status-amber);
+}
+.approval-voice-badge.is-manual {
+  border-color: var(--status-red-border);
+  color: var(--status-red);
+}
+.approval-escalated-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-full);
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid var(--status-red-border);
+  background: var(--status-red-soft);
+  color: var(--status-red);
+}
+.approval-btn-similar {
+  padding: 6px 12px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  border: 1px solid var(--status-amber-border);
+  background: var(--bg-elevated);
+  color: var(--status-amber);
+  transition: background 0.12s ease;
+}
+.approval-btn-similar:hover {
+  background: var(--status-amber-soft);
+}
+.task-global-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.task-global-mode-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.task-global-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.task-mode-select {
+  width: auto;
+  min-width: 116px;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+.task-usage-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+.task-usage-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: var(--radius-full);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
 .approval-tool {
   font-family: var(--font-mono);
   font-size: 12px;

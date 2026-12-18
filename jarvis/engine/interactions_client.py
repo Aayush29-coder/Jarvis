@@ -36,6 +36,7 @@ SDK Retry Notes (google-genai 2.34.0):
 from __future__ import annotations
 
 import asyncio
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import inspect
@@ -71,6 +72,7 @@ from jarvis.core.model_router import (
     DEEP_MODEL,
     FAST_MODEL,
     LIVE_API_VERSION,
+    NEON_MODEL,
     is_gemini_4_text_model,
     sanitize_thinking_level,
 )
@@ -87,25 +89,76 @@ logger = logging.getLogger(__name__)
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
-# Role-Based Routing chains (Free-Tier friendly + preserves planning depth)
-PLANNER_CHAIN: Tuple[str, ...] = (
+# Tier-aware API routing constants (Free vs Paid vs Paid-Priority)
+API_TIERS: Tuple[str, ...] = ("free", "paid", "paid_priority")
+DEFAULT_API_TIER = "free"
+SERVICE_TIERS: Tuple[str, ...] = ("standard", "priority", "flex")
+DEFAULT_MAX_CHAIN_CHARS = 80_000
+
+# Free-tier chains (keep gemini-3.1-flash-lite at tail before local Ollama fallback)
+FREE_PLANNER_CHAIN: Tuple[str, ...] = (
     COMPLEX_MODEL,
     "gemini-3.8-flash",
     "gemini-3.6-flash",
     FAST_MODEL,
+    "gemini-3.1-flash-lite",
+)
+FREE_EXECUTOR_CHAIN: Tuple[str, ...] = (
+    "gemini-3.6-flash",
+    "gemini-3.8-flash",
+    FAST_MODEL,
+    COMPLEX_MODEL,
     "gemini-3.1-flash-lite",
 )
 
-EXECUTOR_CHAIN: Tuple[str, ...] = (
-    "gemini-3.6-flash",
+# Paid / Paid-Priority chains
+PAID_PLANNER_CHAIN: Tuple[str, ...] = (
+    NEON_MODEL,
+    COMPLEX_MODEL,
+    "gemini-3.8-flash",
+)
+PAID_PLANNER_DEEP_CHAIN: Tuple[str, ...] = (
+    DEEP_MODEL,
+    NEON_MODEL,
+    COMPLEX_MODEL,
+    "gemini-3.8-flash",
+)
+PAID_EXECUTOR_CHAIN: Tuple[str, ...] = (
+    COMPLEX_MODEL,
     "gemini-3.8-flash",
     FAST_MODEL,
-    "gemini-3.1-flash-lite",
-    COMPLEX_MODEL,
 )
+
+# Role-based default aliases (Free-Tier safe defaults)
+PLANNER_CHAIN: Tuple[str, ...] = FREE_PLANNER_CHAIN
+EXECUTOR_CHAIN: Tuple[str, ...] = FREE_EXECUTOR_CHAIN
 
 # Backwards-compatible default alias (planner-first order)
 DEFAULT_FAILOVER_CHAIN: Tuple[str, ...] = PLANNER_CHAIN
+
+# Approximate published API pricing per 1M tokens: (input_usd, cached_input_usd, output_usd).
+# Used strictly for local observability estimates inside SQLite/HUD.
+MODEL_PRICING_PER_1M_USD: Dict[str, Tuple[float, float, float]] = {
+    DEEP_MODEL: (2.50, 0.25, 15.00),
+    NEON_MODEL: (1.25, 0.125, 7.50),
+    COMPLEX_MODEL: (0.75, 0.075, 4.50),
+    "gemini-3.8-flash": (0.30, 0.03, 1.80),
+    "gemini-3.6-flash": (0.25, 0.025, 1.50),
+    FAST_MODEL: (0.10, 0.01, 0.40),
+    "gemini-3.1-flash-lite": (0.075, 0.0075, 0.30),
+}
+_DEFAULT_PRICING_PER_1M_USD: Tuple[float, float, float] = (0.30, 0.03, 1.50)
+_SERVICE_TIER_PRICE_MULTIPLIER: Dict[str, float] = {
+    "flex": 0.5,
+    "standard": 1.0,
+    "priority": 1.5,
+}
+_FREE_RPM_FLASH_PREFIXES: Tuple[str, ...] = (
+    "gemini-3.6-flash",
+    "gemini-3.8-flash",
+    FAST_MODEL,
+    "gemini-3.1-flash-lite",
+)
 
 # SDK retry cap for google-genai==2.34.0 (prevents Issue #3260 / Retry-After sleeps).
 # _gaos._translate_retry_config treats `http_status_codes=[]` as falsy (falling back
@@ -127,9 +180,10 @@ DEFAULT_PLANNING_MIN_OUTPUT_TOKENS = 16384
 DEFAULT_MAX_TOOL_ROUNDS = 12
 MIN_REQUIRED_GENAI_VERSION = (2, 3, 0)
 
-_HIGH_ONLY_PLAN_MODELS = frozenset({COMPLEX_MODEL, DEEP_MODEL})
+_HIGH_ONLY_PLAN_MODELS = frozenset({COMPLEX_MODEL, NEON_MODEL, DEEP_MODEL})
 _NO_MINIMAL_PREFIXES = (
     COMPLEX_MODEL,
+    NEON_MODEL,
     DEEP_MODEL,
     "gemini-3.8-flash",
     "gemini-3.6-flash",
@@ -258,6 +312,12 @@ class InteractionResult:
     tool_events: List[ToolCallEvent] = field(default_factory=list)
     latency_ms: int = 0
     rounds: int = 1
+    input_tokens: int = 0
+    cached_input_tokens: int = 0
+    output_tokens: int = 0
+    thought_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    service_tier: Optional[str] = None
 
 
 def _parse_version_tuple(version_str: str) -> Tuple[int, ...]:
@@ -341,6 +401,91 @@ def build_interactions_client(
     return genai.Client(api_key=key, http_options=http_opts)
 
 
+def normalize_api_tier(
+    value: Optional[str],
+    *,
+    default: str = DEFAULT_API_TIER,
+    strict_validation: bool = False,
+) -> str:
+    """Normalize ``api_tier`` to one of ``('free', 'paid', 'paid_priority')``."""
+    raw = str(value if value is not None else "").strip().lower().replace("-", "_")
+    if not raw:
+        return default
+    if raw in API_TIERS:
+        return raw
+    if strict_validation:
+        raise ValueError(f"Invalid api_tier '{value}'. Expected one of: {', '.join(API_TIERS)}.")
+    return default
+
+
+def resolve_api_tier(explicit: Optional[str] = None) -> str:
+    """Resolve effective ``api_tier``: explicit arg -> ``JARVIS_API_TIER`` env -> settings.json -> ``'free'``."""
+    if explicit is not None and str(explicit).strip():
+        return normalize_api_tier(explicit, strict_validation=True)
+    env_tier = os.environ.get("JARVIS_API_TIER", "").strip()
+    if env_tier:
+        norm_env = normalize_api_tier(env_tier, default="")
+        if norm_env in API_TIERS:
+            return norm_env
+    try:
+        from jarvis.core.settings_store import load_settings
+
+        settings = load_settings()
+        return normalize_api_tier(settings.get("api_tier"), default=DEFAULT_API_TIER)
+    except Exception:
+        return DEFAULT_API_TIER
+
+
+def normalize_service_tier(
+    value: Optional[str],
+    *,
+    strict_validation: bool = False,
+) -> Optional[str]:
+    """Normalize optional Interactions API ``service_tier`` (``standard``/``priority``/``flex``)."""
+    raw = str(value if value is not None else "").strip().lower()
+    if not raw:
+        return None
+    if raw in SERVICE_TIERS:
+        return raw
+    if strict_validation:
+        raise ValueError(f"Invalid service_tier '{value}'. Expected one of: {', '.join(SERVICE_TIERS)}.")
+    return None
+
+
+def resolve_max_chain_chars(explicit: Optional[int] = None) -> int:
+    """Resolve paid-tier ``previous_interaction_id`` compaction char budget (default 80,000)."""
+    if explicit is not None and int(explicit) > 0:
+        return int(explicit)
+    raw = os.environ.get("JARVIS_MAX_CHAIN_CHARS", "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return DEFAULT_MAX_CHAIN_CHARS
+
+
+def get_chains_for_tier(
+    api_tier: Optional[str] = None,
+    *,
+    deep: bool = False,
+    is_coding: bool = False,
+) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """Return ``(planner_chain, executor_chain)`` for the given ``api_tier`` and task complexity."""
+    tier = normalize_api_tier(api_tier, default=DEFAULT_API_TIER)
+    if tier in ("paid", "paid_priority"):
+        p_chain = PAID_PLANNER_DEEP_CHAIN if (deep or is_coding) else PAID_PLANNER_CHAIN
+        return p_chain, PAID_EXECUTOR_CHAIN
+    return FREE_PLANNER_CHAIN, FREE_EXECUTOR_CHAIN
+
+
+def _is_flash_rpm_limited_model(model: Optional[str]) -> bool:
+    low = str(model or "").strip().lower()
+    return any(low == p or low.startswith(f"{p}-") for p in _FREE_RPM_FLASH_PREFIXES)
+
+
 def _forbids_minimal_thinking(model: str) -> bool:
     low = str(model or "").strip().lower()
     return is_gemini_4_text_model(low) or any(
@@ -356,26 +501,76 @@ def timeout_for_phase(phase: str) -> float:
     return DEFAULT_STEP_TIMEOUT_S
 
 
-def select_thinking_level(phase: str, model: str) -> str:
-    """Role-based reasoning router enforcing model-specific guardrails.
+def timeout_for_phase_and_model(
+    phase: str,
+    model: Optional[str] = None,
+    *,
+    api_tier: Optional[str] = DEFAULT_API_TIER,
+    deep: bool = False,
+    is_coding: bool = False,
+) -> float:
+    """Tier-aware per-call timeout tuned for Free RPM fail-fast vs Paid quality retention."""
+    tier = normalize_api_tier(api_tier, default=DEFAULT_API_TIER)
+    norm = re.sub(r"\s+", "_", str(phase or "default").strip().lower())
+    is_replan = norm in _REPLAN_PHASES or any(tok in norm for tok in ("replan", "recover"))
+    is_plan = is_replan or norm in _INITIAL_PLAN_PHASES or "plan" in norm
 
-    Rules:
+    if tier == "free":
+        if is_plan:
+            return 90.0 if (is_replan or deep or is_coding) else 45.0
+        if _is_flash_rpm_limited_model(model):
+            return 20.0
+        return 45.0
+
+    # Paid / Paid-Priority: generous timeouts so users are never prematurely downgraded
+    if is_plan:
+        return 90.0 if (is_replan or deep or is_coding) else 60.0
+    if is_gemini_4_text_model(str(model or "")):
+        return 60.0
+    return 45.0
+
+
+def select_thinking_level(
+    phase: str,
+    model: str,
+    *,
+    api_tier: Optional[str] = None,
+    deep: bool = False,
+    is_coding: bool = False,
+) -> str:
+    """Role- and tier-based reasoning router enforcing model-specific guardrails.
+
+    When ``api_tier`` is provided:
+      - ``free`` / ``paid`` / ``paid_priority`` initial standard plan -> ``"medium"``;
+        coding, ``deep=True``, or ``replan``/recovery -> ``"high"``.
+    When ``api_tier`` is ``None`` (legacy direct helper calls):
       - Initial ``plan`` and ``replan`` / recovery / tough reasoning -> ``"high"``.
+    In all cases:
       - Routine ACT / tool execution -> ``"low"``.
       - Verification / synthesis / review -> ``"medium"``.
-      - NEVER returns ``"minimal"`` for ``gemini-4-hydrogen``, ``gemini-4-carbon``,
-        ``gemini-3.8-flash``, or ``gemini-3.6-flash``.
+      - NEVER returns ``"minimal"`` for Gemini 4 models (``hydrogen``, ``neon``,
+        ``carbon``) or ``gemini-3.8-flash`` / ``gemini-3.6-flash``.
     """
     norm_phase = re.sub(r"\s+", "_", str(phase or "default").strip().lower())
 
-    if norm_phase in _PLANNING_PHASES:
+    if norm_phase in _REPLAN_PHASES:
         desired = "high"
+    elif norm_phase in _INITIAL_PLAN_PHASES:
+        if api_tier is None:
+            desired = "high"
+        else:
+            desired = "high" if (deep or is_coding) else "medium"
     elif norm_phase in _ROUTINE_PHASES:
         desired = "low"
     elif norm_phase in _VERIFY_PHASES or norm_phase in _SYNTHESIS_PHASES:
         desired = "medium"
-    elif any(tok in norm_phase for tok in ("plan", "replan", "recover", "debug", "reason")):
+    elif any(tok in norm_phase for tok in ("replan", "recover", "debug", "reason")):
         desired = "high"
+    elif "plan" in norm_phase:
+        if api_tier is None:
+            desired = "high"
+        else:
+            desired = "high" if (deep or is_coding) else "medium"
     elif any(tok in norm_phase for tok in ("act", "exec", "tool", "routine")):
         desired = "low"
     else:
@@ -504,6 +699,136 @@ def build_tool_declarations(
     return decls or None
 
 
+_DATA_URI_RE = re.compile(r"^data:([^;,]+);base64,(.+)$", re.IGNORECASE | re.DOTALL)
+
+
+def _coerce_image_block(
+    image: Any,
+    *,
+    default_mime_type: str = "image/jpeg",
+) -> Dict[str, str]:
+    """Convert raw bytes, base64 str, data URI, tuple(data, mime), or dict into an ImageContentParam block."""
+    mime_type = str(default_mime_type or "image/jpeg").strip() or "image/jpeg"
+    raw_data: Any = image
+
+    if isinstance(image, Mapping):
+        raw_data = image.get("data")
+        if image.get("mime_type"):
+            mime_type = str(image["mime_type"]).strip() or mime_type
+    elif isinstance(image, tuple) and len(image) == 2:
+        raw_data, maybe_mime = image
+        if maybe_mime:
+            mime_type = str(maybe_mime).strip() or mime_type
+
+    if isinstance(raw_data, (bytes, bytearray, memoryview)):
+        payload_bytes = bytes(raw_data)
+        if not payload_bytes:
+            raise ValueError("Image payload bytes must not be empty.")
+        b64_str = base64.b64encode(payload_bytes).decode("ascii")
+    elif isinstance(raw_data, str):
+        stripped = raw_data.strip()
+        m_uri = _DATA_URI_RE.match(stripped)
+        if m_uri:
+            mime_type = m_uri.group(1).strip() or mime_type
+            b64_str = re.sub(r"\s+", "", m_uri.group(2))
+        else:
+            b64_str = re.sub(r"\s+", "", stripped)
+        if not b64_str:
+            raise ValueError("Image base64 payload must not be empty.")
+    else:
+        raise TypeError(f"Unsupported image input type: {type(raw_data)!r}")
+
+    return {
+        "type": "image",
+        "data": b64_str,
+        "mime_type": mime_type,
+    }
+
+
+def build_multimodal_input(
+    text: str,
+    images: Sequence[Any],
+    *,
+    default_mime_type: str = "image/jpeg",
+) -> List[Dict[str, str]]:
+    """Build an Interactions API multimodal ``input`` list with text ALWAYS before images.
+
+    Output shape:
+      ``[{"type": "text", "text": "..."}, {"type": "image", "data": "<b64>", "mime_type": "image/jpeg"}, ...]``
+    """
+    blocks: List[Dict[str, str]] = [{"type": "text", "text": str(text or "")}]
+    for img in images or ():
+        blocks.append(_coerce_image_block(img, default_mime_type=default_mime_type))
+    return blocks
+
+
+def normalize_input_payload(
+    input_payload: Any,
+    *,
+    images: Optional[Sequence[Any]] = None,
+    default_mime_type: str = "image/jpeg",
+) -> Any:
+    """Normalize ``input`` ensuring text blocks always precede image blocks.
+
+    - Leaves plain strings and non-multimodal lists (e.g. ``function_result`` items) untouched.
+    - When ``images`` is provided, builds ``[{"type": "text", ...}, {"type": "image", ...}]``
+      with all text blocks strictly before image blocks.
+    - When a list/tuple already contains ``{"type": "image", ...}`` blocks, reorders so
+      every ``text`` block precedes every ``image`` block while preserving relative order.
+    """
+    extra_images = [
+        _coerce_image_block(img, default_mime_type=default_mime_type)
+        for img in (images or ())
+    ]
+    if extra_images:
+        if isinstance(input_payload, str):
+            return [{"type": "text", "text": input_payload}, *extra_images]
+        if isinstance(input_payload, (list, tuple)):
+            text_blocks: List[Any] = []
+            image_blocks: List[Any] = []
+            other_blocks: List[Any] = []
+            for item in input_payload:
+                if isinstance(item, Mapping):
+                    itype = str(item.get("type") or "").strip().lower()
+                    if itype == "text":
+                        text_blocks.append(dict(item))
+                    elif itype == "image":
+                        image_blocks.append(_coerce_image_block(item, default_mime_type=default_mime_type))
+                    else:
+                        other_blocks.append(dict(item))
+                elif isinstance(item, str):
+                    text_blocks.append({"type": "text", "text": item})
+                else:
+                    other_blocks.append(item)
+            return [*text_blocks, *image_blocks, *extra_images, *other_blocks]
+        return [{"type": "text", "text": str(input_payload or "")}, *extra_images]
+
+    if isinstance(input_payload, (list, tuple)) and input_payload:
+        has_image = any(
+            isinstance(item, Mapping) and str(item.get("type") or "").strip().lower() == "image"
+            for item in input_payload
+        )
+        if has_image:
+            text_blocks = []
+            image_blocks = []
+            other_blocks = []
+            for item in input_payload:
+                if isinstance(item, Mapping):
+                    itype = str(item.get("type") or "").strip().lower()
+                    if itype == "text":
+                        text_blocks.append(dict(item))
+                    elif itype == "image":
+                        image_blocks.append(_coerce_image_block(item, default_mime_type=default_mime_type))
+                    else:
+                        other_blocks.append(dict(item))
+                elif isinstance(item, str):
+                    text_blocks.append({"type": "text", "text": item})
+                else:
+                    other_blocks.append(item)
+            return [*text_blocks, *image_blocks, *other_blocks]
+    return input_payload
+
+
 def _get_field(obj: Any, key: str, default: Any = None) -> Any:
     if isinstance(obj, Mapping):
         return obj.get(key, default)
@@ -559,6 +884,184 @@ def is_transient_503_error(exc: BaseException) -> bool:
         return True
     msg = str(exc or "").lower()
     return "service_unavailable" in msg or "service unavailable" in msg or "503 unavailable" in msg
+
+
+def is_model_access_error(exc: BaseException) -> bool:
+    """Return True for HTTP 403/404 model access failures (e.g., no access to Carbon/Neon)."""
+    if is_expired_interaction_error(exc):
+        return False
+    status = extract_http_status(exc)
+    if status in (403, 404):
+        return True
+    msg = str(exc or "").lower()
+    return (
+        ("permission_denied" in msg or "permission denied" in msg or "not enabled" in msg or "not found" in msg)
+        and "model" in msg
+    )
+
+
+def is_service_tier_rejected_error(exc: BaseException) -> bool:
+    """Return True when a model/SDK rejects the ``service_tier`` parameter."""
+    msg = str(exc or "").lower()
+    if isinstance(exc, TypeError) and "service_tier" in msg:
+        return True
+    status = extract_http_status(exc)
+    if status in (400, 403, 404, 422) and (
+        "service_tier" in msg or "service tier" in msg or "priority tier" in msg or "flex tier" in msg
+    ):
+        return True
+    return False
+
+
+def _coerce_int(val: Any) -> int:
+    try:
+        return max(0, int(val or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _reconcile_output_and_thought_tokens(
+    out_tokens: int,
+    thought_tokens: int,
+    *,
+    input_tokens: int = 0,
+    tool_use_tokens: int = 0,
+    total_tokens: Optional[int] = None,
+    modality_output_sum: Optional[int] = None,
+) -> Tuple[int, int]:
+    """Return ``(visible_output_tokens, thought_tokens)`` without double-counting.
+
+    If ``total_tokens`` or ``output_tokens_by_modality`` shows that ``out_tokens``
+    already includes ``thought_tokens``, subtract ``thought_tokens`` from
+    ``out_tokens`` so ``visible_output_tokens + thought_tokens == billable_out``.
+    """
+    out_val = max(0, int(out_tokens or 0))
+    thought_val = max(0, int(thought_tokens or 0))
+    if thought_val > 0 and out_val >= thought_val:
+        in_val = max(0, int(input_tokens or 0))
+        tool_val = max(0, int(tool_use_tokens or 0))
+        tot_val = int(total_tokens) if total_tokens is not None else 0
+        if (
+            tot_val > 0
+            and (in_val + tool_val + out_val + thought_val) > tot_val
+            and (in_val + tool_val + out_val) <= tot_val
+        ):
+            return out_val - thought_val, thought_val
+        if modality_output_sum is not None and int(modality_output_sum) == (out_val - thought_val):
+            return out_val - thought_val, thought_val
+    return out_val, thought_val
+
+
+def extract_usage_metrics(interaction: Any) -> Dict[str, int]:
+    """Extract token usage counts from an Interactions API response or dict."""
+    usage = _get_field(interaction, "usage", None)
+    if usage is None:
+        return {
+            "input_tokens": 0,
+            "cached_input_tokens": 0,
+            "output_tokens": 0,
+            "thought_tokens": 0,
+        }
+    in_tok = _get_field(usage, "total_input_tokens", None)
+    if in_tok is None:
+        in_tok = _get_field(usage, "input_tokens", None)
+    if in_tok is None:
+        in_tok = _get_field(usage, "prompt_token_count", 0)
+
+    cached_tok = _get_field(usage, "total_cached_tokens", None)
+    if cached_tok is None:
+        cached_tok = _get_field(usage, "cached_input_tokens", None)
+    if cached_tok is None:
+        cached_tok = _get_field(usage, "cached_content_token_count", 0)
+
+    out_tok = _get_field(usage, "total_output_tokens", None)
+    if out_tok is None:
+        out_tok = _get_field(usage, "output_tokens", None)
+    if out_tok is None:
+        out_tok = _get_field(usage, "candidates_token_count", 0)
+
+    thought_tok = _get_field(usage, "total_thought_tokens", None)
+    if thought_tok is None:
+        thought_tok = _get_field(usage, "thought_tokens", 0)
+
+    tool_use_tok = _get_field(usage, "total_tool_use_tokens", None)
+    if tool_use_tok is None:
+        tool_use_tok = _get_field(usage, "tool_use_prompt_token_count", 0)
+
+    total_tok_raw = _get_field(usage, "total_tokens", None)
+    if total_tok_raw is None:
+        total_tok_raw = _get_field(usage, "total_token_count", None)
+    total_tok = _coerce_int(total_tok_raw) if total_tok_raw is not None else None
+
+    out_by_mod = _get_field(usage, "output_tokens_by_modality", None)
+    modality_out_sum: Optional[int] = None
+    if out_by_mod:
+        saw_tokens_field = False
+        running_sum = 0
+        for item in out_by_mod:
+            raw_mod_tok = _get_field(item, "tokens", None)
+            if raw_mod_tok is not None:
+                saw_tokens_field = True
+                running_sum += _coerce_int(raw_mod_tok)
+        if saw_tokens_field:
+            modality_out_sum = running_sum
+
+    in_val = _coerce_int(in_tok)
+    cached_val = _coerce_int(cached_tok)
+    out_val, thought_val = _reconcile_output_and_thought_tokens(
+        _coerce_int(out_tok),
+        _coerce_int(thought_tok),
+        input_tokens=in_val,
+        tool_use_tokens=_coerce_int(tool_use_tok),
+        total_tokens=total_tok,
+        modality_output_sum=modality_out_sum,
+    )
+    return {
+        "input_tokens": in_val,
+        "cached_input_tokens": cached_val,
+        "output_tokens": out_val,
+        "thought_tokens": thought_val,
+    }
+
+
+def estimate_interaction_cost_usd(
+    model: str,
+    *,
+    input_tokens: int = 0,
+    cached_input_tokens: int = 0,
+    output_tokens: int = 0,
+    thought_tokens: int = 0,
+    tool_use_tokens: int = 0,
+    total_tokens: Optional[int] = None,
+    service_tier: Optional[str] = None,
+) -> float:
+    """Estimate USD cost using approximate per-1M-token rates (cached input & tier multipliers)."""
+    low = str(model or "").strip().lower()
+    in_rate, cached_rate, out_rate = _DEFAULT_PRICING_PER_1M_USD
+    for key, rates in MODEL_PRICING_PER_1M_USD.items():
+        if low == key or low.startswith(f"{key}-"):
+            in_rate, cached_rate, out_rate = rates
+            break
+
+    in_tok = max(0, int(input_tokens or 0))
+    cached_tok = min(in_tok, max(0, int(cached_input_tokens or 0))) if in_tok > 0 else max(0, int(cached_input_tokens or 0))
+    uncached_in = max(0, in_tok - cached_tok)
+    eff_out, eff_thought = _reconcile_output_and_thought_tokens(
+        output_tokens,
+        thought_tokens,
+        input_tokens=in_tok,
+        tool_use_tokens=tool_use_tokens,
+        total_tokens=total_tokens,
+    )
+    billable_out = eff_out + eff_thought
+
+    raw_cost = (
+        (uncached_in * in_rate)
+        + (cached_tok * cached_rate)
+        + (billable_out * out_rate)
+    ) / 1_000_000.0
+    mult = _SERVICE_TIER_PRICE_MULTIPLIER.get(str(service_tier or "standard").strip().lower(), 1.0)
+    return round(raw_cost * mult, 8)
 
 
 def is_failover_error(exc: BaseException) -> bool:
@@ -764,14 +1267,17 @@ class InteractionsClient:
                 val = DEFAULT_PLANNING_MIN_OUTPUT_TOKENS
             cfg["max_output_tokens"] = val
 
-        if temperature is not None:
+        if temperature is not None and not is_gemini_4_text_model(model):
             cfg["temperature"] = float(temperature)
+        elif is_gemini_4_text_model(model):
+            cfg.pop("temperature", None)
         return cfg
 
-    def create_turn(
+    def _create_turn_with_service_tier(
         self,
         *,
         input_payload: Any,
+        images: Optional[Sequence[Any]] = None,
         model: Optional[str] = None,
         phase: str = "default",
         system_instruction: str = "",
@@ -782,17 +1288,11 @@ class InteractionsClient:
         response_schema: Optional[Union[Type[BaseModel], Mapping[str, Any]]] = None,
         previous_interaction_id: Optional[str] = None,
         generation_config_extra: Optional[Mapping[str, Any]] = None,
+        service_tier: Optional[str] = None,
         store: Optional[bool] = None,
         timeout: Optional[float] = None,
-    ) -> Tuple[Any, str, int]:
-        """Execute a single ``client.interactions.create(...)`` call.
-
-        Always sends ``model``, ``system_instruction``, ``tools`` (when present),
-        ``generation_config``, and ``response_format`` (when requested) on every
-        turn, including chained ``previous_interaction_id`` turns.
-
-        Returns ``(interaction, thinking_level_used, latency_ms)``.
-        """
+    ) -> Tuple[Any, str, int, Optional[str]]:
+        """Execute a single turn and return ``(interaction, thinking_level, latency_ms, used_service_tier)``."""
         eff_model = str(model or self.default_model).strip()
         gen_cfg = self.build_generation_config(
             model=eff_model,
@@ -804,10 +1304,12 @@ class InteractionsClient:
         )
         eff_thinking = str(gen_cfg["thinking_level"])
         resp_fmt = build_response_format(response_schema)
+        eff_input = normalize_input_payload(input_payload, images=images)
+        norm_tier = normalize_service_tier(service_tier)
 
         kwargs: Dict[str, Any] = {
             "model": eff_model,
-            "input": input_payload,
+            "input": eff_input,
             "system_instruction": system_instruction or "",
             "generation_config": gen_cfg,
         }
@@ -817,25 +1319,98 @@ class InteractionsClient:
             kwargs["response_format"] = resp_fmt
         if previous_interaction_id:
             kwargs["previous_interaction_id"] = str(previous_interaction_id)
+        if norm_tier in ("priority", "flex"):
+            kwargs["service_tier"] = norm_tier
         if store is not None:
             kwargs["store"] = bool(store)
         eff_timeout = float(timeout) if timeout is not None else timeout_for_phase(phase)
         kwargs["timeout"] = max(1.0, eff_timeout)
 
+        def _maybe_raise_expired(err: Exception) -> None:
+            if previous_interaction_id and is_expired_interaction_error(err):
+                raise ExpiredInteractionError(
+                    redact_secrets(
+                        f"Previous interaction '{previous_interaction_id}' expired or was not found: {err}"
+                    ),
+                    interaction_id=previous_interaction_id,
+                    cause=err,
+                ) from err
+
         t0 = time.perf_counter()
+        sent_service_tier: Optional[str] = norm_tier
         try:
             interaction = self.client.interactions.create(**kwargs)
         except Exception as exc:
-            if previous_interaction_id and is_expired_interaction_error(exc):
-                raise ExpiredInteractionError(
-                    redact_secrets(
-                        f"Previous interaction '{previous_interaction_id}' expired or was not found: {exc}"
-                    ),
-                    interaction_id=previous_interaction_id,
-                    cause=exc,
-                ) from exc
-            raise
+            if "service_tier" in kwargs and is_service_tier_rejected_error(exc):
+                logger.warning(
+                    "Model '%s' rejected service_tier='%s' (%s); retrying without service_tier.",
+                    eff_model,
+                    kwargs["service_tier"],
+                    redact_secrets(str(exc)),
+                )
+                kwargs.pop("service_tier", None)
+                sent_service_tier = "standard"
+                try:
+                    interaction = self.client.interactions.create(**kwargs)
+                except Exception as retry_exc:
+                    _maybe_raise_expired(retry_exc)
+                    raise
+            else:
+                _maybe_raise_expired(exc)
+                raise
         latency_ms = int(round((time.perf_counter() - t0) * 1000))
+        response_tier = normalize_service_tier(_get_field(interaction, "service_tier", None))
+        used_service_tier = response_tier or sent_service_tier
+        return interaction, eff_thinking, latency_ms, used_service_tier
+
+    def create_turn(
+        self,
+        *,
+        input_payload: Any,
+        images: Optional[Sequence[Any]] = None,
+        model: Optional[str] = None,
+        phase: str = "default",
+        system_instruction: str = "",
+        tools: Optional[Sequence[Dict[str, Any]]] = None,
+        thinking_level: Optional[str] = None,
+        max_output_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        response_schema: Optional[Union[Type[BaseModel], Mapping[str, Any]]] = None,
+        previous_interaction_id: Optional[str] = None,
+        generation_config_extra: Optional[Mapping[str, Any]] = None,
+        service_tier: Optional[str] = None,
+        store: Optional[bool] = None,
+        timeout: Optional[float] = None,
+    ) -> Tuple[Any, str, int]:
+        """Execute a single ``client.interactions.create(...)`` call.
+
+        Always sends ``model``, ``system_instruction``, ``tools`` (when present),
+        ``generation_config``, and ``response_format`` (when requested) on every
+        turn, including chained ``previous_interaction_id`` turns.
+        When multimodal blocks or ``images`` are provided, text blocks are
+        guaranteed to precede image blocks.
+        When ``service_tier`` is ``"priority"`` or ``"flex"``, passes it through
+        and falls back once without ``service_tier`` if rejected by the model/tier.
+
+        Returns ``(interaction, thinking_level_used, latency_ms)``.
+        """
+        interaction, eff_thinking, latency_ms, _used_tier = self._create_turn_with_service_tier(
+            input_payload=input_payload,
+            images=images,
+            model=model,
+            phase=phase,
+            system_instruction=system_instruction,
+            tools=tools,
+            thinking_level=thinking_level,
+            max_output_tokens=max_output_tokens,
+            temperature=temperature,
+            response_schema=response_schema,
+            previous_interaction_id=previous_interaction_id,
+            generation_config_extra=generation_config_extra,
+            service_tier=service_tier,
+            store=store,
+            timeout=timeout,
+        )
         return interaction, eff_thinking, latency_ms
 
     def _execute_single_tool(
@@ -912,6 +1487,7 @@ class InteractionsClient:
         self,
         *,
         input_payload: Any,
+        images: Optional[Sequence[Any]] = None,
         model: Optional[str] = None,
         phase: str = "act",
         system_instruction: str = "",
@@ -925,6 +1501,7 @@ class InteractionsClient:
         task_id: Optional[str] = None,
         max_tool_rounds: int = DEFAULT_MAX_TOOL_ROUNDS,
         on_turn: Optional[Callable[[Any, str, str, List[ToolCallEvent], int], None]] = None,
+        service_tier: Optional[str] = None,
         timeout: Optional[float] = None,
         should_stop: Optional[Callable[[], bool]] = None,
     ) -> InteractionResult:
@@ -937,20 +1514,27 @@ class InteractionsClient:
             else build_tool_declarations(active_tools)
         )
 
-        cur_input = input_payload
+        cur_input = normalize_input_payload(input_payload, images=images)
         cur_prev_id = previous_interaction_id
         total_latency_ms = 0
+        total_in_tokens = 0
+        total_cached_tokens = 0
+        total_out_tokens = 0
+        total_thought_tokens = 0
+        total_cost_usd = 0.0
+        cur_service_tier = normalize_service_tier(service_tier)
+        last_service_tier: Optional[str] = cur_service_tier
         all_tool_events: List[ToolCallEvent] = []
         rounds_executed = 0
         last_interaction: Any = None
-        last_thinking = select_thinking_level(phase, eff_model)
+        last_thinking = thinking_level or select_thinking_level(phase, eff_model)
 
         max_rounds = max(1, int(max_tool_rounds))
         for round_idx in range(max_rounds):
             if callable(should_stop) and should_stop():
                 break
             rounds_executed = round_idx + 1
-            interaction, used_thinking, call_ms = self.create_turn(
+            interaction, used_thinking, call_ms, used_tier = self._create_turn_with_service_tier(
                 input_payload=cur_input,
                 model=eff_model,
                 phase=phase,
@@ -961,11 +1545,28 @@ class InteractionsClient:
                 temperature=temperature,
                 response_schema=response_schema,
                 previous_interaction_id=cur_prev_id,
+                service_tier=cur_service_tier,
                 timeout=timeout,
             )
             last_interaction = interaction
             last_thinking = used_thinking
+            last_service_tier = used_tier
+            if cur_service_tier in ("priority", "flex") and used_tier == "standard":
+                cur_service_tier = "standard"
             total_latency_ms += call_ms
+            usage = extract_usage_metrics(interaction)
+            total_in_tokens += usage["input_tokens"]
+            total_cached_tokens += usage["cached_input_tokens"]
+            total_out_tokens += usage["output_tokens"]
+            total_thought_tokens += usage["thought_tokens"]
+            total_cost_usd += estimate_interaction_cost_usd(
+                eff_model,
+                input_tokens=usage["input_tokens"],
+                cached_input_tokens=usage["cached_input_tokens"],
+                output_tokens=usage["output_tokens"],
+                thought_tokens=usage["thought_tokens"],
+                service_tier=used_tier,
+            )
             inter_id = _get_field(interaction, "id", None)
             if inter_id:
                 cur_prev_id = str(inter_id)
@@ -1040,10 +1641,26 @@ class InteractionsClient:
             tool_events=all_tool_events,
             latency_ms=total_latency_ms,
             rounds=rounds_executed,
+            input_tokens=total_in_tokens,
+            cached_input_tokens=total_cached_tokens,
+            output_tokens=total_out_tokens,
+            thought_tokens=total_thought_tokens,
+            estimated_cost_usd=round(total_cost_usd, 8),
+            service_tier=last_service_tier,
         )
 
 
 __all__ = [
+    "API_TIERS",
+    "DEFAULT_API_TIER",
+    "DEFAULT_MAX_CHAIN_CHARS",
+    "SERVICE_TIERS",
+    "FREE_PLANNER_CHAIN",
+    "FREE_EXECUTOR_CHAIN",
+    "PAID_PLANNER_CHAIN",
+    "PAID_PLANNER_DEEP_CHAIN",
+    "PAID_EXECUTOR_CHAIN",
+    "MODEL_PRICING_PER_1M_USD",
     "PLANNER_CHAIN",
     "EXECUTOR_CHAIN",
     "DEFAULT_FAILOVER_CHAIN",
@@ -1060,18 +1677,30 @@ __all__ = [
     "InteractionsClient",
     "ToolCallEvent",
     "build_interactions_client",
+    "build_multimodal_input",
     "build_response_format",
     "build_tool_declarations",
+    "estimate_interaction_cost_usd",
     "extract_http_status",
     "extract_interaction_text",
+    "extract_usage_metrics",
+    "get_chains_for_tier",
     "get_sdk_version",
     "is_daily_quota_error",
     "is_expired_interaction_error",
     "is_failover_error",
     "is_interactions_available",
+    "is_model_access_error",
+    "is_service_tier_rejected_error",
     "is_transient_503_error",
     "load_gemini_api_key",
+    "normalize_api_tier",
+    "normalize_input_payload",
+    "normalize_service_tier",
     "parse_structured_output",
+    "resolve_api_tier",
+    "resolve_max_chain_chars",
     "select_thinking_level",
     "timeout_for_phase",
+    "timeout_for_phase_and_model",
 ]

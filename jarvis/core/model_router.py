@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 FAST_MODEL = "gemini-3.5-flash-lite"
 COMPLEX_MODEL = "gemini-4-hydrogen"
+NEON_MODEL = "gemini-4-neon"
 DEEP_MODEL = "gemini-4-carbon"
 LIVE_MODEL = "gemini-4-live"
 
@@ -23,13 +24,14 @@ LIVE_API_VERSION = "v1beta"
 DEFAULT_CLOUD_MODEL_MODE = "auto"
 VALID_CLOUD_MODEL_MODES = ("auto", "fast", "balanced", "deep")
 
-GEMINI_4_TEXT_MODELS = frozenset({COMPLEX_MODEL, DEEP_MODEL})
+GEMINI_4_TEXT_MODELS = frozenset({COMPLEX_MODEL, NEON_MODEL, DEEP_MODEL})
 EXPLICIT_CACHE_UNSUPPORTED_MODELS = frozenset({COMPLEX_MODEL})
 DEFAULT_COMPLEX_MAX_OUTPUT_TOKENS = 32768
 
 MODEL_DISPLAY_LABELS: Dict[str, str] = {
     FAST_MODEL: "3.5 Flash-Lite",
     COMPLEX_MODEL: "4 Hydrogen",
+    NEON_MODEL: "4 Neon",
     DEEP_MODEL: "4 Carbon",
     LIVE_MODEL: "4 Live",
 }
@@ -221,7 +223,7 @@ def select_cloud_model(
 
 
 def is_gemini_4_text_model(model_name: str) -> bool:
-    """Return True if `model_name` is Gemini 4 Hydrogen or Carbon."""
+    """Return True if `model_name` is a Gemini 4 text model (Hydrogen, Neon, or Carbon)."""
     low = str(model_name or "").strip().lower()
     return any(low == m or low.startswith(f"{m}-") for m in GEMINI_4_TEXT_MODELS)
 

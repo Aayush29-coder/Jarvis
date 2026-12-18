@@ -331,8 +331,13 @@ def test_launch_args_npx_resolution_and_task_runner_finally_teardown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     default_args = browser_mcp.build_playwright_mcp_args()
-    assert default_args == ["@playwright/mcp@latest", "--isolated", "--no-webmcp"]
-    headless_args = browser_mcp.build_playwright_mcp_args(headless=True)
+    assert default_args[0] == "@playwright/mcp@latest"
+    assert default_args[1].startswith("--user-data-dir=")
+    assert "--no-webmcp" in default_args
+    assert "--isolated" not in default_args
+    isolated_args = browser_mcp.build_playwright_mcp_args(profile_mode="isolated")
+    assert isolated_args == ["@playwright/mcp@latest", "--isolated", "--no-webmcp"]
+    headless_args = browser_mcp.build_playwright_mcp_args(profile_mode="isolated", headless=True)
     assert headless_args == ["@playwright/mcp@latest", "--isolated", "--no-webmcp", "--headless"]
 
     # Windows npx.cmd lookup
@@ -364,12 +369,13 @@ def test_launch_args_npx_resolution_and_task_runner_finally_teardown(
     assert mgr.is_connected is False
     assert seen_params == []
 
-    # Launch args check on first call (including --output-dir under DATA_DIR)
+    # Launch args check on first call (persistent profile default + --output-dir under DATA_DIR)
     tools = browser_mcp.build_browser_tool_map(mgr)
     assert tools["browser_navigate"]("https://example.com")["ok"] is True
     assert len(seen_params) == 1
     assert seen_params[0].command == r"C:\Node\npx.cmd"
-    assert "--isolated" in seen_params[0].args
+    assert any(a.startswith("--user-data-dir=") for a in seen_params[0].args)
+    assert "--isolated" not in seen_params[0].args
     assert "--no-webmcp" in seen_params[0].args
     assert "--headless" in seen_params[0].args
     assert "--output-dir" in seen_params[0].args

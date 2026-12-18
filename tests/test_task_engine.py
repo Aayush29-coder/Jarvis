@@ -113,7 +113,7 @@ class _DummySchema(BaseModel):
 def test_sdk_available_and_thinking_router_guardrails() -> None:
     assert is_interactions_available() is True
 
-    # Role-based chains
+    # Role-based chains (Free-tier safe defaults, gemini-3.1-flash-lite at tail before Ollama)
     assert PLANNER_CHAIN == (
         "gemini-4-hydrogen",
         "gemini-3.8-flash",
@@ -125,8 +125,8 @@ def test_sdk_available_and_thinking_router_guardrails() -> None:
         "gemini-3.6-flash",
         "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
-        "gemini-3.1-flash-lite",
         "gemini-4-hydrogen",
+        "gemini-3.1-flash-lite",
     )
     assert DEFAULT_FAILOVER_CHAIN == PLANNER_CHAIN
 
@@ -348,6 +348,7 @@ def test_failover_503_hydrogen_to_38_flash_uses_checkpoint_context(isolated_data
     runner = TaskRunner(
         interactions_client=InteractionsClient(client=fake_client),
         store=store,
+        api_tier="paid",
         model_chain=("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"),
         transient_503_retry_delay_s=0.0,
         enable_local_fallback=False,
@@ -359,8 +360,8 @@ def test_failover_503_hydrogen_to_38_flash_uses_checkpoint_context(isolated_data
     assert result["last_interaction_id"] == "flash_int_2"
     assert result["steps"][0]["status"] == "verified"
     assert result["steps"][0]["model_used"] == "gemini-3.8-flash"
-    # Plan used high thinking on Hydrogen; verify passed structured schema
-    assert calls_seen[0]["generation_config"]["thinking_level"] == "high"
+    # Plan used medium thinking on standard non-coding Hydrogen turn; verify passed structured schema
+    assert calls_seen[0]["generation_config"]["thinking_level"] == "medium"
     assert calls_seen[0]["response_format"]["mime_type"] == "application/json"
 
 
@@ -451,6 +452,7 @@ def test_expired_previous_interaction_id_400_recovers_from_sqlite(isolated_data_
     runner = TaskRunner(
         interactions_client=InteractionsClient(client=fake_client),
         store=store,
+        api_tier="paid",
         enable_local_fallback=False,
     )
 
@@ -819,11 +821,11 @@ def test_default_cli_tools_registered_and_executable_end_to_end(isolated_data_di
             return _make_interaction(f"cli_done_{idx}", output_text=json.dumps(inp[0]["result"]))
 
         text_inp = str(inp)
-        if "Inspect workspace files" in text_inp:
+        if "CURRENT STEP (0):" in text_inp:
             return _make_interaction("cli_c1", steps=[_fn_call_step("tc_1", "list_directory", {"path": "."})])
-        if "Read notes.txt" in text_inp:
+        if "CURRENT STEP (1):" in text_inp:
             return _make_interaction("cli_c2", steps=[_fn_call_step("tc_2", "read_file", {"path": "notes.txt"})])
-        if "Write summary.txt" in text_inp:
+        if "CURRENT STEP (2):" in text_inp:
             return _make_interaction(
                 "cli_c3",
                 steps=[_fn_call_step("tc_3", "write_file", {"path": "summary.txt", "content": "summary: alpha beta gamma"})],
@@ -927,7 +929,7 @@ def test_cli_entrypoint_no_runpy_warning_and_log_format(isolated_data_dir: Path)
 def test_resume_from_last_model_rotates_full_chain(isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(time, "sleep", lambda _s: None)
     store = CheckpointStore(isolated_data_dir / "jarvis_memory.db")
-    last_model = EXECUTOR_CHAIN[-1]  # gemini-4-hydrogen
+    last_model = EXECUTOR_CHAIN[-1]  # gemini-3.1-flash-lite
     task = store.create_task("Resume tail model rotation", active_model=last_model)
     tid = task["task_id"]
     store.replace_plan(
@@ -1169,6 +1171,7 @@ def test_planner_and_actor_prompts_enforce_windows_and_step_scoping(isolated_dat
     runner = TaskRunner(
         interactions_client=InteractionsClient(client=fake_client),
         store=store,
+        api_tier="paid",
         enable_local_fallback=False,
     )
     out = runner.start_task("Check prompts")
@@ -1198,11 +1201,13 @@ def test_role_based_routing_uses_planner_and_executor_chains(isolated_data_dir: 
         call_log.append(kwargs)
         rf = kwargs.get("response_format")
         if rf and "steps" in json.dumps(rf):
+            is_replan = len([c for c in call_log if c.get("response_format") and "steps" in json.dumps(c["response_format"])]) > 1
+            expected_lvl = "high" if is_replan else "medium"
+            expected_timeout = 90.0 if is_replan else 45.0
             event_order.append(f"api_plan:{kwargs['model']}:{kwargs['generation_config']['thinking_level']}")
             assert kwargs["model"] == PLANNER_CHAIN[0] == "gemini-4-hydrogen"
-            assert kwargs["generation_config"]["thinking_level"] == "high"
-            assert kwargs["timeout"] == 120.0
-            is_replan = len([c for c in call_log if c.get("response_format") and "steps" in json.dumps(c["response_format"])]) > 1
+            assert kwargs["generation_config"]["thinking_level"] == expected_lvl
+            assert kwargs["timeout"] == expected_timeout
             if is_replan:
                 plan = PlanOutput(steps=[{"description": "Recovered step", "phase": "act", "expected_postcondition": "done"}])
             else:
@@ -1213,7 +1218,7 @@ def test_role_based_routing_uses_planner_and_executor_chains(isolated_data_dir: 
             verify_calls += 1
             assert kwargs["model"] == EXECUTOR_CHAIN[0] == "gemini-3.6-flash"
             assert kwargs["generation_config"]["thinking_level"] == "medium"
-            assert kwargs["timeout"] == 45.0
+            assert kwargs["timeout"] == 20.0
             if verify_calls <= 2:
                 return _make_interaction(f"rb_ver_{idx}", output_text=VerificationOutput(verified=False, reason="retry needed").model_dump_json())
             return _make_interaction(f"rb_ver_{idx}", output_text=VerificationOutput(verified=True, reason="ok").model_dump_json())
@@ -1221,7 +1226,7 @@ def test_role_based_routing_uses_planner_and_executor_chains(isolated_data_dir: 
         # ACT turn must switch to EXECUTOR_CHAIN[0] (gemini-3.6-flash), never inherit Hydrogen's interaction ID
         assert kwargs["model"] == EXECUTOR_CHAIN[0] == "gemini-3.6-flash"
         assert kwargs["generation_config"]["thinking_level"] == "low"
-        assert kwargs["timeout"] == 45.0
+        assert kwargs["timeout"] == 20.0
         if "Flaky routine step" in str(kwargs["input"]) and kwargs.get("previous_interaction_id"):
             assert not str(kwargs["previous_interaction_id"]).startswith("rb_plan_")
         return _make_interaction(f"rb_act_{idx}", output_text="act done")
@@ -1243,8 +1248,8 @@ def test_role_based_routing_uses_planner_and_executor_chains(isolated_data_dir: 
     assert out["status"] == "completed"
     # Pre-call [PLANNING] log MUST fire BEFORE each planner API call
     assert event_order == [
-        "log_planning:gemini-4-hydrogen:high",
-        "api_plan:gemini-4-hydrogen:high",
+        "log_planning:gemini-4-hydrogen:medium",
+        "api_plan:gemini-4-hydrogen:medium",
         "log_planning:gemini-4-hydrogen:high",
         "api_plan:gemini-4-hydrogen:high",
     ]

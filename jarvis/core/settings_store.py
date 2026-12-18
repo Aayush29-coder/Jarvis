@@ -44,6 +44,9 @@ _VALID_CLOUD_MODEL_MODES = ("auto", "fast", "balanced", "deep")
 _VALID_THEME_MODES = ("auto", "light", "dark")
 _VALID_ACCENT_COLORS = ("mono", "terracotta", "slate", "sage")
 _VALID_PILL_POSITIONS = ("top-center", "bottom-center")
+_VALID_AUTONOMY_MODES = ("strict", "balanced", "autonomous")
+_VALID_API_TIERS = ("free", "paid", "paid_priority")
+_VALID_BROWSER_PROFILE_MODES = ("persistent", "isolated", "extension")
 
 
 def _normalize_folder_list(raw_list: Any) -> list[str]:
@@ -98,6 +101,10 @@ def default_settings() -> Dict[str, Any]:
         "theme_mode": "auto",
         "accent_color": "mono",
         "pill_position": "top-center",
+        "autonomy_mode": "balanced",
+        "notifications_enabled": True,
+        "api_tier": "free",
+        "browser_profile_mode": "persistent",
         "enabled_plugins": plugins,
     }
 
@@ -197,6 +204,20 @@ def _normalize_settings(raw: Any) -> Dict[str, Any]:
         base["pill_position"] = "bottom-center"
     elif ppos in _VALID_PILL_POSITIONS:
         base["pill_position"] = ppos
+
+    amode = str(raw.get("autonomy_mode") or "").strip().lower()
+    if amode in _VALID_AUTONOMY_MODES:
+        base["autonomy_mode"] = amode
+    if "notifications_enabled" in raw:
+        base["notifications_enabled"] = bool(raw["notifications_enabled"])
+
+    atier = str(raw.get("api_tier") or "").strip().lower()
+    if atier in _VALID_API_TIERS:
+        base["api_tier"] = atier
+
+    bpmode = str(raw.get("browser_profile_mode") or "").strip().lower()
+    if bpmode in _VALID_BROWSER_PROFILE_MODES:
+        base["browser_profile_mode"] = bpmode
 
     raw_plugins = raw.get("enabled_plugins")
     if isinstance(raw_plugins, dict):
