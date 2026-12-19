@@ -37,22 +37,16 @@ try:
 except Exception:
     pass
 
-import comtypes
 import mss
 import numpy as np
 import psutil
 import pyautogui
-import screen_brightness_control as sbc
-import uiautomation as auto
 import win32clipboard
-import win32com.client
 import win32con
 import win32gui
 import win32process
-from comtypes import CLSCTX_ALL
 from google.genai import types
 from PIL import Image, ImageDraw, ImageFont
-from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
 from rapidocr_onnxruntime import RapidOCR
 
 try:
@@ -1238,6 +1232,9 @@ def _search_windows_recent(tokens: List[str]) -> List[str]:
         return []
 
     matches: List[str] = []
+    import comtypes
+    import win32com.client
+
     comtypes.CoInitialize()
     try:
         shell = win32com.client.Dispatch("WScript.Shell")
@@ -1270,6 +1267,9 @@ def _query_windows_search_index(tokens: List[str], max_results: int = 10) -> Lis
     where_sql = " AND ".join(where_clauses)
 
     matches: List[str] = []
+    import comtypes
+    import win32com.client
+
     comtypes.CoInitialize()
     try:
         conn = win32com.client.Dispatch("ADODB.Connection")
@@ -1487,6 +1487,9 @@ def _tier1_uia_find_center(target: str, timeout_sec: float = 0.10) -> Optional[t
         return None
 
     t_deadline = time.perf_counter() + timeout_sec
+    import comtypes
+    import uiautomation as auto
+
     comtypes.CoInitialize()
     try:
         fg = auto.GetForegroundControl()
@@ -2761,6 +2764,9 @@ def register_tools(jarvis) -> List:
         ]
 
         if info["exe"] not in BROWSER_EXES:
+            import comtypes
+            import uiautomation as auto
+
             comtypes.CoInitialize()
             try:
                 fg = auto.GetForegroundControl()
@@ -2804,6 +2810,10 @@ def register_tools(jarvis) -> List:
 
     def set_system_volume(level_percent: int = -1, mute: Optional[bool] = None) -> Dict[str, Any]:
         """Sets Windows master speaker volume (0-100) or mute state."""
+        import comtypes
+        from comtypes import CLSCTX_ALL
+        from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+
         comtypes.CoInitialize()
         try:
             devices = AudioUtilities.GetSpeakers()
@@ -2826,6 +2836,8 @@ def register_tools(jarvis) -> List:
 
     def set_screen_brightness(level_percent: int) -> Dict[str, Any]:
         """Sets laptop display brightness from 0 to 100 percent."""
+        import screen_brightness_control as sbc
+
         clamped = max(0, min(100, int(level_percent)))
         sbc.set_brightness(clamped)
         return {"brightness_percent": clamped}

@@ -3,7 +3,7 @@
 
 import importlib.util
 import os
-from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules, copy_metadata
 
 ROOT_DIR = os.path.abspath(os.path.join(SPECPATH, ".."))
 
@@ -33,6 +33,14 @@ hiddenimports = [
     "uvicorn.lifespan.on",
     "google.genai",
     "mcp",
+    "pywinauto",
+    "comtypes",
+    "mss",
+    "PIL",
+    "pydantic",
+    "fastapi",
+    "uvicorn",
+    "httpx",
     "clr",
     "clr_loader",
     "pythonnet",
@@ -46,6 +54,18 @@ hiddenimports = [
     "winrt.windows.foundation",
     "winrt.windows.foundation.collections",
     "winrt.windows.storage.streams",
+    # Explicit TaskEngine & notifier submodules so lazy __getattr__ re-exports never fail when frozen.
+    "jarvis.engine",
+    "jarvis.engine.checkpoint_store",
+    "jarvis.engine.interactions_client",
+    "jarvis.engine.task_runner",
+    "jarvis.engine.task_manager",
+    "jarvis.engine.tools_adapter",
+    "jarvis.engine.browser_mcp",
+    "jarvis.engine.uia_tools",
+    "jarvis.engine.hud_broker",
+    "jarvis.engine.vision_tools",
+    "jarvis.desktop.notifier",
 ]
 
 _COLLECT_ALL_PKGS = [
@@ -84,10 +104,50 @@ for data_pkg in ("sentencepiece",):
     except Exception:
         pass
 
-for extra_pkg in ("uvicorn", "mcp", "google.genai", "jarvis", "windows_toasts", "winrt"):
+for extra_pkg in (
+    "uvicorn",
+    "fastapi",
+    "pydantic",
+    "httpx",
+    "mcp",
+    "google.genai",
+    "pywinauto",
+    "comtypes",
+    "mss",
+    "PIL",
+    "jarvis",
+    "windows_toasts",
+    "winrt",
+):
     try:
         if importlib.util.find_spec(extra_pkg) is not None:
             hiddenimports += collect_submodules(extra_pkg)
+    except Exception:
+        pass
+
+_METADATA_DISTS = [
+    "google-genai",
+    "mcp",
+    "pywinauto",
+    "comtypes",
+    "mss",
+    "pillow",
+    "windows-toasts",
+    "winrt-runtime",
+    "winrt-Windows.UI.Notifications",
+    "winrt-Windows.Data.Xml.Dom",
+    "winrt-Windows.Foundation",
+    "winrt-Windows.Foundation.Collections",
+    "winrt-Windows.Storage.Streams",
+    "pydantic",
+    "fastapi",
+    "uvicorn",
+    "httpx",
+]
+
+for dist_name in _METADATA_DISTS:
+    try:
+        datas += copy_metadata(dist_name)
     except Exception:
         pass
 
@@ -109,7 +169,7 @@ a = Analysis(
     noarchive=False,
 )
 
-# Security leak guard: never bundle runtime user data, secrets, DBs, logs, or tests.
+# Security leak guard: never bundle runtime user data, secrets, DBs, temp caches, logs, or tests.
 _SENSITIVE_BASENAMES = {
     ".env",
     "vault.bin",
@@ -118,8 +178,34 @@ _SENSITIVE_BASENAMES = {
     "window_state.json",
     "token.json",
     "google_oauth.json",
+    "macros.json",
+    "memory.json",
+    "user_profile.json",
+    "output.txt",
 }
-_SENSITIVE_SUFFIXES = (".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".log")
+_SENSITIVE_SUFFIXES = (
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".db-journal",
+    ".sqlite",
+    ".sqlite-wal",
+    ".sqlite-shm",
+    ".sqlite3",
+    ".sqlite3-wal",
+    ".sqlite3-shm",
+    ".log",
+)
+_BLOCKED_DIR_NAMES = {
+    "tests",
+    ".git",
+    "playwright_tmp",
+    "vision_tmp",
+    "browser_profile",
+    "chrome_profile",
+    ".playwright-mcp",
+    "scratch",
+}
 
 
 def _is_blocked_bundle_entry(entry) -> bool:
@@ -128,13 +214,14 @@ def _is_blocked_bundle_entry(entry) -> bool:
     base = dest.rsplit("/", 1)[-1].lower()
     src_base = src.rsplit("/", 1)[-1].lower()
     parts = [p.lower() for p in dest.split("/") if p]
+    src_parts = [p.lower() for p in src.split("/") if p]
     if base in _SENSITIVE_BASENAMES or src_base in _SENSITIVE_BASENAMES:
         return True
     if base.startswith(".env.") or src_base.startswith(".env."):
         return True
     if base.endswith(_SENSITIVE_SUFFIXES) or src_base.endswith(_SENSITIVE_SUFFIXES):
         return True
-    if any(p in {"tests", ".git"} for p in parts):
+    if any(p in _BLOCKED_DIR_NAMES for p in parts) or any(p in _BLOCKED_DIR_NAMES for p in src_parts):
         return True
     return False
 
@@ -160,6 +247,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    version=os.path.join(SPECPATH, "version_info.txt"),
 )
 
 coll = COLLECT(

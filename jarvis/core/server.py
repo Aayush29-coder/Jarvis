@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from main import Priority
+from jarvis import __version__ as APP_VERSION
 from jarvis.core import paths
 from jarvis.engine.task_manager import parse_task_command
 
@@ -24,7 +25,7 @@ HUD_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>JARVIS // DESKTOP</title>
+<title>JARVIS v1.1.0 // DESKTOP</title>
 <style>
   :root {
     --bg: #070b12;
@@ -89,7 +90,7 @@ HUD_HTML = """<!DOCTYPE html>
 </head>
 <body>
   <header>
-    <div class="brand">JARVIS // DESKTOP</div>
+    <div class="brand">JARVIS v1.1.0 // DESKTOP</div>
     <div class="badge"><span id="dot" class="dot"></span><span id="state">ASLEEP</span></div>
   </header>
 
@@ -225,7 +226,7 @@ def create_app(jarvis) -> FastAPI:
                 except Exception:
                     pass
 
-    app = FastAPI(title="Jarvis Local HUD Server", lifespan=_lifespan)
+    app = FastAPI(title="Jarvis Local HUD Server", version=APP_VERSION, lifespan=_lifespan)
 
     def _broadcast_task_event(payload: Dict[str, Any]) -> None:
         ev = payload.get("event") if isinstance(payload, dict) else None
@@ -406,6 +407,7 @@ def create_app(jarvis) -> FastAPI:
     @app.get("/status", dependencies=[Depends(verify_hud_session)])
     async def status() -> Dict[str, Any]:
         return {
+            "version": APP_VERSION,
             "state": jarvis.state,
             "muted": jarvis.muted,
             "live_active": jarvis.live_active,

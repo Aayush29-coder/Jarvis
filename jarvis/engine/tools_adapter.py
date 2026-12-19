@@ -360,9 +360,15 @@ class CliPermissionBroker(PermissionBroker):
             if autonomy_mode is not None
             else None
         )
-        self._interactive = sys.stdin.isatty() if interactive is None else bool(interactive)
+        self._interactive = (
+            bool(sys.stdin is not None and sys.stdin.isatty())
+            if interactive is None
+            else bool(interactive)
+        )
         self._input_fn = input_fn or input
-        self._output_fn = output_fn or (lambda msg: print(msg, file=sys.stderr, flush=True))
+        self._output_fn = output_fn or (
+            lambda msg: print(msg, file=sys.stderr, flush=True) if sys.stderr is not None else None
+        )
 
     def _decide(self, tool_name: str, args: Optional[Dict[str, Any]], task_id: Optional[str]) -> ApprovalDecision:
         name = str(tool_name or "").strip()

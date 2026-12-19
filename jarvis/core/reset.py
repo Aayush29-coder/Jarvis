@@ -80,6 +80,7 @@ _DATA_DIR_NAMES = (
     "logs",
     "voices",
     "webview2",
+    "webview2_cache",
     "webview",
     "WebView2",
     "EBWebView",

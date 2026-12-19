@@ -750,4 +750,198 @@ def test_hud_js_api_modes_dimensions_and_window_controls(
     assert "https://" not in css_src.lower()
 
 
+def test_no_eager_com_uia_toast_imports_before_webview_start() -> None:
+    import subprocess
+    import sys
+
+    script = (
+        "import sys\n"
+        "import jarvis.desktop.hud\n"
+        "import jarvis.tools.actions\n"
+        "import jarvis.desktop.notifier\n"
+        "forbidden = ['pywinauto', 'comtypes', 'uiautomation', 'jarvis.engine.uia_tools', 'windows_toasts']\n"
+        "loaded = [m for m in forbidden if m in sys.modules]\n"
+        "loaded += [m for m in sys.modules if m == 'winrt' or m.startswith('winrt.')]\n"
+        "assert not loaded, f'Eager COM/UIA/toast imports found: {loaded}'\n"
+        "assert getattr(sys, 'coinit_flags', None) is None, f'coinit_flags mutated: {sys.coinit_flags}'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(Path(__file__).resolve().parent.parent),
+        capture_output=True,
+        text=True,
+        creationflags=hud.CREATE_NO_WINDOW,
+        timeout=20,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+
+
+def test_hud_webview2_storage_http_wait_and_boot_log(
+    isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import http.server
+    import os
+    import threading
+
+    captured_start: dict = {}
+
+    class _FakeLoadedEvent(list):
+        def __iadd__(self, fn):
+            self.append(fn)
+            return self
+
+        def wait(self, _timeout: float = 0.0) -> bool:
+            return True
+
+    class _FakeEvents:
+        def __init__(self) -> None:
+            self.loaded = _FakeLoadedEvent()
+            self.before_show = []
+            self.shown = []
+            self.resized = []
+            self.moved = []
+            self.maximized = []
+            self.minimized = []
+            self.restored = []
+            self.closing = []
+            self.closed = []
+
+    class _FakeEvtList(list):
+        def __iadd__(self, fn):
+            self.append(fn)
+            return self
+
+    class _FakeWin:
+        def __init__(self) -> None:
+            self.loaded_urls: list[str] = []
+            self.js_calls: list[str] = []
+            self.events = _FakeEvents()
+            for attr in (
+                "before_show", "shown", "resized", "moved",
+                "maximized", "minimized", "restored", "closing", "closed",
+            ):
+                setattr(self.events, attr, _FakeEvtList())
+
+        def load_url(self, url: str) -> None:
+            self.loaded_urls.append(url)
+
+        def evaluate_js(self, script: str) -> None:
+            self.js_calls.append(script)
+
+    # 1) hud.main() isolates storage to DATA_DIR/webview2_cache, sets WEBVIEW2_USER_DATA_FOLDER, and writes hud_boot.log
+    orig_probe_tcp = hud._probe_tcp_port
+    orig_probe_http = hud._probe_http_ready
+    fake_win = _FakeWin()
+    monkeypatch.setattr(hud, "_acquire_hud_single_instance_mutex", lambda: (True, None))
+    monkeypatch.setattr(hud, "_probe_tcp_port", lambda **kw: True)
+    monkeypatch.setattr(hud, "_probe_http_ready", lambda *a, **kw: True)
+    monkeypatch.setattr(hud.webview, "screens", [])
+    monkeypatch.setattr(hud.webview, "create_window", lambda **kw: fake_win)
+
+    def _capture_start(*args, **kwargs):
+        captured_start.update(kwargs)
+
+    monkeypatch.setattr(hud.webview, "start", _capture_start)
+    monkeypatch.delenv("WEBVIEW2_USER_DATA_FOLDER", raising=False)
+
+    hud.main()
+
+    expected_storage = isolated_data_dir / "webview2_cache"
+    assert expected_storage.is_dir()
+    assert os.environ.get("WEBVIEW2_USER_DATA_FOLDER") == str(expected_storage)
+    assert captured_start["storage_path"] == str(expected_storage)
+    assert captured_start["private_mode"] is False
+    boot_log = isolated_data_dir / "logs" / "hud_boot.log"
+    assert boot_log.exists()
+    log_text = boot_log.read_text(encoding="utf-8")
+    assert "webview2_cache" in log_text
+    assert "coinit_flags=" in log_text
+
+    # 2) require_http=True waits until server returns HTTP 200 (ignores non-200 / closed port)
+    monkeypatch.setattr(hud, "_probe_tcp_port", orig_probe_tcp)
+    monkeypatch.setattr(hud, "_probe_http_ready", orig_probe_http)
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        calls = 0
+
+        def do_GET(self):
+            type(self).calls += 1
+            code = 503 if type(self).calls < 2 else 200
+            self.send_response(code)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *_a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        win_http = _FakeWin()
+        assert hud._run_startup_worker(
+            win_http,
+            "tok",
+            backend_managed=True,
+            host="127.0.0.1",
+            port=port,
+            timeout_sec=5.0,
+            poll_interval=0.05,
+            require_http=True,
+        ) is True
+        assert _Handler.calls >= 2
+        assert win_http.loaded_urls == [f"http://127.0.0.1:{port}/"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 3) Duplicate HUD mutex exits cleanly and signals existing window without calling webview.start
+    signaled: list[bool] = []
+    monkeypatch.setattr(hud, "_acquire_hud_single_instance_mutex", lambda: (False, None))
+    monkeypatch.setattr(hud, "_signal_existing_hud_window", lambda: signaled.append(True) or True)
+    start_called = []
+    monkeypatch.setattr(hud.webview, "start", lambda *a, **kw: start_called.append(True))
+    hud.main()
+    assert signaled == [True]
+    assert start_called == []
+
+
+def test_main_single_instance_mutex_and_hud_notifier_thread_isolation(
+    isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ctypes
+    import threading
+    import main as main_mod
+    from jarvis.desktop import notifier as notifier_mod
+
+    # 1) Second acquire on same named mutex returns (False, None) cleanly
+    mname = rf"Local\JarvisTestMutex_{isolated_data_dir.name}"
+    ok1, h1 = main_mod._acquire_single_instance_mutex(mname)
+    assert ok1 is True and h1 is not None
+    try:
+        ok2, h2 = main_mod._acquire_single_instance_mutex(mname)
+        assert ok2 is False and h2 is None
+    finally:
+        main_mod._release_single_instance_mutex(h1)
+
+    # 2) WindowsNotifier real init executes on a dedicated background worker thread
+    init_threads: list[str] = []
+
+    class _FakeWT:
+        class InteractableWindowsToaster:
+            def __init__(self, _name: str) -> None:
+                init_threads.append(threading.current_thread().name)
+
+    monkeypatch.setattr(notifier_mod, "_load_windows_toasts_module", lambda: _FakeWT)
+    n = notifier_mod.WindowsNotifier(async_dispatch=False)
+    toaster, interactive, _mod = n._init_real_toaster()
+    assert toaster is not None
+    assert interactive is True
+    assert init_threads == ["jarvis-toast-init"]
+    assert ctypes.sizeof(ctypes.c_void_p) in (4, 8)
+
+
+
+
+
 

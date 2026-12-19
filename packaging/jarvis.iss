@@ -2,7 +2,7 @@
 ; Build relative to the repository root: iscc packaging\jarvis.iss
 
 #define MyAppName "Jarvis"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "Jarvis Contributors"
 #define MyAppExeName "Jarvis.exe"
 
@@ -12,7 +12,7 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-VersionInfoVersion=1.0.0.0
+VersionInfoVersion={#MyAppVersion}.0
 
 ; Windows 10/11 x64 compatibility & per-user install by default
 ArchitecturesAllowed=x64compatible

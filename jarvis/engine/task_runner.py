@@ -2348,7 +2348,8 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     def _log_event(evt: Dict[str, Any]) -> None:
-        print(_format_cli_event(evt), flush=True)
+        if sys.stdout is not None:
+            print(_format_cli_event(evt), flush=True)
 
     workspace_path = Path(args.workspace).expanduser().resolve() if args.workspace else Path.cwd().resolve()
     broker = CliPermissionBroker(
@@ -2396,7 +2397,7 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
         runner.close()
 
     ts = datetime.now().strftime("%H:%M:%S")
-    if isinstance(out, dict) and "task_id" in out:
+    if isinstance(out, dict) and "task_id" in out and sys.stdout is not None:
         print(
             f"[{ts}] [SUMMARY] task_id={out['task_id']} status={out.get('status')} "
             f"model={out.get('active_model') or '-'} steps={len(out.get('steps') or [])} "
@@ -2404,7 +2405,8 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
             f"cost=${float(out.get('estimated_cost_usd') or 0.0):.6f}",
             flush=True,
         )
-    print(json.dumps(out, indent=2, ensure_ascii=False, default=str), flush=True)
+    if sys.stdout is not None:
+        print(json.dumps(out, indent=2, ensure_ascii=False, default=str), flush=True)
     return 0 if isinstance(out, dict) and out.get("status") not in ("failed", None) else 1
 
 

@@ -137,6 +137,36 @@ class WindowsNotifier:
             logger.debug("HUD focus callback failed: %s", redact_secrets(str(exc)))
             return False
 
+    def _init_real_toaster(self) -> tuple[Any, bool, Any]:
+        """Import and initialize ``windows-toasts`` / WinRT on a dedicated worker thread."""
+        result: Dict[str, Any] = {"toaster": None, "interactive": False, "wt_mod": None}
+
+        def _worker() -> None:
+            wt = _load_windows_toasts_module()
+            if wt is None:
+                return
+            result["wt_mod"] = wt
+            try:
+                result["toaster"] = wt.InteractableWindowsToaster(self.app_name)
+                result["interactive"] = True
+            except Exception:
+                try:
+                    result["toaster"] = wt.WindowsToaster(self.app_name)
+                    result["interactive"] = False
+                except Exception as exc:
+                    logger.warning("Windows toast backend unavailable: %s", redact_secrets(str(exc)))
+                    result["toaster"] = None
+                    result["interactive"] = False
+
+        # Never import or initialize WinRT / windows-toasts on the main GUI thread.
+        if threading.current_thread() is threading.main_thread():
+            t = threading.Thread(target=_worker, daemon=True, name="jarvis-toast-init")
+            t.start()
+            t.join(timeout=5.0)
+        else:
+            _worker()
+        return result["toaster"], bool(result["interactive"]), result["wt_mod"]
+
     def _ensure_toaster(self) -> tuple[Any, bool, Any]:
         """Lazily initialize the toast backend; returns ``(toaster, interactive, module)``."""
         with self._lock:
@@ -162,22 +192,7 @@ class WindowsNotifier:
             if sys.platform != "win32" or os.environ.get("PYTEST_CURRENT_TEST"):
                 return None, False, None
 
-            wt = _load_windows_toasts_module()
-            if wt is None:
-                return None, False, None
-
-            self._wt_mod = wt
-            try:
-                self._toaster = wt.InteractableWindowsToaster(self.app_name)
-                self._interactive = True
-            except Exception:
-                try:
-                    self._toaster = wt.WindowsToaster(self.app_name)
-                    self._interactive = False
-                except Exception as exc:
-                    logger.warning("Windows toast backend unavailable: %s", redact_secrets(str(exc)))
-                    self._toaster = None
-                    self._interactive = False
+            self._toaster, self._interactive, self._wt_mod = self._init_real_toaster()
             return self._toaster, self._interactive, self._wt_mod
 
     def _build_toast(

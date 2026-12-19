@@ -54,6 +54,7 @@ MEMORY_JSON: Path = DATA_DIR / "memory.json"
 MACROS_JSON: Path = DATA_DIR / "macros.json"
 CHROME_PROFILE_DIR: Path = DATA_DIR / "chrome_profile"
 BROWSER_PROFILE_DIR: Path = DATA_DIR / "browser_profile"
+WEBVIEW2_CACHE_DIR: Path = DATA_DIR / "webview2_cache"
 LOG_DIR: Path = DATA_DIR / "logs"
 AUDIT_LOG_JSONL: Path = DATA_DIR / "audit_log.jsonl"
 DEFAULT_PROCEDURES_JSON: Path = RESOURCE_DIR / "config" / "default_procedures.json"
@@ -72,6 +73,7 @@ __all__ = [
     "MACROS_JSON",
     "CHROME_PROFILE_DIR",
     "BROWSER_PROFILE_DIR",
+    "WEBVIEW2_CACHE_DIR",
     "LOG_DIR",
     "AUDIT_LOG_JSONL",
     "DEFAULT_PROCEDURES_JSON",

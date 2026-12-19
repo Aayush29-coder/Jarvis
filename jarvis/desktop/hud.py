@@ -16,6 +16,7 @@ import atexit
 import ctypes
 from ctypes import wintypes
 import json
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -26,6 +27,7 @@ import threading
 import time
 import traceback
 from typing import Any, Dict, List, Optional, Tuple
+import urllib.request
 
 import webview
 
@@ -42,6 +44,7 @@ if __name__ == "__main__":
     except Exception:
         pass
 
+from jarvis import __version__ as APP_VERSION
 from jarvis.core.paths import APP_DIR, DATA_DIR, LOG_DIR
 
 if sys.stdout is None or sys.stderr is None:
@@ -60,6 +63,16 @@ CREATE_NO_WINDOW = 0x08000000
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 JobObjectExtendedLimitInformation = 9
 HUD_SHOW_EVENT_NAME = r"Local\JarvisHudShowEvent"
+HUD_SINGLE_INSTANCE_MUTEX_NAME = r"Local\JarvisHudSingleInstanceMutex"
+_ERROR_ALREADY_EXISTS = 183
+_WEBVIEW_LOG_HANDLER_TAG = "_jarvis_hud_boot_handler"
+_COM_AUDIT_MODULES: Tuple[str, ...] = (
+    "pywinauto",
+    "comtypes",
+    "jarvis.engine.uia_tools",
+    "windows_toasts",
+    "winrt",
+)
 
 # Window geometry specs for the Dual-Mode Hybrid HUD
 HUD_MODES: Tuple[str, ...] = ("pill", "drawer", "workspace")
@@ -126,7 +139,7 @@ _OFFLINE_HTML = """<!DOCTYPE html>
 </style></head>
 <body>
   <div class="dot" id="dot"></div>
-  <div class="title">Jarvis</div>
+  <div class="title">Jarvis v1.1.0</div>
   <div class="sub" id="msg">Starting Jarvis...</div>
   <div class="err" id="err"></div>
 </body></html>"""
@@ -373,7 +386,7 @@ def _get_window_hwnd(window: Any) -> Optional[int]:
             return int(handle.ToInt32()) if hasattr(handle, "ToInt32") else int(handle)
         windll = getattr(ctypes, "windll", None)
         if windll is not None:
-            found = int(windll.user32.FindWindowW(None, str(getattr(window, "title", "Jarvis"))))
+            found = int(windll.user32.FindWindowW(None, str(getattr(window, "title", f"Jarvis v{APP_VERSION}"))))
             return found or None
     except Exception:
         return None
@@ -1005,14 +1018,41 @@ def _resolve_data_dir() -> Path:
     return Path(paths.DATA_DIR)
 
 
-def _log_hud_error(tb_text: str, label: str = "HUD error") -> None:
-    """Append redacted traceback to DATA_DIR / 'hud_error.log' (and 'crash.log')."""
+def _resolve_hud_boot_log_path() -> Path:
+    return _resolve_data_dir() / "logs" / "hud_boot.log"
+
+
+def _resolve_webview2_storage_dir() -> Path:
+    return _resolve_data_dir() / "webview2_cache"
+
+
+def _redact_text(text: str) -> str:
     try:
         from jarvis.security.secrets_manager import redact_secrets
 
-        redacted = redact_secrets(tb_text)
+        return redact_secrets(text)
     except Exception:
-        redacted = tb_text
+        return text
+
+
+def _log_hud_boot(message: str) -> None:
+    """Append a timestamped, flushed diagnostic line to logs/hud_boot.log."""
+    try:
+        log_path = _resolve_hud_boot_log_path()
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        clean = _redact_text(str(message)).rstrip("\r\n")
+        line = f"[{stamp}] [pid={os.getpid()}] {clean}\n"
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(line)
+            f.flush()
+    except Exception:
+        pass
+
+
+def _log_hud_error(tb_text: str, label: str = "HUD error") -> None:
+    """Append redacted traceback to DATA_DIR / 'hud_error.log', 'crash.log', and 'logs/hud_boot.log'."""
+    redacted = _redact_text(tb_text)
     try:
         data_dir = _resolve_data_dir()
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -1023,6 +1063,136 @@ def _log_hud_error(tb_text: str, label: str = "HUD error") -> None:
         for fname in ("hud_error.log", "crash.log"):
             with open(data_dir / fname, "a", encoding="utf-8") as f:
                 f.write(entry)
+                f.flush()
+    except Exception:
+        pass
+    _log_hud_boot(f"{label}: {redacted}")
+
+
+class _HudBootLogHandler(logging.Handler):
+    """Route pywebview / WebView2 diagnostics into logs/hud_boot.log under --noconsole."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = self.format(record)
+            if record.levelno >= logging.ERROR:
+                _log_hud_error(msg + "\n", label=f"pywebview {record.levelname}")
+            else:
+                _log_hud_boot(f"[pywebview:{record.levelname}] {msg}")
+        except Exception:
+            pass
+
+
+def _attach_pywebview_boot_logger() -> None:
+    """Ensure pywebview logger always writes to logs/hud_boot.log without duplicates."""
+    pw_logger = logging.getLogger("pywebview")
+    if pw_logger.level == logging.NOTSET or pw_logger.level > logging.INFO:
+        pw_logger.setLevel(logging.INFO)
+    for h in pw_logger.handlers:
+        if getattr(h, _WEBVIEW_LOG_HANDLER_TAG, False):
+            return
+    handler = _HudBootLogHandler()
+    handler.setLevel(logging.INFO)
+    handler.setFormatter(logging.Formatter("%(name)s: %(message)s"))
+    setattr(handler, _WEBVIEW_LOG_HANDLER_TAG, True)
+    pw_logger.addHandler(handler)
+
+
+def _loaded_com_audit_modules() -> List[str]:
+    loaded: List[str] = []
+    for name in _COM_AUDIT_MODULES:
+        if name in sys.modules:
+            loaded.append(name)
+        elif name == "winrt" and any(m.startswith("winrt.") for m in sys.modules):
+            loaded.append("winrt.*")
+    return loaded
+
+
+def _acquire_hud_single_instance_mutex() -> Tuple[bool, Optional[int]]:
+    """Acquire Local\\JarvisHudSingleInstanceMutex so two HUD shells never contend on WebView2."""
+    if sys.platform != "win32":
+        return True, None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.GetLastError.argtypes = []
+        kernel32.GetLastError.restype = wintypes.DWORD
+        kernel32.SetLastError.argtypes = [wintypes.DWORD]
+        kernel32.SetLastError(0)
+        handle = kernel32.CreateMutexW(None, False, HUD_SINGLE_INSTANCE_MUTEX_NAME)
+        last_err = int(kernel32.GetLastError())
+        if not handle:
+            return True, None
+        if last_err == _ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(wintypes.HANDLE(handle))
+            return False, None
+        return True, int(handle)
+    except Exception as exc:
+        _log_hud_boot(f"HUD mutex check warning: {exc}")
+        return True, None
+
+
+def _signal_existing_hud_window() -> bool:
+    """Signal Local\\JarvisHudShowEvent so an already-running HUD window reveals itself."""
+    if sys.platform != "win32":
+        return False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        EVENT_MODIFY_STATE = 0x0002
+        h_ev = kernel32.OpenEventW(EVENT_MODIFY_STATE, False, HUD_SHOW_EVENT_NAME)
+        if not h_ev:
+            return False
+        try:
+            return bool(kernel32.SetEvent(h_ev))
+        finally:
+            kernel32.CloseHandle(h_ev)
+    except Exception:
+        return False
+
+
+def _log_webview_runtime_info(win: Any = None) -> None:
+    """Log selected pywebview backend, renderer, and CoreWebView2 init status."""
+    try:
+        guilib_mod = getattr(webview, "guilib", None)
+        guilib_name = getattr(guilib_mod, "__name__", None) or str(guilib_mod)
+        renderer = getattr(webview, "renderer", None) or getattr(guilib_mod, "renderer", None)
+        _log_hud_boot(
+            f"pywebview runtime active: guilib={guilib_name}, renderer={renderer}, "
+            f"coinit_flags={getattr(sys, 'coinit_flags', None)!r}, "
+            f"com_modules={_loaded_com_audit_modules()}"
+        )
+    except Exception as exc:
+        _log_hud_boot(f"pywebview runtime log warning: {exc}")
+    if win is not None:
+        _attach_webview2_init_logger(win)
+
+
+def _attach_webview2_init_logger(win: Any) -> None:
+    """Best-effort hook on WebView2 CoreWebView2InitializationCompleted for silent-freeze visibility."""
+    try:
+        native = getattr(win, "native", None)
+        browser = getattr(native, "browser", None) if native is not None else None
+        wv = getattr(browser, "webview", None) if browser is not None else None
+        if wv is None or getattr(wv, "_jarvis_init_logged", False):
+            return
+
+        def _on_init_completed(_sender: Any, args: Any) -> None:
+            try:
+                ok = bool(getattr(args, "IsSuccess", False))
+                if ok:
+                    _log_hud_boot("WebView2 CoreWebView2InitializationCompleted: IsSuccess=True")
+                else:
+                    exc = getattr(args, "InitializationException", "unknown error")
+                    _log_hud_error(f"WebView2 InitializationException: {exc}\n", label="WebView2 init failed")
+            except Exception as hook_exc:
+                _log_hud_boot(f"WebView2 init hook error: {hook_exc}")
+
+        wv.CoreWebView2InitializationCompleted += _on_init_completed
+        setattr(wv, "_jarvis_init_logged", True)
+        core_wv2 = getattr(wv, "CoreWebView2", None)
+        if core_wv2 is not None:
+            _log_hud_boot("WebView2 CoreWebView2 already initialized.")
     except Exception:
         pass
 
@@ -1055,6 +1225,34 @@ def _probe_tcp_port(host: str = SERVER_HOST, port: int = SERVER_PORT, timeout: f
             return True
     except OSError:
         return False
+
+
+def _probe_http_ready(url: str = SERVER_ROOT_URL, timeout: float = 0.5) -> bool:
+    """Return True only when the local backend answers HTTP 200 on ``url``."""
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = int(getattr(resp, "status", 0) or resp.getcode() or 0)
+            return status == 200
+    except Exception:
+        return False
+
+
+def _wait_for_http_ready(
+    proc: Optional[subprocess.Popen],
+    url: str = SERVER_ROOT_URL,
+    timeout_sec: float = 20.0,
+    poll_interval: float = 0.15,
+) -> bool:
+    """Poll ``url`` until it returns HTTP 200 or ``timeout_sec`` expires / child exits."""
+    deadline = time.monotonic() + float(timeout_sec)
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return _probe_http_ready(url, timeout=0.3)
+        if _probe_http_ready(url, timeout=0.5):
+            return True
+        time.sleep(float(poll_interval))
+    return _probe_http_ready(url, timeout=0.5)
 
 
 class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
@@ -1212,9 +1410,13 @@ def _run_startup_worker(
     port: int = SERVER_PORT,
     timeout_sec: float = 15.0,
     poll_interval: float = 0.1,
+    require_http: bool = False,
 ) -> bool:
-    """Spawn backend if needed, wait on local TCP port, and transition splash via win.load_url."""
+    """Spawn backend if needed, wait on port/HTTP 200, and transition splash via win.load_url."""
     proc: Optional[subprocess.Popen] = None
+    target_url = f"http://{host}:{int(port)}/"
+    t_start = time.monotonic()
+    _log_webview_runtime_info(win)
     try:
         if not _probe_tcp_port(host=host, port=port, timeout=0.2):
             if not backend_managed:
@@ -1222,6 +1424,7 @@ def _run_startup_worker(
                 backend_env = dict(os.environ)
                 if session_token:
                     backend_env["JARVIS_SESSION_TOKEN"] = session_token
+                _log_hud_boot(f"Spawning backend: cmd={backend_cmd} cwd={backend_cwd}")
                 job_handle = _create_kill_on_close_job()
                 proc = subprocess.Popen(
                     backend_cmd,
@@ -1249,8 +1452,34 @@ def _run_startup_worker(
                 _show_splash_error(win, msg)
                 return False
 
+        if require_http:
+            remaining = max(0.5, float(timeout_sec) - (time.monotonic() - t_start))
+            _log_hud_boot(f"Waiting for HTTP 200 from {target_url} (timeout={remaining:.1f}s)...")
+            http_ok = _wait_for_http_ready(
+                proc,
+                url=target_url,
+                timeout_sec=remaining,
+                poll_interval=max(0.05, float(poll_interval)),
+            )
+            if not http_ok:
+                if proc is not None and proc.poll() is not None:
+                    msg = f"Jarvis backend exited before HTTP 200 (code {proc.returncode}). See hud_boot.log."
+                else:
+                    msg = f"Timed out waiting for HTTP 200 from {target_url}. See hud_boot.log."
+                _log_hud_error(msg + "\n", label="HUD HTTP readiness timeout")
+                _show_splash_error(win, msg)
+                return False
+            _log_hud_boot(f"HTTP 200 confirmed from {target_url} in {time.monotonic() - t_start:.2f}s.")
+
         if win is not None:
-            win.load_url(f"http://{host}:{int(port)}/")
+            # Wait for initial splash load so EdgeChrome.on_webview_ready cannot overwrite load_url.
+            loaded_evt = getattr(getattr(win, "events", None), "loaded", None)
+            wait_fn = getattr(loaded_evt, "wait", None)
+            if callable(wait_fn):
+                if not wait_fn(10.0):
+                    _log_hud_boot("Warning: initial splash loaded event timed out after 10.0s; attempting load_url anyway.")
+            _log_hud_boot(f"Navigating WebView2 to {target_url}")
+            win.load_url(target_url)
         return True
     except Exception as exc:
         _log_hud_error(traceback.format_exc(), label="HUD startup worker crash")
@@ -1264,7 +1493,45 @@ def main() -> None:
         apply_pending_factory_reset()
     except Exception:
         pass
-    webview_storage = str(DATA_DIR / "webview2")
+
+    _attach_pywebview_boot_logger()
+    _log_hud_boot(
+        f"HUD boot starting: version={APP_VERSION}, frozen={getattr(sys, 'frozen', False)}, "
+        f"coinit_flags={getattr(sys, 'coinit_flags', None)!r}, "
+        f"com_modules={_loaded_com_audit_modules()}"
+    )
+
+    acquired_hud_mutex, hud_mutex_handle = _acquire_hud_single_instance_mutex()
+    if not acquired_hud_mutex:
+        _signal_existing_hud_window()
+        _log_hud_boot("Another Jarvis HUD instance is already running; signaled foreground and exiting cleanly.")
+        return
+
+    webview_storage_path = _resolve_webview2_storage_dir()
+    webview_storage_path.mkdir(parents=True, exist_ok=True)
+    webview_storage = str(webview_storage_path)
+    os.environ["WEBVIEW2_USER_DATA_FOLDER"] = webview_storage
+    _log_hud_boot(f"Configured isolated WebView2 storage: {webview_storage}")
+
+    prev_excepthook = sys.excepthook
+    prev_thread_excepthook = getattr(threading, "excepthook", None)
+
+    def _hud_excepthook(exc_type: Any, exc_value: Any, exc_tb: Any) -> None:
+        tb = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        _log_hud_error(tb, label="HUD unhandled exception")
+        prev_excepthook(exc_type, exc_value, exc_tb)
+
+    def _hud_thread_excepthook(args: Any) -> None:
+        tb = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
+        tname = getattr(getattr(args, "thread", None), "name", "unknown")
+        _log_hud_error(tb, label=f"HUD thread exception ({tname})")
+        if callable(prev_thread_excepthook):
+            prev_thread_excepthook(args)
+
+    sys.excepthook = _hud_excepthook
+    if hasattr(threading, "excepthook"):
+        threading.excepthook = _hud_thread_excepthook
+
     core_proc: Optional[subprocess.Popen] = None
     job_handle: Optional[int] = None
     show_event_handle: Optional[int] = None
@@ -1311,6 +1578,11 @@ def main() -> None:
     backend_managed = os.environ.pop("JARVIS_BACKEND_MANAGED", "").strip() == "1"
     try:
         already_ready = _probe_tcp_port(timeout=0.2)
+        http_ready = _probe_http_ready(SERVER_ROOT_URL, timeout=0.4) if already_ready else False
+        _log_hud_boot(
+            f"Backend probe: tcp_ready={already_ready}, http_200={http_ready}, "
+            f"backend_managed={backend_managed}"
+        )
         if not session_token:
             if already_ready:
                 from jarvis.security.secrets_manager import read_session_token_file
@@ -1327,7 +1599,7 @@ def main() -> None:
 
         # Frameless native shell with Windows 11 DWM rounded corners (transparent=False avoids black-corner artifacts)
         common_kwargs: Dict[str, Any] = {
-            "title": "Jarvis",
+            "title": f"Jarvis v{APP_VERSION}",
             "width": geom["width"],
             "height": geom["height"],
             "x": geom["x"],
@@ -1345,15 +1617,22 @@ def main() -> None:
             "js_api": api,
         }
 
-        if already_ready:
+        if already_ready and http_ready:
+            _log_hud_boot(f"Creating HUD window directly on {SERVER_ROOT_URL}")
             win = webview.create_window(url=SERVER_ROOT_URL, **common_kwargs)
         else:
+            _log_hud_boot("Creating HUD splash window while waiting for HTTP 200 readiness.")
             win = webview.create_window(html=_OFFLINE_HTML, **common_kwargs)
 
         if win is not None:
             api.attach_window(win)
             show_event_handle = _start_show_event_watcher(api, stop_watcher)
-            win.events.shown += lambda: apply_window_chrome(win, is_dark=(get_system_theme() == "dark"))
+            win.events.before_show += lambda: _attach_webview2_init_logger(win)
+            win.events.shown += lambda: (
+                _attach_webview2_init_logger(win),
+                apply_window_chrome(win, is_dark=(get_system_theme() == "dark")),
+            )
+            win.events.loaded += lambda: _log_hud_boot(f"WebView2 loaded event fired (url={getattr(win, 'original_url', None)}).")
             win.events.resized += api.on_resized
             win.events.moved += api.on_moved
             win.events.maximized += api.on_maximized
@@ -1362,23 +1641,53 @@ def main() -> None:
             win.events.closing += api.flush_state
             win.events.closed += _cleanup_backend
 
-        if already_ready or win is None:
-            webview.start(storage_path=webview_storage, private_mode=True)
+        requested_gui = "edgechromium" if sys.platform == "win32" else None
+        _log_hud_boot(
+            f"Calling webview.start(gui={requested_gui!r}, storage_path={webview_storage!r}, "
+            f"private_mode=False, coinit_flags={getattr(sys, 'coinit_flags', None)!r}, "
+            f"com_modules={_loaded_com_audit_modules()})"
+        )
+        if win is None:
+            webview.start(
+                gui=requested_gui,
+                storage_path=webview_storage,
+                private_mode=False,
+            )
+        elif already_ready and http_ready:
+            webview.start(
+                func=lambda: _log_webview_runtime_info(win),
+                gui=requested_gui,
+                storage_path=webview_storage,
+                private_mode=False,
+            )
         else:
             webview.start(
                 func=lambda: _run_startup_worker(
                     win,
                     session_token,
-                    backend_managed=backend_managed,
+                    backend_managed=(backend_managed or already_ready),
                     set_proc_cb=_register_backend,
+                    timeout_sec=25.0,
+                    require_http=True,
                 ),
+                gui=requested_gui,
                 storage_path=webview_storage,
-                private_mode=True,
+                private_mode=False,
             )
+        _log_hud_boot("webview.start() exited normally.")
     except Exception:
         _log_hud_error(traceback.format_exc(), label="HUD crash")
     finally:
+        sys.excepthook = prev_excepthook
+        if hasattr(threading, "excepthook") and callable(prev_thread_excepthook):
+            threading.excepthook = prev_thread_excepthook
         _cleanup_backend()
+        if sys.platform == "win32" and hud_mutex_handle:
+            try:
+                ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(hud_mutex_handle))
+            except Exception:
+                pass
+        _log_hud_boot("HUD boot lifecycle finished.")
 
 
 if __name__ == "__main__":

@@ -4,10 +4,142 @@ from pathlib import Path
 import sys
 import time
 import traceback
+from typing import Optional, Tuple
 
 BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
+
+SINGLE_INSTANCE_MUTEX_NAME = r"Local\JarvisSingleInstanceMutex"
+HUD_SHOW_EVENT_NAME = r"Local\JarvisHudShowEvent"
+_ERROR_ALREADY_EXISTS = 183
+_SW_RESTORE = 9
+_SINGLE_INSTANCE_MUTEX_HANDLE: Optional[int] = None
+
+
+def _write_boot_log_line(message: str) -> None:
+    """Append a flushed timestamped line to LOG_DIR / 'jarvis_boot.log' without heavy imports."""
+    try:
+        from jarvis.core.paths import LOG_DIR as _log_dir
+
+        _log_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(_log_dir / "jarvis_boot.log", "a", encoding="utf-8") as f:
+            f.write(f"[{stamp}] [SingleInstance] {message}\n")
+            f.flush()
+    except Exception:
+        pass
+
+
+def _bring_existing_hud_to_foreground() -> bool:
+    """Signal Local\\JarvisHudShowEvent and restore/focus an existing Jarvis HUD window."""
+    if sys.platform != "win32":
+        return False
+    signaled = False
+    try:
+        import ctypes as _c
+
+        kernel32 = _c.windll.kernel32
+        EVENT_MODIFY_STATE = 0x0002
+        h_ev = kernel32.OpenEventW(EVENT_MODIFY_STATE, False, HUD_SHOW_EVENT_NAME)
+        if h_ev:
+            try:
+                signaled = bool(kernel32.SetEvent(h_ev))
+            finally:
+                kernel32.CloseHandle(h_ev)
+    except Exception:
+        pass
+    try:
+        import ctypes as _c
+        from ctypes import wintypes as _wt
+
+        user32 = _c.windll.user32
+        titles = ["Jarvis"]
+        try:
+            from jarvis import __version__ as _ver
+
+            titles.insert(0, f"Jarvis v{_ver}")
+        except Exception:
+            pass
+        for title in titles:
+            hwnd = int(user32.FindWindowW(None, title) or 0)
+            if hwnd:
+                user32.ShowWindow(_wt.HWND(hwnd), _SW_RESTORE)
+                user32.SetForegroundWindow(_wt.HWND(hwnd))
+                signaled = True
+                break
+    except Exception:
+        pass
+    return signaled
+
+
+def _is_local_port_in_use(host: str = "127.0.0.1", port: int = 8000, timeout: float = 0.2) -> bool:
+    """Fast pre-bind TCP check to detect an already-running Jarvis backend without WinError 10048."""
+    import socket as _sock
+
+    try:
+        with _sock.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _resolve_configured_listen_addr() -> Tuple[str, int]:
+    host = "127.0.0.1"
+    port = 8000
+    cfg_path = BASE_DIR / "config.json"
+    if cfg_path.exists():
+        try:
+            import json as _json
+
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                srv = (_json.load(f) or {}).get("server", {})
+            raw_host = str(srv.get("host", "127.0.0.1")).strip()
+            host = "127.0.0.1" if raw_host not in ("127.0.0.1", "localhost") else raw_host
+            port = int(srv.get("port", 8000))
+        except Exception:
+            pass
+    return host, port
+
+
+def _acquire_single_instance_mutex(name: str = SINGLE_INSTANCE_MUTEX_NAME) -> Tuple[bool, Optional[int]]:
+    """Acquire a Windows Named Mutex; returns ``(acquired, handle)``."""
+    if sys.platform != "win32":
+        return True, None
+    try:
+        import ctypes as _c
+        from ctypes import wintypes as _wt
+
+        kernel32 = _c.windll.kernel32
+        kernel32.CreateMutexW.argtypes = [_c.c_void_p, _wt.BOOL, _wt.LPCWSTR]
+        kernel32.CreateMutexW.restype = _wt.HANDLE
+        kernel32.GetLastError.argtypes = []
+        kernel32.GetLastError.restype = _wt.DWORD
+        kernel32.SetLastError.argtypes = [_wt.DWORD]
+        kernel32.SetLastError(0)
+        handle = kernel32.CreateMutexW(None, False, name)
+        err = int(kernel32.GetLastError())
+        if not handle:
+            return True, None
+        if err == _ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(_wt.HANDLE(handle))
+            return False, None
+        return True, int(handle)
+    except Exception:
+        return True, None
+
+
+def _release_single_instance_mutex(handle: Optional[int]) -> None:
+    if sys.platform != "win32" or not handle:
+        return
+    try:
+        import ctypes as _c
+        from ctypes import wintypes as _wt
+
+        _c.windll.kernel32.CloseHandle(_wt.HANDLE(handle))
+    except Exception:
+        pass
+
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
@@ -46,6 +178,26 @@ if __name__ == "__main__" and "--hud" in sys.argv and "--backend" not in sys.arg
             pass
         sys.exit(1)
     sys.exit(0)
+
+if __name__ == "__main__":
+    import atexit as _atexit
+
+    _acquired_mutex, _SINGLE_INSTANCE_MUTEX_HANDLE = _acquire_single_instance_mutex()
+    if not _acquired_mutex:
+        _bring_existing_hud_to_foreground()
+        _write_boot_log_line("Jarvis is already running (mutex held); signaled existing HUD and exiting cleanly.")
+        sys.exit(0)
+    if _SINGLE_INSTANCE_MUTEX_HANDLE:
+        _atexit.register(_release_single_instance_mutex, _SINGLE_INSTANCE_MUTEX_HANDLE)
+    _pre_host, _pre_port = _resolve_configured_listen_addr()
+    if _is_local_port_in_use(_pre_host, _pre_port):
+        _bring_existing_hud_to_foreground()
+        _write_boot_log_line(
+            f"Jarvis backend already listening on {_pre_host}:{_pre_port}; signaled existing HUD and exiting cleanly."
+        )
+        _release_single_instance_mutex(_SINGLE_INSTANCE_MUTEX_HANDLE)
+        _SINGLE_INSTANCE_MUTEX_HANDLE = None
+        sys.exit(0)
 
 import asyncio
 import atexit
@@ -2518,7 +2670,16 @@ async def main():
     uv_config = build_uvicorn_config(app, host=host, port=port)
     server = uvicorn.Server(uv_config)
     jarvis._uvicorn_server = server
-    bound_sock = _bind_local_server_socket(host, port)
+    try:
+        bound_sock = _bind_local_server_socket(host, port)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 10048 or exc.errno in (10048, 98, 48):
+            _bring_existing_hud_to_foreground()
+            _write_boot_log_line(
+                f"Port {host}:{port} became occupied before bind (WinError 10048); exiting cleanly."
+            )
+            return
+        raise
     write_session_token_file(jarvis.hud_session_token)
     atexit.register(remove_session_token_file, jarvis.hud_session_token)
 
