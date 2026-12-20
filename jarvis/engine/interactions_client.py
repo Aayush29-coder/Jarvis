@@ -246,7 +246,16 @@ _DAILY_QUOTA_KEYWORDS = (
     "daily limit",
 )
 
-_STATUS_CODE_RE = re.compile(r"\b(400|401|403|404|408|429|500|502|503|504)\b")
+_AUTH_ERROR_KEYWORDS = (
+    "api key not valid",
+    "api_key_invalid",
+    "invalid api key",
+    "invalid_api_key",
+    "unauthenticated",
+    "invalid credentials",
+    "authentication failed",
+    "api key expired",
+)
 
 _EXPIRED_INTERACTION_KEYWORDS = (
     "previous interaction id not found",
@@ -836,21 +845,33 @@ def _get_field(obj: Any, key: str, default: Any = None) -> Any:
 
 
 def extract_http_status(exc: BaseException) -> Optional[int]:
-    """Extract an HTTP status code from google-genai / httpx / generic exceptions."""
+    """Extract an HTTP status code from structured SDK/httpx exception attributes only."""
     for attr in ("status_code", "code"):
         val = getattr(exc, attr, None)
-        if isinstance(val, int) and 100 <= val <= 599:
+        if isinstance(val, int) and not isinstance(val, bool) and 100 <= val <= 599:
             return val
     for resp_attr in ("raw_response", "response"):
         resp = getattr(exc, resp_attr, None)
         if resp is not None:
             sc = getattr(resp, "status_code", None)
-            if isinstance(sc, int) and 100 <= sc <= 599:
+            if isinstance(sc, int) and not isinstance(sc, bool) and 100 <= sc <= 599:
                 return sc
-    m = _STATUS_CODE_RE.search(str(exc or ""))
-    if m:
-        return int(m.group(1))
     return None
+
+
+def is_auth_error(exc: BaseException) -> bool:
+    """Return True for invalid API key / authentication failures (401 or auth-specific 403)."""
+    if is_expired_interaction_error(exc):
+        return False
+    status = extract_http_status(exc)
+    if status == 401:
+        return True
+    msg = str(exc or "").lower()
+    if any(k in msg for k in _AUTH_ERROR_KEYWORDS):
+        return True
+    if status == 403 and ("api key" in msg or "api_key" in msg or "unauthenticated" in msg) and "model" not in msg:
+        return True
+    return False
 
 
 def is_expired_interaction_error(exc: BaseException) -> bool:
@@ -887,11 +908,13 @@ def is_transient_503_error(exc: BaseException) -> bool:
 
 
 def is_model_access_error(exc: BaseException) -> bool:
-    """Return True for HTTP 403/404 model access failures (e.g., no access to Carbon/Neon)."""
-    if is_expired_interaction_error(exc):
+    """Return True for HTTP 403/404 model access failures (excluding API key / auth errors)."""
+    if is_expired_interaction_error(exc) or is_auth_error(exc):
         return False
     status = extract_http_status(exc)
-    if status in (403, 404):
+    if status == 404:
+        return True
+    if status == 403:
         return True
     msg = str(exc or "").lower()
     return (
@@ -1122,9 +1145,11 @@ def parse_structured_output(interaction: Any, schema_cls: Type[TModel]) -> TMode
         return schema_cls.model_validate(data)
 
 
-def _extract_function_calls(interaction: Any) -> List[Tuple[str, str, Dict[str, Any]]]:
-    """Return list of ``(call_id, name, arguments)`` from ``interaction.steps``."""
-    calls: List[Tuple[str, str, Dict[str, Any]]] = []
+def _extract_function_calls_with_errors(
+    interaction: Any,
+) -> List[Tuple[str, str, Dict[str, Any], Optional[str]]]:
+    """Return list of ``(call_id, name, arguments, parse_error)`` from ``interaction.steps``."""
+    calls: List[Tuple[str, str, Dict[str, Any], Optional[str]]] = []
     steps = _get_field(interaction, "steps", None) or []
     for step in steps:
         if str(_get_field(step, "type", "") or "") != "function_call":
@@ -1132,18 +1157,37 @@ def _extract_function_calls(interaction: Any) -> List[Tuple[str, str, Dict[str, 
         call_id = str(_get_field(step, "id", "") or _get_field(step, "call_id", "") or "").strip()
         name = str(_get_field(step, "name", "") or "").strip()
         raw_args = _get_field(step, "arguments", None)
+        parse_err: Optional[str] = None
         if isinstance(raw_args, str):
-            try:
-                args = json.loads(raw_args) if raw_args.strip() else {}
-            except Exception:
-                args = {}
+            stripped = raw_args.strip()
+            if not stripped:
+                args: Dict[str, Any] = {}
+            else:
+                try:
+                    loaded = json.loads(stripped)
+                    if not isinstance(loaded, Mapping):
+                        args = {}
+                        parse_err = f"Expected JSON object for '{name}' arguments, got {type(loaded).__name__}."
+                    else:
+                        args = dict(loaded)
+                except Exception as exc:
+                    args = {}
+                    parse_err = f"Invalid JSON for '{name}' arguments: {exc}"
         elif isinstance(raw_args, Mapping):
             args = dict(raw_args)
+        elif raw_args is None:
+            args = {}
         else:
             args = {}
+            parse_err = f"Unsupported arguments type for '{name}': {type(raw_args).__name__}"
         if name:
-            calls.append((call_id, name, args))
+            calls.append((call_id, name, args, parse_err))
     return calls
+
+
+def _extract_function_calls(interaction: Any) -> List[Tuple[str, str, Dict[str, Any]]]:
+    """Return list of ``(call_id, name, arguments)`` from ``interaction.steps``."""
+    return [(cid, name, args) for cid, name, args, _err in _extract_function_calls_with_errors(interaction)]
 
 
 def _invoke_callable_sync(fn: Callable[..., Any], arguments: Dict[str, Any]) -> Any:
@@ -1252,11 +1296,16 @@ class InteractionsClient:
     ) -> Dict[str, Any]:
         """Build turn-scoped ``generation_config`` dict with thinking & token guardrails."""
         cfg: Dict[str, Any] = dict(extra) if extra else {}
-        eff_thinking = (
-            sanitize_thinking_level(model, thinking_level)
-            if (thinking_level is not None and is_gemini_4_text_model(model))
-            else (thinking_level or select_thinking_level(phase, model))
-        )
+        if thinking_level is not None:
+            eff_thinking = str(thinking_level).strip().lower()
+            if is_gemini_4_text_model(model):
+                eff_thinking = sanitize_thinking_level(model, eff_thinking)
+            elif _forbids_minimal_thinking(model) and eff_thinking == "minimal":
+                eff_thinking = "low"
+        else:
+            eff_thinking = select_thinking_level(phase, model)
+        if _forbids_minimal_thinking(model) and eff_thinking == "minimal":
+            eff_thinking = "low"
         cfg["thinking_level"] = eff_thinking
 
         # Leave max_output_tokens unset by default so outputs are not truncated.
@@ -1342,10 +1391,18 @@ class InteractionsClient:
             interaction = self.client.interactions.create(**kwargs)
         except Exception as exc:
             if "service_tier" in kwargs and is_service_tier_rejected_error(exc):
+                rejected_tier = kwargs["service_tier"]
+                if rejected_tier == "flex":
+                    err_msg = (
+                        f"Model '{eff_model}' rejected service_tier='flex' "
+                        f"({redact_secrets(str(exc))}); refusing silent downgrade to 'standard' (2x cost)."
+                    )
+                    logger.warning(err_msg)
+                    raise RuntimeError(err_msg) from exc
                 logger.warning(
-                    "Model '%s' rejected service_tier='%s' (%s); retrying without service_tier.",
+                    "Model '%s' rejected service_tier='%s' (%s); retrying without service_tier (falling back to 'standard').",
                     eff_model,
-                    kwargs["service_tier"],
+                    rejected_tier,
                     redact_secrets(str(exc)),
                 )
                 kwargs.pop("service_tier", None)
@@ -1571,7 +1628,7 @@ class InteractionsClient:
             if inter_id:
                 cur_prev_id = str(inter_id)
 
-            fn_calls = _extract_function_calls(interaction)
+            fn_calls = _extract_function_calls_with_errors(interaction)
             if not fn_calls:
                 if callable(on_turn):
                     on_turn(interaction, eff_model, used_thinking, [], call_ms)
@@ -1580,17 +1637,34 @@ class InteractionsClient:
             round_events: List[ToolCallEvent] = []
             result_items: List[Dict[str, Any]] = []
             stopped_mid_round = False
-            for call_id, name, args in fn_calls:
+            for call_id, name, args, parse_err in fn_calls:
                 if callable(should_stop) and should_stop():
                     stopped_mid_round = True
                     break
-                evt = self._execute_single_tool(
-                    call_id=call_id,
-                    name=name,
-                    arguments=args,
-                    tool_map=active_tools,
-                    task_id=task_id,
-                )
+                if parse_err is not None:
+                    evt = ToolCallEvent(
+                        call_id=call_id,
+                        name=name,
+                        arguments={},
+                        result={
+                            "ok": False,
+                            "status": "error",
+                            "tool": name,
+                            "error": f"Malformed tool call arguments: {parse_err}",
+                        },
+                        is_error=True,
+                        denied=False,
+                        tier=classify_tool(name, {}),
+                        latency_ms=0,
+                    )
+                else:
+                    evt = self._execute_single_tool(
+                        call_id=call_id,
+                        name=name,
+                        arguments=args,
+                        tool_map=active_tools,
+                        task_id=task_id,
+                    )
                 round_events.append(evt)
                 all_tool_events.append(evt)
                 item: Dict[str, Any] = {
@@ -1686,6 +1760,7 @@ __all__ = [
     "extract_usage_metrics",
     "get_chains_for_tier",
     "get_sdk_version",
+    "is_auth_error",
     "is_daily_quota_error",
     "is_expired_interaction_error",
     "is_failover_error",

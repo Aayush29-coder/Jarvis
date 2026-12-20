@@ -6,7 +6,7 @@ Risk tiers (registered in ``jarvis.security.permission_broker.TOOL_RISK_TIERS``)
                 ``browser_wait_for``, ``browser_close``,
                 ``uia_list_windows``, ``uia_inspect_window``,
                 ``screen_capture``, ``screen_analyze``
-  - CONFIRM:    ``write_file`` (strictly restricted to allowed workspace/data roots),
+  - CONFIRM:    ``write_file`` (strictly restricted to allowed workspace roots; hard-denies APP_DIR & secret files),
                 ``browser_click``, ``browser_type``, ``browser_press_key``,
                 ``uia_click_control``, ``uia_type_text``, ``screen_click_point``
   - HIGH_RISK:  ``run_shell_command`` (windowless on Windows via CREATE_NO_WINDOW),
@@ -83,6 +83,32 @@ _MAX_SEARCH_MATCHES = 100
 _MAX_READ_CHARS_LIMIT = 200_000
 _MAX_SHELL_OUTPUT_CHARS = 8000
 
+_HARD_DENY_WRITE_NAMES = frozenset({
+    "vault.bin",
+    "session.token",
+    "settings.json",
+    "mcp_servers.json",
+    "config.json",
+    "audit_log.jsonl",
+})
+_HARD_DENY_READ_NAMES = frozenset({
+    "vault.bin",
+    "session.token",
+    ".env",
+    "google_token.json",
+    "mcp_servers.json",
+})
+_HARD_DENY_READ_DIR_NAMES = frozenset({".ssh"})
+_PRIVATE_KEY_BASENAMES = frozenset({
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "id_ecdsa_sk",
+    "id_ed25519_sk",
+})
+_PRIVATE_KEY_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".ppk")
+
 
 def _resolve_path(raw_path: str, base_dir: Path) -> Path:
     candidate = Path(str(raw_path or ".").strip() or ".").expanduser()
@@ -91,8 +117,57 @@ def _resolve_path(raw_path: str, base_dir: Path) -> Path:
     return candidate.resolve(strict=False)
 
 
+def _is_hard_denied_write_path(target: Path) -> Optional[str]:
+    """Return a denial reason if ``target`` points to APP_DIR or a protected config/secret file."""
+    resolved = target.resolve(strict=False)
+    try:
+        app_dir = paths.APP_DIR.resolve(strict=False)
+        if resolved.is_relative_to(app_dir):
+            return f"writes inside APP_DIR ('{app_dir}') are forbidden."
+    except Exception:
+        pass
+    name_low = resolved.name.lower()
+    raw_name_low = target.name.lower()
+    for candidate_name in (name_low, raw_name_low):
+        if candidate_name in _HARD_DENY_WRITE_NAMES:
+            return f"writes to protected file '{candidate_name}' are forbidden."
+        if candidate_name.endswith(".tmp"):
+            stripped = candidate_name[:-4]
+            if stripped in _HARD_DENY_WRITE_NAMES:
+                return f"writes to protected file temp '{candidate_name}' are forbidden."
+        if candidate_name == ".env" or candidate_name.startswith(".env."):
+            return f"writes to environment file '{candidate_name}' are forbidden."
+        for prefix in ("vault.bin.", "session.token."):
+            if candidate_name.startswith(prefix):
+                return f"writes to protected file '{candidate_name}' are forbidden."
+    return None
+
+
+def _is_denied_read_path(target: Path) -> Optional[str]:
+    """Return a denial reason if ``target`` points to a secret, token, .env, or private key file/dir."""
+    resolved = target.resolve(strict=False)
+    for check_path in (target, resolved):
+        for part in check_path.parts:
+            if part.lower() in _HARD_DENY_READ_DIR_NAMES:
+                return "access to '.ssh' directory is forbidden."
+        name_low = check_path.name.lower()
+        if name_low in _HARD_DENY_READ_NAMES:
+            return f"access to sensitive file '{check_path.name}' is forbidden."
+        if name_low.startswith(".env."):
+            return f"access to environment file '{check_path.name}' is forbidden."
+        for prefix in ("vault.bin.", "session.token."):
+            if name_low.startswith(prefix):
+                return f"access to sensitive file '{check_path.name}' is forbidden."
+        if name_low in _PRIVATE_KEY_BASENAMES or name_low.endswith(_PRIVATE_KEY_SUFFIXES):
+            return f"access to private key file '{check_path.name}' is forbidden."
+    return None
+
+
 def _ensure_allowed_write_path(target: Path, allowed_roots: Sequence[Path]) -> Path:
     resolved = target.resolve(strict=False)
+    hard_deny_reason = _is_hard_denied_write_path(target)
+    if hard_deny_reason is not None:
+        raise PermissionError(f"write_file denied: {hard_deny_reason}")
     for root in allowed_roots:
         try:
             root_res = Path(root).expanduser().resolve(strict=False)
@@ -130,25 +205,32 @@ def build_default_tool_map(
     if allowed_write_roots is not None:
         eff_roots: Tuple[Path, ...] = tuple(Path(r).expanduser().resolve() for r in allowed_write_roots)
     else:
-        eff_roots = (eff_base, paths.APP_DIR.resolve(), paths.DATA_DIR.resolve())
+        eff_roots = (eff_base,)
 
     def list_directory(path: str = ".") -> Dict[str, Any]:
         """List files and subdirectories inside the given directory path."""
         target = _resolve_path(path, eff_base)
+        denied = _is_denied_read_path(target)
+        if denied is not None:
+            return {"ok": False, "path": redact_secrets(str(target)), "error": f"list_directory denied: {denied}"}
         if not target.exists():
-            return {"ok": False, "path": str(target), "error": "Directory does not exist."}
+            return {"ok": False, "path": redact_secrets(str(target)), "error": "Directory does not exist."}
         if not target.is_dir():
-            return {"ok": False, "path": str(target), "error": "Path is not a directory."}
+            return {"ok": False, "path": redact_secrets(str(target)), "error": "Path is not a directory."}
 
         entries: List[Dict[str, Any]] = []
-        children = sorted(
-            target.iterdir(),
-            key=lambda p: (0 if p.is_dir() else 1, p.name.lower()),
-        )
+        children = [
+            child
+            for child in sorted(
+                target.iterdir(),
+                key=lambda p: (0 if p.is_dir() else 1, p.name.lower()),
+            )
+            if _is_denied_read_path(child) is None
+        ]
         truncated = len(children) > _MAX_LIST_ENTRIES
         for child in children[:_MAX_LIST_ENTRIES]:
             info: Dict[str, Any] = {
-                "name": child.name,
+                "name": redact_secrets(child.name),
                 "type": "dir" if child.is_dir() else "file",
             }
             if child.is_file():
@@ -159,38 +241,57 @@ def build_default_tool_map(
             entries.append(info)
         return {
             "ok": True,
-            "path": str(target),
+            "path": redact_secrets(str(target)),
             "count": len(entries),
             "entries": entries,
             "truncated": truncated,
         }
 
     def read_file(path: str, max_chars: int = 20000) -> Dict[str, Any]:
-        """Read UTF-8 text from a file path, truncated to max_chars."""
+        """Stream-read UTF-8 text from a file path up to max_chars, redacting secrets."""
         target = _resolve_path(path, eff_base)
+        denied = _is_denied_read_path(target)
+        if denied is not None:
+            return {"ok": False, "path": redact_secrets(str(target)), "error": f"read_file denied: {denied}"}
         if not target.exists():
-            return {"ok": False, "path": str(target), "error": "File does not exist."}
+            return {"ok": False, "path": redact_secrets(str(target)), "error": "File does not exist."}
         if not target.is_file():
-            return {"ok": False, "path": str(target), "error": "Path is not a file."}
+            return {"ok": False, "path": redact_secrets(str(target)), "error": "Path is not a file."}
 
         limit = max(1, min(int(max_chars or 20000), _MAX_READ_CHARS_LIMIT))
-        text = target.read_text(encoding="utf-8", errors="replace")
-        truncated = len(text) > limit
+        with target.open("r", encoding="utf-8", errors="replace") as fh:
+            chunk = fh.read(limit + 1)
+        truncated = len(chunk) > limit
+        content = redact_secrets(chunk[:limit])
+        try:
+            total_bytes = target.stat().st_size
+        except OSError:
+            total_bytes = -1
         return {
             "ok": True,
-            "path": str(target),
-            "content": text[:limit],
+            "path": redact_secrets(str(target)),
+            "content": content,
             "truncated": truncated,
-            "total_chars": len(text),
+            "chars_read": len(content),
+            "total_chars": None if truncated else len(content),
+            "total_bytes": total_bytes,
         }
 
     def search_files(root: str = ".", pattern: str = "*") -> Dict[str, Any]:
         """Recursively search files under root matching a glob pattern."""
         root_path = _resolve_path(root, eff_base)
+        denied_root = _is_denied_read_path(root_path)
+        if denied_root is not None:
+            return {
+                "ok": False,
+                "root": redact_secrets(str(root_path)),
+                "pattern": pattern,
+                "error": f"search_files denied: {denied_root}",
+            }
         if not root_path.exists():
-            return {"ok": False, "root": str(root_path), "pattern": pattern, "error": "Root directory does not exist."}
+            return {"ok": False, "root": redact_secrets(str(root_path)), "pattern": pattern, "error": "Root directory does not exist."}
         if not root_path.is_dir():
-            return {"ok": False, "root": str(root_path), "pattern": pattern, "error": "Root path is not a directory."}
+            return {"ok": False, "root": redact_secrets(str(root_path)), "pattern": pattern, "error": "Root path is not a directory."}
 
         pat = str(pattern or "*").strip() or "*"
         norm_pat = pat.replace("\\", "/")
@@ -199,10 +300,15 @@ def build_default_tool_map(
         truncated = False
 
         for dirpath, dirnames, filenames in os.walk(root_path):
-            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_SEARCH_DIRS)
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in _SKIP_SEARCH_DIRS and d.lower() not in _HARD_DENY_READ_DIR_NAMES
+            )
             cur_dir = Path(dirpath)
             for fname in sorted(filenames):
                 full = cur_dir / fname
+                if _is_denied_read_path(full) is not None:
+                    continue
                 try:
                     rel = full.relative_to(root_path).as_posix()
                 except ValueError:
@@ -210,7 +316,7 @@ def build_default_tool_map(
                 matched = fnmatch.fnmatch(rel, norm_pat) if use_rel_match else fnmatch.fnmatch(fname, pat)
                 if not matched:
                     continue
-                matches.append(str(full))
+                matches.append(redact_secrets(str(full)))
                 if len(matches) >= _MAX_SEARCH_MATCHES:
                     truncated = True
                     break
@@ -219,7 +325,7 @@ def build_default_tool_map(
 
         return {
             "ok": True,
-            "root": str(root_path),
+            "root": redact_secrets(str(root_path)),
             "pattern": pat,
             "count": len(matches),
             "matches": matches,
@@ -227,7 +333,7 @@ def build_default_tool_map(
         }
 
     def write_file(path: str, content: str) -> Dict[str, Any]:
-        """Write UTF-8 text content to a file inside allowed workspace/data directories."""
+        """Write UTF-8 text content to a file inside allowed workspace directories."""
         raw_target = _resolve_path(path, eff_base)
         target = _ensure_allowed_write_path(raw_target, eff_roots)
         target.parent.mkdir(parents=True, exist_ok=True)

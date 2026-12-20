@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from datetime import datetime
+import hashlib
 import inspect
 import json
 import logging
@@ -57,10 +58,12 @@ from jarvis.engine.interactions_client import (
     build_tool_declarations,
     extract_http_status,
     get_chains_for_tier,
+    is_auth_error,
     is_daily_quota_error,
     is_failover_error,
     is_model_access_error,
     is_transient_503_error,
+    load_gemini_api_key,
     normalize_api_tier,
     normalize_service_tier,
     resolve_api_tier,
@@ -95,6 +98,7 @@ DEFAULT_MAX_TOOL_ROUNDS = 12
 DEFAULT_MAX_TOTAL_STEPS = 40
 TRANSIENT_503_RETRY_DELAY_S = 2.5
 TRANSIENT_COOLDOWN_S = 300.0
+MODEL_UNAVAILABLE_COOLDOWN_S = 1800.0
 OLLAMA_HEALTH_CHECK_TIMEOUT_S = 2.0
 OLLAMA_COLD_LOAD_TIMEOUT_S = 120.0
 
@@ -126,25 +130,71 @@ _TIMEOUT_KEYWORDS = (
 )
 
 _COOLDOWN_LOCK = threading.Lock()
-_PROCESS_DAILY_COOLDOWN_MODELS: set[str] = set()
+_PROCESS_DAILY_COOLDOWN_MODELS: Dict[Tuple[str, str], float] = {}
+_PROCESS_MODEL_UNAVAILABLE_UNTIL: Dict[Tuple[str, str], float] = {}
 _PROCESS_TRANSIENT_COOLDOWN_UNTIL: Dict[str, float] = {}
+_LAST_PROCESS_API_KEY_HASH: Optional[str] = None
+
+
+def _hash_api_key(raw_key: Optional[str]) -> str:
+    clean = str(raw_key or "").strip()
+    if not clean:
+        return "default"
+    return hashlib.sha256(clean.encode("utf-8")).hexdigest()[:16]
+
+
+def _sync_api_key_hash_locked(key_hash: str) -> None:
+    """Clear per-key model cooldowns automatically if the active API key changed."""
+    global _LAST_PROCESS_API_KEY_HASH
+    if _LAST_PROCESS_API_KEY_HASH is not None and _LAST_PROCESS_API_KEY_HASH != key_hash:
+        _PROCESS_DAILY_COOLDOWN_MODELS.clear()
+        _PROCESS_MODEL_UNAVAILABLE_UNTIL.clear()
+    _LAST_PROCESS_API_KEY_HASH = key_hash
 
 
 def clear_model_cooldowns() -> None:
-    """Clear both daily-quota 429 and transient timeout/503 cooldowns."""
+    """Clear daily-quota 429, model-unavailable TTL, and transient timeout/503 cooldowns."""
+    global _LAST_PROCESS_API_KEY_HASH
     with _COOLDOWN_LOCK:
         _PROCESS_DAILY_COOLDOWN_MODELS.clear()
+        _PROCESS_MODEL_UNAVAILABLE_UNTIL.clear()
         _PROCESS_TRANSIENT_COOLDOWN_UNTIL.clear()
+        _LAST_PROCESS_API_KEY_HASH = None
 
 
-def _mark_process_daily_cooldown(model_name: str) -> None:
+def _mark_process_daily_cooldown(model_name: str, api_key_hash: str = "default") -> None:
     with _COOLDOWN_LOCK:
-        _PROCESS_DAILY_COOLDOWN_MODELS.add(str(model_name))
+        _sync_api_key_hash_locked(api_key_hash)
+        _PROCESS_DAILY_COOLDOWN_MODELS[(api_key_hash, str(model_name))] = time.monotonic()
 
 
-def _is_process_daily_cooldown(model_name: str) -> bool:
+def _is_process_daily_cooldown(model_name: str, api_key_hash: str = "default") -> bool:
     with _COOLDOWN_LOCK:
-        return str(model_name) in _PROCESS_DAILY_COOLDOWN_MODELS
+        _sync_api_key_hash_locked(api_key_hash)
+        return (api_key_hash, str(model_name)) in _PROCESS_DAILY_COOLDOWN_MODELS
+
+
+def _mark_process_model_unavailable(
+    model_name: str,
+    api_key_hash: str = "default",
+    duration_s: float = MODEL_UNAVAILABLE_COOLDOWN_S,
+) -> None:
+    until = time.monotonic() + max(0.0, float(duration_s))
+    with _COOLDOWN_LOCK:
+        _sync_api_key_hash_locked(api_key_hash)
+        _PROCESS_MODEL_UNAVAILABLE_UNTIL[(api_key_hash, str(model_name))] = until
+
+
+def _process_model_unavailable_expiry(model_name: str, api_key_hash: str = "default") -> float:
+    now = time.monotonic()
+    with _COOLDOWN_LOCK:
+        _sync_api_key_hash_locked(api_key_hash)
+        key = (api_key_hash, str(model_name))
+        until = _PROCESS_MODEL_UNAVAILABLE_UNTIL.get(key, 0.0)
+        if until <= now:
+            _PROCESS_MODEL_UNAVAILABLE_UNTIL.pop(key, None)
+            return 0.0
+        return until
 
 
 def _mark_process_transient_cooldown(model_name: str, duration_s: float = TRANSIENT_COOLDOWN_S) -> None:
@@ -193,12 +243,12 @@ _PLANNER_SYSTEM_PROMPT = (
     "Available tools (or no tools are available for a required local/external action), "
     "do NOT invent tool names — populate missing_tools with the missing capability "
     "names and explain why in rationale. "
-    "Speed & batching: Group tightly coupled UI or browser actions (for example, "
-    "Calculator button sequences or YouTube search + click) into ONE logical step "
+    "Speed & batching: Group tightly coupled UI or browser actions (such as sequential "
+    "control interactions or navigating and selecting a target item) into ONE logical step "
     "executed in a single multi-tool ACT turn with ONE thorough VERIFY check on the "
-    "outcome. When navigating to a website search, prefer direct search or target "
-    "URLs (for example, https://www.youtube.com/results?search_query=...) instead of "
-    "typing into a search box first. "
+    "outcome. When searching or opening a specific resource on a website, prefer direct "
+    "parameterized query or canonical target URLs when the URL pattern is known instead of "
+    "opening a homepage and typing into a search box first. "
     f"{_RUNTIME_RULES} "
     "Return strictly valid JSON matching the requested schema."
 )
@@ -520,6 +570,35 @@ def _is_ok_tool_result(result: Any) -> bool:
     return isinstance(result, Mapping) and result.get("ok") is True and not result.get("error")
 
 
+_NAV_HTTP_ERROR_RE = re.compile(
+    r"(?i)(?:"
+    r"\bhttp/\d(?:\.\d)?\s+[45]\d{2}\b|"
+    r"\bstatus(?:\s+code)?\s*[:=]\s*[45]\d{2}\b|"
+    r"\b(?:400\s+bad\s+request|401\s+unauthorized|403\s+forbidden|404\s+not\s+found|"
+    r"429\s+too\s+many\s+requests|500\s+internal\s+server\s+error|"
+    r"502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout)\b|"
+    r"\b(?:err_name_not_resolved|err_connection_refused|err_connection_timed_out|"
+    r"err_http_response_code_failure|err_ssl_protocol_error|err_too_many_redirects)\b|"
+    r"this\s+site\s+can['’]t\s+be\s+reached|"
+    r"chrome-error://"
+    r")"
+)
+
+
+def _is_browser_error_page(res: Mapping[str, Any]) -> bool:
+    """Return True when a ``browser_navigate`` result indicates HTTP 4xx/5xx or a browser error page."""
+    for key in ("status_code", "http_status", "status"):
+        val = res.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 400:
+            return True
+    combined = "\n".join(
+        str(res.get(k) or "") for k in ("output", "snapshot", "title", "url")
+    )
+    if not combined.strip():
+        return False
+    return bool(_NAV_HTTP_ERROR_RE.search(combined))
+
+
 def _has_nonempty_payload(ev: ToolCallEvent) -> bool:
     """Return True only when a tool returned actual non-empty data (not just ok=True)."""
     res = ev.result
@@ -541,6 +620,8 @@ def _has_nonempty_payload(ev: ToolCallEvent) -> bool:
     if ev.name == "browser_snapshot":
         return bool(str(res.get("snapshot") or res.get("output") or "").strip())
     if ev.name == "browser_navigate":
+        if _is_browser_error_page(res):
+            return False
         return bool(str(res.get("output") or res.get("snapshot") or "").strip())
     if ev.name == "uia_list_windows":
         windows = res.get("windows")
@@ -557,7 +638,7 @@ def _has_nonempty_payload(ev: ToolCallEvent) -> bool:
             and int(res.get("height", 0) or 0) > 0
         )
     if ev.name == "screen_analyze":
-        return bool(str(res.get("description") or res.get("analysis") or "").strip())
+        return res.get("found") is True and bool(str(res.get("description") or res.get("analysis") or "").strip())
 
     # Generic non-mutation verification tool payload check
     for key in ("content", "entries", "matches", "output", "data", "items", "results"):
@@ -630,11 +711,7 @@ def _can_direct_exec_step(
         if not url.startswith(("http://", "https://")):
             return None
     elif req_tool == "uia_inspect_window":
-        if not (
-            str(args.get("title_re") or "").strip()
-            or str(args.get("title") or "").strip()
-            or args.get("handle")
-        ):
+        if not str(args.get("title_re") or "").strip():
             return None
 
     return req_tool, args
@@ -677,6 +754,10 @@ def _should_skip_verify_llm(
 
     ev = events[0]
     if not _is_ok_tool_result(ev.result):
+        return False
+    if ev.name == "screen_analyze" and ev.result.get("found") is not True:
+        return False
+    if ev.name == "browser_navigate" and _is_browser_error_page(ev.result):
         return False
 
     step_phase = str(step.get("phase") or "").strip().lower()
@@ -852,6 +933,9 @@ class TaskRunner:
                 self._vision_manager = VisionToolsManager(
                     interactions_client=self.interactions,
                     model_chain=executor_chain or model_chain or tier_e_chain,
+                    api_tier=self.api_tier,
+                    service_tier=self.service_tier,
+                    store=self.store,
                 )
             self.tool_map = build_default_tool_map(
                 base_dir=workspace_dir,
@@ -911,7 +995,9 @@ class TaskRunner:
         self._cancel_events: Dict[str, threading.Event] = {}
         self._terminal_emitted: set[str] = set()
         self._daily_cooldown_models: set[str] = set()
+        self._unavailable_cooldown_until: Dict[str, float] = {}
         self._transient_cooldown_until: Dict[str, float] = {}
+        self._cached_api_key_hash: Optional[str] = None
 
     def _emit(self, event_type: str, task_id: str, **payload: Any) -> None:
         if event_type in _TERMINAL_EVENT_TYPES:
@@ -1025,8 +1111,29 @@ class TaskRunner:
             return [preferred_model, *(m for m in target_chain if m != preferred_model)]
         return list(target_chain)
 
+    def _active_api_key_hash(self) -> str:
+        explicit = getattr(self.interactions, "_api_key", None)
+        raw_key = str(explicit).strip() if explicit else load_gemini_api_key()
+        key_hash = _hash_api_key(raw_key)
+        if self._cached_api_key_hash is not None and self._cached_api_key_hash != key_hash:
+            self._daily_cooldown_models.clear()
+            self._unavailable_cooldown_until.clear()
+        self._cached_api_key_hash = key_hash
+        return key_hash
+
     def _is_model_daily_cooldown(self, model_name: str) -> bool:
-        return model_name in self._daily_cooldown_models or _is_process_daily_cooldown(model_name)
+        key_hash = self._active_api_key_hash()
+        return model_name in self._daily_cooldown_models or _is_process_daily_cooldown(model_name, key_hash)
+
+    def _model_unavailable_expiry(self, model_name: str) -> float:
+        now = time.monotonic()
+        key_hash = self._active_api_key_hash()
+        local_until = self._unavailable_cooldown_until.get(model_name, 0.0)
+        if local_until <= now:
+            self._unavailable_cooldown_until.pop(model_name, None)
+            local_until = 0.0
+        proc_until = _process_model_unavailable_expiry(model_name, key_hash)
+        return max(local_until, proc_until)
 
     def _transient_cooldown_expiry(self, model_name: str) -> float:
         now = time.monotonic()
@@ -1038,11 +1145,22 @@ class TaskRunner:
         return max(local_until, proc_until)
 
     def _is_model_on_cooldown(self, model_name: str) -> bool:
-        return self._is_model_daily_cooldown(model_name) or self._transient_cooldown_expiry(model_name) > time.monotonic()
+        now = time.monotonic()
+        return (
+            self._is_model_daily_cooldown(model_name)
+            or self._model_unavailable_expiry(model_name) > now
+            or self._transient_cooldown_expiry(model_name) > now
+        )
 
     def _mark_model_daily_exhausted(self, model_name: str) -> None:
+        key_hash = self._active_api_key_hash()
         self._daily_cooldown_models.add(model_name)
-        _mark_process_daily_cooldown(model_name)
+        _mark_process_daily_cooldown(model_name, key_hash)
+
+    def _mark_model_unavailable(self, model_name: str, duration_s: float = MODEL_UNAVAILABLE_COOLDOWN_S) -> None:
+        key_hash = self._active_api_key_hash()
+        self._unavailable_cooldown_until[model_name] = time.monotonic() + max(0.0, float(duration_s))
+        _mark_process_model_unavailable(model_name, key_hash, duration_s=duration_s)
 
     def _mark_model_transient_cooldown(self, model_name: str, duration_s: float = TRANSIENT_COOLDOWN_S) -> None:
         self._transient_cooldown_until[model_name] = time.monotonic() + max(0.0, float(duration_s))
@@ -1075,6 +1193,42 @@ class TaskRunner:
                 f"Respond ONLY with valid JSON conforming to this schema:\n{schema_json}"
             ).strip()
 
+        def _map_local_tool_events(raw_tools: Sequence[Any]) -> List[ToolCallEvent]:
+            mapped: List[ToolCallEvent] = []
+            for i, t in enumerate(raw_tools or ()):
+                if not isinstance(t, Mapping):
+                    continue
+                t_status = str(t.get("status") or "").strip().lower()
+                raw_output = t["output"] if "output" in t else t.get("result", "")
+                is_denied = bool(t.get("denied", False) or t_status == "denied")
+                is_err = bool(
+                    t.get("is_error", False)
+                    or t_status in ("error", "denied")
+                    or (
+                        isinstance(raw_output, Mapping)
+                        and (
+                            raw_output.get("ok") is False
+                            or str(raw_output.get("status") or "").strip().lower() == "error"
+                        )
+                    )
+                )
+                try:
+                    lat_ms = max(0, int(t.get("duration_ms") or t.get("latency_ms") or 0))
+                except (TypeError, ValueError):
+                    lat_ms = 0
+                mapped.append(
+                    ToolCallEvent(
+                        call_id=f"local_{i}",
+                        name=str(t.get("name") or t.get("tool") or "tool"),
+                        arguments=dict(t.get("arguments") or t.get("args") or {}),
+                        result=raw_output,
+                        is_error=is_err,
+                        denied=is_denied,
+                        latency_ms=lat_ms,
+                    )
+                )
+            return mapped
+
         if callable(self._local_invoke_fn):
             local_res = self._local_invoke_fn(
                 prompt=prompt,
@@ -1086,21 +1240,7 @@ class TaskRunner:
             )
             text = str(local_res.get("reply") or local_res.get("text") or "").strip()
             model_name = str(local_res.get("model") or "local:qwen")
-            tools_used = local_res.get("tools_used") or []
-            events = [
-                ToolCallEvent(
-                    call_id=f"local_{i}",
-                    name=str(t.get("name") or t.get("tool") or "tool"),
-                    arguments=dict(t.get("arguments") or t.get("args") or {}),
-                    result=t.get("result", ""),
-                    is_error=bool(
-                        t.get("is_error", False)
-                        or (isinstance(t.get("result"), Mapping) and t["result"].get("ok") is False)
-                    ),
-                )
-                for i, t in enumerate(tools_used)
-                if isinstance(t, Mapping)
-            ]
+            events = _map_local_tool_events(local_res.get("tools_used") or [])
         else:
             from jarvis.core.local_llm import _load_ollama_settings, local_chat, run_local_agent
 
@@ -1117,19 +1257,7 @@ class TaskRunner:
                     timeout=OLLAMA_COLD_LOAD_TIMEOUT_S,
                 )
                 text = str(agent_res.get("reply") or "").strip()
-                events = [
-                    ToolCallEvent(
-                        call_id=f"local_{i}",
-                        name=str(t.get("tool") or t.get("name") or "tool"),
-                        arguments=dict(t.get("args") or {}),
-                        result=t.get("result", ""),
-                        is_error=bool(
-                            isinstance(t.get("result"), Mapping) and t["result"].get("ok") is False
-                        ),
-                    )
-                    for i, t in enumerate(agent_res.get("tools_used") or [])
-                    if isinstance(t, Mapping)
-                ]
+                events = _map_local_tool_events(agent_res.get("tools_used") or [])
             else:
                 raw = local_chat(
                     prompt=prompt,
@@ -1248,17 +1376,22 @@ class TaskRunner:
             reset_for_free_boundary = bool(self.api_tier == "free")
             should_reset_chain = bool(is_model_switch or reset_for_free_boundary or chain_budget_exceeded)
             prev_id = str(persisted_prev_id) if (persisted_prev_id and not should_reset_chain) else None
-            if (is_model_switch or chain_budget_exceeded) and persisted_prev_id:
+            if should_reset_chain and persisted_prev_id:
                 self.store.clear_interaction_id(task_id)
                 persisted_prev_id = None
 
-            if is_model_switch or chain_budget_exceeded:
-                checkpoint_ctx = self.store.build_checkpoint_summary(
-                    task_id,
-                    current_failure=current_failure or (redact_secrets(str(last_error)) if last_error else ""),
-                )
-                turn_input = f"{checkpoint_ctx}\n\n---\n{prompt}"
-                self.store.update_task(task_id, active_model=model_name, last_interaction_id=None)
+            if is_model_switch or chain_budget_exceeded or reset_for_free_boundary or prev_id is None:
+                needs_ctx = is_model_switch or chain_budget_exceeded or reset_for_free_boundary
+                if needs_ctx and not prompt.lstrip().startswith("TASK ID:"):
+                    checkpoint_ctx = self.store.build_checkpoint_summary(
+                        task_id,
+                        current_failure=current_failure or (redact_secrets(str(last_error)) if last_error else ""),
+                    )
+                    turn_input = f"{checkpoint_ctx}\n\n---\n{prompt}"
+                else:
+                    turn_input = prompt
+                if is_model_switch or chain_budget_exceeded or (reset_for_free_boundary and persisted_prev_id):
+                    self.store.update_task(task_id, active_model=model_name, last_interaction_id=None)
                 if chain_budget_exceeded and not is_model_switch:
                     self._emit(
                         "context_compacted",
@@ -1379,15 +1512,26 @@ class TaskRunner:
                     continue
                 except Exception as exc:
                     last_error = exc
+                    if is_auth_error(exc):
+                        auth_status = extract_http_status(exc) or 401
+                        logger.error(
+                            "Task %s authentication error (HTTP %s) on '%s': %s — aborting without banning models.",
+                            task_id,
+                            auth_status,
+                            model_name,
+                            redact_secrets(str(exc)),
+                        )
+                        raise
                     if is_model_access_error(exc):
-                        self._mark_model_daily_exhausted(model_name)
+                        self._mark_model_unavailable(model_name, duration_s=MODEL_UNAVAILABLE_COOLDOWN_S)
                         access_status = extract_http_status(exc) or 403
                         logger.warning(
-                            "Task %s model '%s' returned HTTP %s access error (%s); advancing chain.",
+                            "Task %s model '%s' returned HTTP %s access error (%s); cooling down %.0fs and advancing chain.",
                             task_id,
                             model_name,
                             access_status,
                             redact_secrets(str(exc)),
+                            MODEL_UNAVAILABLE_COOLDOWN_S,
                         )
                         self._emit(
                             "model_cooldown",
@@ -1395,6 +1539,7 @@ class TaskRunner:
                             model=model_name,
                             status_code=access_status,
                             reason="model_access_denied",
+                            cooldown_s=MODEL_UNAVAILABLE_COOLDOWN_S,
                         )
                         self.store.clear_interaction_id(task_id)
                         persisted_prev_id = None
@@ -1615,9 +1760,11 @@ class TaskRunner:
         ):
             self.permission_broker.set_task_autonomy_mode(task_id, self.autonomy_mode)
         self.store.update_task(task_id, status="running", error_summary="", final_output="")
+        if self._vision_manager is not None and callable(getattr(self._vision_manager, "set_task_context", None)):
+            self._vision_manager.set_task_context(task_id=task_id, store=self.store)
         goal = task["goal"]
         self._task_is_coding[task_id] = is_coding_prompt(goal)
-        replans_used = 0
+        replans_used = int(task.get("replans_used") or 0)
         iterations = 0
         last_model_text = ""
         last_verify_observed = ""
@@ -1966,7 +2113,11 @@ class TaskRunner:
                     else _parse_json_model(verify_res.text, VerificationOutput)
                 )
 
-                final_goal_gap = is_final_step and (verdict.goal_satisfied is False)
+                final_goal_gap = is_final_step and (verdict.goal_satisfied is not True)
+                explicit_goal_gap = is_final_step and (
+                    verdict.goal_satisfied is False
+                    or (verdict.verified is True and verdict.goal_satisfied is not True)
+                )
                 if verdict.verified and not final_goal_gap:
                     last_verify_observed = str(verdict.observed_outcome or "").strip()
                     last_verify_reason = str(verdict.reason or "").strip()
@@ -1993,11 +2144,15 @@ class TaskRunner:
 
                 # Verification failed -> checkpoint failure and decide retry vs bounded re-plan
                 default_fail_msg = (
-                    "Final verification failed: overall goal is not yet satisfied."
+                    "Final verification failed: overall goal satisfaction was not confirmed (goal_satisfied must be true)."
                     if final_goal_gap
                     else "Step failed verification."
                 )
                 fail_msg = redact_secrets(verdict.reason or default_fail_msg)
+                if explicit_goal_gap and "goal_satisfied" not in fail_msg.lower() and verdict.goal_satisfied is None:
+                    fail_msg = redact_secrets(
+                        f"{fail_msg} (final verification failed closed: goal_satisfied must be true)"
+                    )
                 step = self.store.record_step_checkpoint(
                     task_id,
                     sidx,
@@ -2022,7 +2177,7 @@ class TaskRunner:
                 # On the final step, if the step's own tool call(s) succeeded cleanly or goal_satisfied=False,
                 # repeating the same stub step won't finish missing goal work -> replan immediately.
                 clean_tool_only_final_gap = is_final_step and (
-                    final_goal_gap
+                    explicit_goal_gap
                     or (
                         bool(act_res.tool_events)
                         and all((not ev.is_error and not ev.denied) for ev in act_res.tool_events)
@@ -2034,6 +2189,7 @@ class TaskRunner:
                         return stopped
                     if replans_used < self.max_replans:
                         replans_used += 1
+                        self.store.update_task(task_id, replans_used=replans_used)
                         self._emit(
                             "replan_started",
                             task_id,
@@ -2073,6 +2229,11 @@ class TaskRunner:
             return self.store.update_task(task_id, status="failed", error_summary=err)
         finally:
             self.close()
+            if threading.current_thread() is not threading.main_thread():
+                try:
+                    self.store.close()
+                except Exception:
+                    pass
 
     def _attach_vision_tools(self) -> None:
         from jarvis.engine.vision_tools import VisionToolsManager, build_vision_tool_map
@@ -2081,6 +2242,9 @@ class TaskRunner:
             self._vision_manager = VisionToolsManager(
                 interactions_client=self.interactions,
                 model_chain=getattr(self, "executor_chain", EXECUTOR_CHAIN),
+                api_tier=self.api_tier,
+                service_tier=self.service_tier,
+                store=self.store,
             )
         self.tool_map.update(build_vision_tool_map(manager=self._vision_manager))
 
@@ -2088,6 +2252,8 @@ class TaskRunner:
         if self.enable_vision:
             return
         self._attach_vision_tools()
+        if self._vision_manager is not None and callable(getattr(self._vision_manager, "set_task_context", None)):
+            self._vision_manager.set_task_context(task_id=task_id, store=self.store)
         self.enable_vision = True
         self._emit("vision_auto_enabled", task_id, reason=reason)
 

@@ -1,16 +1,18 @@
+from __future__ import annotations
+
 import asyncio
 from pathlib import Path
 import queue
+import sys
 import threading
 import time
-from typing import Dict, Tuple
+from typing import Any, Dict, Tuple
 
 import psutil
-import pyttsx3
 
-from jarvis.tools.comms import fetch_wpn_notifications
-from main import JarvisCore, Priority
+from jarvis.core.types import Priority
 from jarvis.memory.memory import check_due_reminders
+from jarvis.tools.comms import fetch_wpn_notifications
 
 DEDUP_TTL_SEC = 600.0
 
@@ -29,6 +31,8 @@ class OfflineVoiceAnnouncer:
     def _worker(self):
         engine = None
         try:
+            import pyttsx3
+
             engine = pyttsx3.init()
             engine.setProperty("rate", 185)
         except Exception:
@@ -40,6 +44,8 @@ class OfflineVoiceAnnouncer:
                 continue
             try:
                 if engine is None:
+                    import pyttsx3
+
                     engine = pyttsx3.init()
                 engine.say(text)
                 engine.runAndWait()
@@ -50,30 +56,36 @@ class OfflineVoiceAnnouncer:
         self._q.put(text)
 
 
-async def start_watchdog(jarvis: JarvisCore):
+async def start_watchdog(jarvis: Any):
     """Background daemon watching reminders, daily plan blocks, incoming calls, notifications, and battery."""
     wd_cfg = jarvis.config.get("watchdog", {})
     poll_sec = float(wd_cfg.get("poll_interval_sec", 2.0))
     batt_thresh = int(wd_cfg.get("battery_alert_threshold", 20))
-    wpn_path = wd_cfg.get(
-        "wpn_db_path",
-        r"%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db",
+    wpn_enabled = sys.platform == "win32"
+    wpn_path = (
+        wd_cfg.get(
+            "wpn_db_path",
+            r"%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db",
+        )
+        if wpn_enabled
+        else ""
     )
     from jarvis.core.paths import MEMORY_JSON as _default_mem
     mem_path = Path(jarvis.config.get("paths", {}).get("memory_file") or str(_default_mem))
 
     announcer = OfflineVoiceAnnouncer()
 
-    startup_filetime = _current_windows_filetime()
+    startup_filetime = _current_windows_filetime() if wpn_enabled else 0
     last_seen_id = 0
-    for _ in range(5):
-        try:
-            initial_items = await asyncio.to_thread(fetch_wpn_notifications, wpn_path, 0, 1, 0)
-            if initial_items:
-                last_seen_id = initial_items[0]["id"]
-            break
-        except Exception:
-            await asyncio.sleep(0.3)
+    if wpn_enabled:
+        for _ in range(5):
+            try:
+                initial_items = await asyncio.to_thread(fetch_wpn_notifications, wpn_path, 0, 1, 0)
+                if initial_items:
+                    last_seen_id = initial_items[0]["id"]
+                break
+            except Exception:
+                await asyncio.sleep(0.3)
 
     announced_cache: Dict[Tuple[str, str, str], float] = {}
     last_battery_alert_time = 0.0
@@ -125,6 +137,8 @@ async def start_watchdog(jarvis: JarvisCore):
             pass
 
         # 2. Windows Notification / Phone Link Call & Message Monitor
+        if not wpn_enabled:
+            continue
         try:
             new_items = await asyncio.to_thread(
                 fetch_wpn_notifications, wpn_path, last_seen_id, 10, startup_filetime

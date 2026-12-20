@@ -10,7 +10,7 @@ readme = "GEMINI.md"
 requires-python = ">=3.10"
 dependencies = [
     "chromadb>=1.5.0,<2.0.0",
-    "comtypes>=1.4.0,<2.0.0",
+    "comtypes>=1.4.0,<2.0.0; sys_platform == \"win32\"",
     "cv2-enumerate-cameras>=1.1.0,<2.0.0",
     "fastapi>=0.160.0,<1.0.0",
     "google-genai>=2.30.0,<3.0.0",
@@ -27,20 +27,21 @@ dependencies = [
     "psutil>=7.0.0,<8.0.0",
     "PyAudio>=0.2.14,<0.3.0",
     "PyAutoGUI>=0.9.54,<1.0.0",
-    "pycaw>=20260000,<20270000",
+    "pycaw>=20260000,<20270000; sys_platform == \"win32\"",
     "pydantic>=2.14.0,<3.0.0",
     "pystray>=0.19.5,<1.0.0",
+    "python-multipart>=0.0.20,<1.0.0",
     "pyttsx3>=2.99,<3.0.0",
     "pywebview>=6.0.0,<7.0.0",
-    "pywin32>=312,<320",
-    "pywinauto>=0.6.9,<1.0.0",
+    "pywin32>=312,<320; sys_platform == \"win32\"",
+    "pywinauto>=0.6.9,<1.0.0; sys_platform == \"win32\"",
     "rapidocr-onnxruntime>=1.4.0,<2.0.0",
     "requests>=2.32.0,<3.0.0",
-    "screen-brightness-control>=0.27.0,<1.0.0",
-    "uiautomation>=2.0.29,<3.0.0",
+    "screen-brightness-control>=0.27.0,<1.0.0; sys_platform == \"win32\"",
+    "uiautomation>=2.0.29,<3.0.0; sys_platform == \"win32\"",
     "uvicorn>=0.54.0,<1.0.0",
     "websockets>=16.0.0,<17.0.0",
-    "windows-toasts>=1.4.0,<2.0.0",
+    "windows-toasts>=1.4.0,<2.0.0; sys_platform == \"win32\"",
 ]
 
 [project.optional-dependencies]

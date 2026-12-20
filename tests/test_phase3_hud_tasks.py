@@ -191,7 +191,7 @@ def test_confirm_tool_approve_and_deny_with_sse_stream(isolated_data_dir: Path, 
                 if req.get("response_format") and "verifier" in sys_inst.lower():
                     return _make_interaction(
                         f"ver_{idx}",
-                        output_text=VerificationOutput(verified=True, reason="observed cleanly").model_dump_json(),
+                        output_text=VerificationOutput(verified=True, reason="observed cleanly", goal_satisfied=True).model_dump_json(),
                     )
                 if not state["called_tool"]:
                     state["called_tool"] = True
@@ -356,7 +356,7 @@ def test_high_risk_requires_explicit_second_confirmation(
             if req.get("response_format") and "verifier" in sys_inst.lower():
                 return _make_interaction(
                     f"hv_{idx}",
-                    output_text=VerificationOutput(verified=True, reason="confirmed").model_dump_json(),
+                    output_text=VerificationOutput(verified=True, reason="confirmed", goal_satisfied=True).model_dump_json(),
                 )
             if not state["called_tool"]:
                 state["called_tool"] = True
@@ -456,7 +456,7 @@ def test_pause_resume_cancel_and_timeout_cleanup(isolated_data_dir: Path) -> Non
             if req.get("response_format") and "verifier" in sys_inst.lower():
                 return _make_interaction(
                     f"cv_{idx}",
-                    output_text=VerificationOutput(verified=True, reason="ok").model_dump_json(),
+                    output_text=VerificationOutput(verified=True, reason="ok", goal_satisfied=True).model_dump_json(),
                 )
             if not state["called_tool"]:
                 state["called_tool"] = True
@@ -621,7 +621,7 @@ def test_chat_routing_keeps_simple_chat_fast_and_dispatches_tasks(isolated_data_
             if req.get("response_format"):
                 return _make_interaction(
                     f"rv_{idx}",
-                    output_text=VerificationOutput(verified=True, reason="ok").model_dump_json(),
+                    output_text=VerificationOutput(verified=True, reason="ok", goal_satisfied=True).model_dump_json(),
                 )
             return _make_interaction(f"ra_{idx}", output_text="finished")
 
@@ -744,6 +744,7 @@ def test_completed_task_final_output_in_rest_sse_ws_and_chat(isolated_data_dir: 
                     f"fo_v_{idx}",
                     output_text=VerificationOutput(
                         verified=True,
+                        goal_satisfied=True,
                         reason="Confirmed file written.",
                         observed_outcome="summary.txt written with 12 bytes",
                     ).model_dump_json(),

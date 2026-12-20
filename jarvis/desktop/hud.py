@@ -37,12 +37,14 @@ if not getattr(sys, "frozen", False):
         sys.path.insert(0, str(_PROJECT_ROOT))
 
 # Run deferred Factory Reset wipe before opening any log file handler, DB, Vault, or WebView2
+# (skip when launched as a --hud child managed by the backend process).
 if __name__ == "__main__":
-    try:
-        from jarvis.core.reset import apply_pending_factory_reset as _apply_pending_reset
-        _apply_pending_reset()
-    except Exception:
-        pass
+    if "--hud" not in sys.argv and os.environ.get("JARVIS_BACKEND_MANAGED", "").strip() != "1":
+        try:
+            from jarvis.core.reset import apply_pending_factory_reset as _apply_pending_reset
+            _apply_pending_reset()
+        except Exception as _exc:
+            sys.stderr.write(f"[HUD] Pending factory reset failed: {_exc}\n")
 
 from jarvis import __version__ as APP_VERSION
 from jarvis.core.paths import APP_DIR, DATA_DIR, LOG_DIR
@@ -1487,12 +1489,25 @@ def _run_startup_worker(
         return False
 
 
+def _resolve_server_port(default: int = SERVER_PORT) -> int:
+    raw = str(os.environ.get("JARVIS_SERVER_PORT", "") or "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if 1 <= val <= 65535:
+                return val
+        except ValueError:
+            pass
+    return int(default)
+
+
 def main() -> None:
-    try:
-        from jarvis.core.reset import apply_pending_factory_reset
-        apply_pending_factory_reset()
-    except Exception:
-        pass
+    if "--hud" not in sys.argv and os.environ.get("JARVIS_BACKEND_MANAGED", "").strip() != "1":
+        try:
+            from jarvis.core.reset import apply_pending_factory_reset
+            apply_pending_factory_reset()
+        except Exception as _exc:
+            _log_hud_error(f"Pending factory reset failed: {_exc}\n", label="HUD reset warning")
 
     _attach_pywebview_boot_logger()
     _log_hud_boot(
@@ -1576,11 +1591,14 @@ def main() -> None:
         or os.environ.pop("JARVIS_HUD_TOKEN", "").strip()
     )
     backend_managed = os.environ.pop("JARVIS_BACKEND_MANAGED", "").strip() == "1"
+    server_port = _resolve_server_port(SERVER_PORT)
+    os.environ.pop("JARVIS_SERVER_PORT", None)
+    target_root_url = f"http://{SERVER_HOST}:{server_port}/"
     try:
-        already_ready = _probe_tcp_port(timeout=0.2)
-        http_ready = _probe_http_ready(SERVER_ROOT_URL, timeout=0.4) if already_ready else False
+        already_ready = _probe_tcp_port(port=server_port, timeout=0.2)
+        http_ready = _probe_http_ready(target_root_url, timeout=0.4) if already_ready else False
         _log_hud_boot(
-            f"Backend probe: tcp_ready={already_ready}, http_200={http_ready}, "
+            f"Backend probe: port={server_port}, tcp_ready={already_ready}, http_200={http_ready}, "
             f"backend_managed={backend_managed}"
         )
         if not session_token:
@@ -1618,8 +1636,8 @@ def main() -> None:
         }
 
         if already_ready and http_ready:
-            _log_hud_boot(f"Creating HUD window directly on {SERVER_ROOT_URL}")
-            win = webview.create_window(url=SERVER_ROOT_URL, **common_kwargs)
+            _log_hud_boot(f"Creating HUD window directly on {target_root_url}")
+            win = webview.create_window(url=target_root_url, **common_kwargs)
         else:
             _log_hud_boot("Creating HUD splash window while waiting for HTTP 200 readiness.")
             win = webview.create_window(html=_OFFLINE_HTML, **common_kwargs)
@@ -1667,6 +1685,7 @@ def main() -> None:
                     session_token,
                     backend_managed=(backend_managed or already_ready),
                     set_proc_cb=_register_backend,
+                    port=server_port,
                     timeout_sec=25.0,
                     require_http=True,
                 ),

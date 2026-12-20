@@ -14,6 +14,7 @@ Security guarantees:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
@@ -26,6 +27,15 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_APP_NAME = "Jarvis"
 HUD_SHOW_EVENT_NAME = r"Local\JarvisHudShowEvent"
+_HUD_HWND_LOCK = threading.Lock()
+_REGISTERED_HUD_HWND: int = 0
+
+
+def register_hud_hwnd(hwnd: Optional[int]) -> None:
+    """Register the exact native HUD window handle for foreground focus checks."""
+    global _REGISTERED_HUD_HWND
+    with _HUD_HWND_LOCK:
+        _REGISTERED_HUD_HWND = max(0, int(hwnd or 0))
 
 
 def _default_notifications_enabled() -> bool:
@@ -37,25 +47,58 @@ def _default_notifications_enabled() -> bool:
         return True
 
 
-def is_hud_window_focused(title_hint: str = "Jarvis") -> bool:
-    """Return True if the active Windows foreground window title contains ``title_hint``."""
+def is_hud_window_focused(hud_hwnd: Optional[int] = None) -> bool:
+    """Return True if the active Windows foreground window matches the Jarvis HUD HWND or PID."""
     if sys.platform != "win32":
         return False
     try:
         import ctypes
 
         user32 = ctypes.windll.user32
-        hwnd = user32.GetForegroundWindow()
-        if not hwnd:
+        fg_hwnd = int(user32.GetForegroundWindow() or 0)
+        if fg_hwnd <= 0:
             return False
-        length = int(user32.GetWindowTextLengthW(hwnd) or 0)
-        if length <= 0:
-            return False
-        buf = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, buf, length + 1)
-        return title_hint.lower() in str(buf.value or "").lower()
+
+        target_hwnd = int(hud_hwnd or 0)
+        if target_hwnd <= 0:
+            with _HUD_HWND_LOCK:
+                target_hwnd = _REGISTERED_HUD_HWND
+        if target_hwnd > 0:
+            return fg_hwnd == target_hwnd
+
+        fg_pid = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(ctypes.c_void_p(fg_hwnd), ctypes.byref(fg_pid))
+        return int(fg_pid.value) == os.getpid()
     except Exception:
         return False
+
+
+def _encode_toast_action_arg(action: str, task_id: str, approval_id: str) -> str:
+    """Serialize toast button payloads as compact JSON (safe against colons/special chars)."""
+    return json.dumps(
+        {"a": str(action), "t": str(task_id), "i": str(approval_id)},
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
+
+def _decode_toast_action_arg(raw_arg: str) -> Optional[tuple[str, str, str]]:
+    """Decode a compact JSON toast button payload back to ``(action, task_id, approval_id)``."""
+    text = str(raw_arg or "").strip()
+    if not text or not text.startswith("{"):
+        return None
+    try:
+        data = json.loads(text)
+    except Exception:
+        return None
+    if not isinstance(data, Mapping):
+        return None
+    action = str(data.get("a") or "").strip().lower()
+    tid = str(data.get("t") or "").strip()
+    aid = str(data.get("i") or "").strip()
+    if action not in ("approve", "deny") or not tid or not aid:
+        return None
+    return action, tid, aid
 
 
 def bring_hud_to_front() -> bool:
@@ -301,8 +344,8 @@ class WindowsNotifier:
         buttons: Optional[list[tuple[str, str]]] = None
         if not is_high and interactive and on_decision is not None and tid and aid:
             buttons = [
-                ("Approve", f"approve:{tid}:{aid}"),
-                ("Deny", f"deny:{tid}:{aid}"),
+                ("Approve", _encode_toast_action_arg("approve", tid, aid)),
+                ("Deny", _encode_toast_action_arg("deny", tid, aid)),
             ]
 
         def _focus() -> None:
@@ -316,10 +359,10 @@ class WindowsNotifier:
 
         def _on_activated(evt: Any) -> None:
             raw_arg = str(getattr(evt, "arguments", None) or (evt.get("arguments") if isinstance(evt, Mapping) else "") or "").strip()
-            if not is_high and on_decision is not None and raw_arg.startswith(("approve:", "deny:")):
-                parts = raw_arg.split(":", 2)
-                if len(parts) == 3:
-                    action, ev_tid, ev_aid = parts
+            if not is_high and on_decision is not None:
+                parsed = _decode_toast_action_arg(raw_arg)
+                if parsed is not None:
+                    action, ev_tid, ev_aid = parsed
                     try:
                         on_decision(ev_tid, ev_aid, action)
                     except Exception as exc:
@@ -401,5 +444,6 @@ __all__ = [
     "bring_hud_to_front",
     "get_windows_notifier",
     "is_hud_window_focused",
+    "register_hud_hwnd",
     "reset_windows_notifier",
 ]

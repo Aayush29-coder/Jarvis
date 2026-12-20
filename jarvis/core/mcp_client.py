@@ -11,8 +11,6 @@ import asyncio
 from contextlib import AsyncExitStack
 import json
 from pathlib import Path
-import subprocess
-import sys
 import threading
 from typing import Any, Dict, List, Optional
 
@@ -23,7 +21,6 @@ from mcp.client.streamable_http import streamable_http_client
 
 from jarvis.core.paths import DATA_DIR
 
-CREATE_NO_WINDOW = 0x08000000
 MCP_SERVERS_PATH: Path = DATA_DIR / "mcp_servers.json"
 
 
@@ -42,15 +39,6 @@ def ensure_mcp_config(config_path: Path = MCP_SERVERS_PATH) -> Dict[str, Any]:
     except Exception:
         pass
     return {"servers": {}}
-
-
-class _WindowlessPopen(subprocess.Popen):
-    """subprocess.Popen wrapper that enforces CREATE_NO_WINDOW on Windows."""
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        if sys.platform == "win32":
-            kwargs["creationflags"] = int(kwargs.get("creationflags", 0)) | CREATE_NO_WINDOW
-        super().__init__(*args, **kwargs)
 
 
 class MCPClientManager:
@@ -119,14 +107,10 @@ class MCPClientManager:
                 env = cfg.get("env") if isinstance(cfg.get("env"), dict) else None
                 cwd = cfg.get("cwd") or None
                 params = StdioServerParameters(command=command, args=args, env=env, cwd=cwd)
-
-                orig_popen = subprocess.Popen
-                if sys.platform == "win32":
-                    subprocess.Popen = _WindowlessPopen  # type: ignore[assignment]
-                try:
-                    read_stream, write_stream = await stack.enter_async_context(stdio_client(params))
-                finally:
-                    subprocess.Popen = orig_popen  # type: ignore[assignment]
+                # mcp >= 2.0 passes CREATE_NO_WINDOW natively on win32 in both
+                # create_windows_process() and _create_windows_fallback_process(),
+                # so no global subprocess.Popen monkey-patch is needed.
+                read_stream, write_stream = await stack.enter_async_context(stdio_client(params))
             else:
                 raise ValueError(f"MCP server '{server_name}' must define 'command' or 'url'.")
 

@@ -3,8 +3,10 @@
 
 import importlib.util
 import os
+import sys
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules, copy_metadata
 
+IS_WINDOWS = sys.platform == "win32"
 ROOT_DIR = os.path.abspath(os.path.join(SPECPATH, ".."))
 
 block_cipher = None
@@ -12,10 +14,10 @@ block_cipher = None
 datas = [(os.path.join(ROOT_DIR, "ui"), "ui")]
 if os.path.exists(os.path.join(ROOT_DIR, "config", "default_procedures.json")):
     datas.append((os.path.join(ROOT_DIR, "config", "default_procedures.json"), "config"))
-if os.path.exists(os.path.join(ROOT_DIR, "models/gesture_recognizer.task")):
-    datas.append((os.path.join(ROOT_DIR, "models/gesture_recognizer.task"), "models"))
-elif os.path.exists(os.path.join(ROOT_DIR, "models")):
-    datas.append((os.path.join(ROOT_DIR, "models"), "models"))
+for _model_rel in ("models/gesture_recognizer.task", "models/hand_landmarker.task"):
+    _model_path = os.path.join(ROOT_DIR, *_model_rel.split("/"))
+    if os.path.exists(_model_path):
+        datas.append((_model_path, "models"))
 if os.path.exists(os.path.join(ROOT_DIR, "browser_extension")):
     datas.append((os.path.join(ROOT_DIR, "browser_extension"), "browser_extension"))
 
@@ -33,27 +35,15 @@ hiddenimports = [
     "uvicorn.lifespan.on",
     "google.genai",
     "mcp",
-    "pywinauto",
-    "comtypes",
     "mss",
     "PIL",
     "pydantic",
     "fastapi",
     "uvicorn",
     "httpx",
-    "clr",
-    "clr_loader",
-    "pythonnet",
     "python_multipart",
     "multipart",
     "chromadb.utils.embedding_functions.onnx_mini_lm_l6_v2",
-    "windows_toasts",
-    "winrt",
-    "winrt.windows.ui.notifications",
-    "winrt.windows.data.xml.dom",
-    "winrt.windows.foundation",
-    "winrt.windows.foundation.collections",
-    "winrt.windows.storage.streams",
     # Explicit TaskEngine & notifier submodules so lazy __getattr__ re-exports never fail when frozen.
     "jarvis.engine",
     "jarvis.engine.checkpoint_store",
@@ -67,6 +57,22 @@ hiddenimports = [
     "jarvis.engine.vision_tools",
     "jarvis.desktop.notifier",
 ]
+
+if IS_WINDOWS:
+    hiddenimports += [
+        "pywinauto",
+        "comtypes",
+        "clr",
+        "clr_loader",
+        "pythonnet",
+        "windows_toasts",
+        "winrt",
+        "winrt.windows.ui.notifications",
+        "winrt.windows.data.xml.dom",
+        "winrt.windows.foundation",
+        "winrt.windows.foundation.collections",
+        "winrt.windows.storage.streams",
+    ]
 
 _COLLECT_ALL_PKGS = [
     "chromadb",
@@ -84,8 +90,9 @@ _COLLECT_ALL_PKGS = [
     "cv2_enumerate_cameras",
     "openwakeword",
     "rapidocr_onnxruntime",
-    "windows_toasts",
 ]
+if IS_WINDOWS:
+    _COLLECT_ALL_PKGS.append("windows_toasts")
 
 for pkg in _COLLECT_ALL_PKGS:
     try:
@@ -104,21 +111,21 @@ for data_pkg in ("sentencepiece",):
     except Exception:
         pass
 
-for extra_pkg in (
+_EXTRA_SUBMODULE_PKGS = [
     "uvicorn",
     "fastapi",
     "pydantic",
     "httpx",
     "mcp",
     "google.genai",
-    "pywinauto",
-    "comtypes",
     "mss",
     "PIL",
     "jarvis",
-    "windows_toasts",
-    "winrt",
-):
+]
+if IS_WINDOWS:
+    _EXTRA_SUBMODULE_PKGS += ["pywinauto", "comtypes", "windows_toasts", "winrt"]
+
+for extra_pkg in _EXTRA_SUBMODULE_PKGS:
     try:
         if importlib.util.find_spec(extra_pkg) is not None:
             hiddenimports += collect_submodules(extra_pkg)
@@ -128,22 +135,25 @@ for extra_pkg in (
 _METADATA_DISTS = [
     "google-genai",
     "mcp",
-    "pywinauto",
-    "comtypes",
     "mss",
     "pillow",
-    "windows-toasts",
-    "winrt-runtime",
-    "winrt-Windows.UI.Notifications",
-    "winrt-Windows.Data.Xml.Dom",
-    "winrt-Windows.Foundation",
-    "winrt-Windows.Foundation.Collections",
-    "winrt-Windows.Storage.Streams",
     "pydantic",
     "fastapi",
     "uvicorn",
     "httpx",
 ]
+if IS_WINDOWS:
+    _METADATA_DISTS += [
+        "pywinauto",
+        "comtypes",
+        "windows-toasts",
+        "winrt-runtime",
+        "winrt-Windows.UI.Notifications",
+        "winrt-Windows.Data.Xml.Dom",
+        "winrt-Windows.Foundation",
+        "winrt-Windows.Foundation.Collections",
+        "winrt-Windows.Storage.Streams",
+    ]
 
 for dist_name in _METADATA_DISTS:
     try:
@@ -175,9 +185,12 @@ _SENSITIVE_BASENAMES = {
     "vault.bin",
     "session.token",
     "settings.json",
+    "config.json",
+    "mcp_servers.json",
     "window_state.json",
     "token.json",
     "google_oauth.json",
+    "google_token.json",
     "macros.json",
     "memory.json",
     "user_profile.json",
@@ -203,6 +216,8 @@ _BLOCKED_DIR_NAMES = {
     "vision_tmp",
     "browser_profile",
     "chrome_profile",
+    "chroma_db",
+    "logs",
     ".playwright-mcp",
     "scratch",
 }
@@ -247,7 +262,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    version=os.path.join(SPECPATH, "version_info.txt"),
+    version=os.path.join(SPECPATH, "version_info.txt") if IS_WINDOWS else None,
 )
 
 coll = COLLECT(

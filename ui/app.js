@@ -2286,7 +2286,13 @@
     if (qs('taskApprovalTool')) qs('taskApprovalTool').textContent = String(approval.tool || 'unknown');
     if (qs('taskApprovalPrompt')) qs('taskApprovalPrompt').textContent = String(approval.prompt || 'Approve this action?');
     if (qs('taskApprovalTarget')) qs('taskApprovalTarget').textContent = String(approval.target || '(unspecified)');
-    if (qs('taskApprovalArgs')) qs('taskApprovalArgs').textContent = String(approval.args_preview || '{}');
+    if (qs('taskApprovalArgs')) {
+      var argsText = String(approval.args_preview || '{}');
+      if (approval.truncated && Number(approval.args_total_chars || 0) > 0) {
+        argsText += '\n[truncated — total ' + String(approval.args_total_chars) + ' chars]';
+      }
+      qs('taskApprovalArgs').textContent = argsText;
+    }
 
     var confirmWrap = qs('taskHighRiskConfirmWrap');
     var confirmChk = qs('taskHighRiskConfirmCheck');

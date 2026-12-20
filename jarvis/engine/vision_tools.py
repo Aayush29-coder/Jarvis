@@ -39,16 +39,24 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from pydantic import BaseModel, Field
 
 from jarvis.core import paths
-from jarvis.engine.checkpoint_store import strip_base64_blobs
+from jarvis.engine.checkpoint_store import CheckpointStore, strip_base64_blobs
 from jarvis.engine.interactions_client import (
+    DEFAULT_API_TIER,
     DEFAULT_STEP_TIMEOUT_S,
     EXECUTOR_CHAIN,
     InteractionsClient,
     build_multimodal_input,
+    estimate_interaction_cost_usd,
     extract_interaction_text,
+    extract_usage_metrics,
+    get_chains_for_tier,
+    is_auth_error,
     is_daily_quota_error,
     is_failover_error,
+    is_model_access_error,
+    normalize_service_tier,
     parse_structured_output,
+    resolve_api_tier,
 )
 from jarvis.security.secrets_manager import redact_secrets
 
@@ -350,7 +358,11 @@ class VisionToolsManager:
         self,
         *,
         interactions_client: Optional[InteractionsClient] = None,
-        model_chain: Sequence[str] = EXECUTOR_CHAIN,
+        model_chain: Optional[Sequence[str]] = None,
+        api_tier: Optional[str] = None,
+        service_tier: Optional[str] = None,
+        store: Optional[CheckpointStore] = None,
+        task_id: Optional[str] = None,
         max_retention: int = DEFAULT_VISION_TMP_RETENTION,
         tmp_dir: Optional[Path] = None,
         sct_factory: Optional[Callable[[], Any]] = None,
@@ -359,9 +371,21 @@ class VisionToolsManager:
         click_fn: Optional[Callable[[int, int, str, bool], None]] = None,
     ) -> None:
         self._interactions = interactions_client
-        self.model_chain: Tuple[str, ...] = tuple(
-            dict.fromkeys(str(m).strip() for m in (model_chain or EXECUTOR_CHAIN) if str(m).strip())
-        ) or EXECUTOR_CHAIN
+        self.api_tier: str = resolve_api_tier(api_tier) if api_tier is not None else DEFAULT_API_TIER
+        if service_tier is not None and str(service_tier).strip():
+            self.service_tier: Optional[str] = normalize_service_tier(service_tier)
+        elif self.api_tier == "paid_priority":
+            self.service_tier = "priority"
+        else:
+            self.service_tier = None
+        if model_chain is not None:
+            resolved_chain = tuple(dict.fromkeys(str(m).strip() for m in model_chain if str(m).strip()))
+        else:
+            _p_chain, e_chain = get_chains_for_tier(self.api_tier)
+            resolved_chain = e_chain
+        self.model_chain: Tuple[str, ...] = resolved_chain or EXECUTOR_CHAIN
+        self._store: Optional[CheckpointStore] = store
+        self._task_id: Optional[str] = str(task_id).strip() if task_id else None
         self.max_retention = max(0, int(max_retention))
         self._explicit_tmp_dir = Path(tmp_dir) if tmp_dir is not None else None
         self._sct_factory = sct_factory or _default_sct_factory
@@ -371,6 +395,19 @@ class VisionToolsManager:
 
         self._lock = threading.Lock()
         self._tracked_files: List[Path] = []
+
+    def set_task_context(
+        self,
+        *,
+        task_id: Optional[str] = None,
+        store: Optional[CheckpointStore] = None,
+    ) -> None:
+        """Bind the active task ID / CheckpointStore for token and cost usage recording."""
+        with self._lock:
+            if task_id is not None:
+                self._task_id = str(task_id).strip() or None
+            if store is not None:
+                self._store = store
 
     @property
     def tmp_dir(self) -> Path:
@@ -525,23 +562,42 @@ class VisionToolsManager:
         interaction = None
         used_model = ""
         used_thinking = ""
+        used_service_tier: Optional[str] = self.service_tier
         latency_ms = 0
 
         for model_name in self.model_chain:
             try:
-                interaction, used_thinking, latency_ms = client.create_turn(
-                    input_payload=multimodal_input,
-                    model=model_name,
-                    phase="verify",
-                    system_instruction=sys_inst,
-                    response_schema=ScreenAnalysisOutput,
-                    timeout=DEFAULT_STEP_TIMEOUT_S,
-                )
+                if hasattr(client, "_create_turn_with_service_tier"):
+                    interaction, used_thinking, latency_ms, used_service_tier = client._create_turn_with_service_tier(
+                        input_payload=multimodal_input,
+                        model=model_name,
+                        phase="verify",
+                        system_instruction=sys_inst,
+                        response_schema=ScreenAnalysisOutput,
+                        service_tier=self.service_tier,
+                        timeout=DEFAULT_STEP_TIMEOUT_S,
+                    )
+                else:
+                    interaction, used_thinking, latency_ms = client.create_turn(
+                        input_payload=multimodal_input,
+                        model=model_name,
+                        phase="verify",
+                        system_instruction=sys_inst,
+                        response_schema=ScreenAnalysisOutput,
+                        timeout=DEFAULT_STEP_TIMEOUT_S,
+                    )
+                    used_service_tier = self.service_tier
                 used_model = model_name
                 break
             except Exception as exc:
                 last_err = exc
-                if is_daily_quota_error(exc) or is_failover_error(exc):
+                if is_auth_error(exc):
+                    return {
+                        "ok": False,
+                        "error": redact_secrets(f"screen_analyze authentication error on {model_name}: {exc}"),
+                        "capture": cap,
+                    }
+                if is_model_access_error(exc) or is_daily_quota_error(exc) or is_failover_error(exc):
                     logger.warning(
                         "screen_analyze failover from '%s': %s",
                         model_name,
@@ -557,9 +613,39 @@ class VisionToolsManager:
         if interaction is None:
             return {
                 "ok": False,
-                "error": redact_secrets(f"screen_analyze exhausted EXECUTOR_CHAIN: {last_err}"),
+                "error": redact_secrets(f"screen_analyze exhausted model chain ({', '.join(self.model_chain)}): {last_err}"),
                 "capture": cap,
             }
+
+        usage = extract_usage_metrics(interaction)
+        est_cost = estimate_interaction_cost_usd(
+            used_model,
+            input_tokens=usage["input_tokens"],
+            cached_input_tokens=usage["cached_input_tokens"],
+            output_tokens=usage["output_tokens"],
+            thought_tokens=usage["thought_tokens"],
+            service_tier=used_service_tier,
+        )
+        with self._lock:
+            eff_store = self._store
+            eff_task_id = self._task_id
+        if eff_store is not None and eff_task_id and (
+            usage["input_tokens"]
+            or usage["cached_input_tokens"]
+            or usage["output_tokens"]
+            or usage["thought_tokens"]
+            or est_cost
+        ):
+            try:
+                eff_store.add_task_usage(
+                    eff_task_id,
+                    input_tokens=usage["input_tokens"],
+                    cached_input_tokens=usage["cached_input_tokens"],
+                    output_tokens=usage["output_tokens"] + usage["thought_tokens"],
+                    estimated_cost_usd=est_cost,
+                )
+            except Exception as exc:
+                logger.debug("screen_analyze usage accounting failed: %s", redact_secrets(str(exc)))
 
         raw_text = extract_interaction_text(interaction)
         parsed: Optional[ScreenAnalysisOutput] = None
@@ -599,6 +685,11 @@ class VisionToolsManager:
             "model": used_model,
             "thinking_level": used_thinking,
             "latency_ms": latency_ms,
+            "input_tokens": usage["input_tokens"],
+            "cached_input_tokens": usage["cached_input_tokens"],
+            "output_tokens": usage["output_tokens"],
+            "thought_tokens": usage["thought_tokens"],
+            "estimated_cost_usd": est_cost,
             "width": cap["width"],
             "height": cap["height"],
             "offset_x": cap["offset_x"],
@@ -691,7 +782,11 @@ def build_vision_tool_map(
     manager: Optional[VisionToolsManager] = None,
     *,
     interactions_client: Optional[InteractionsClient] = None,
-    model_chain: Sequence[str] = EXECUTOR_CHAIN,
+    model_chain: Optional[Sequence[str]] = None,
+    api_tier: Optional[str] = None,
+    service_tier: Optional[str] = None,
+    store: Optional[CheckpointStore] = None,
+    task_id: Optional[str] = None,
     max_retention: int = DEFAULT_VISION_TMP_RETENTION,
     tmp_dir: Optional[Path] = None,
     sct_factory: Optional[Callable[[], Any]] = None,
@@ -703,6 +798,10 @@ def build_vision_tool_map(
     mgr = manager or VisionToolsManager(
         interactions_client=interactions_client,
         model_chain=model_chain,
+        api_tier=api_tier,
+        service_tier=service_tier,
+        store=store,
+        task_id=task_id,
         max_retention=max_retention,
         tmp_dir=tmp_dir,
         sct_factory=sct_factory,

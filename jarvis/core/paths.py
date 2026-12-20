@@ -13,12 +13,46 @@ BASE_DIR / RESOURCE_DIR / APP_DIR - Directory that holds bundled assets / models
            • Otherwise                               → project root (walking up from jarvis/core/paths.py)
 DATA_DIR - Mutable runtime data (databases, logs, exports):
            • JARVIS_DATA_DIR env var if set
-           • Otherwise %LOCALAPPDATA%\\Jarvis
+           • win32: %LOCALAPPDATA%\\Jarvis
+           • darwin: ~/Library/Application Support/Jarvis
+           • linux/other: $XDG_DATA_HOME/jarvis (fallback ~/.local/share/jarvis)
 """
 
 import os
-import sys
 from pathlib import Path
+import sys
+from typing import Mapping, Optional
+
+
+def resolve_data_dir(
+    *,
+    platform: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Path] = None,
+) -> Path:
+    """Resolve the platform-appropriate writable runtime data directory."""
+    cur_platform = sys.platform if platform is None else platform
+    cur_env = os.environ if env is None else env
+    cur_home = Path.home() if home is None else Path(home)
+
+    override = str(cur_env.get("JARVIS_DATA_DIR", "") or "").strip()
+    if override:
+        return Path(override)
+
+    if cur_platform == "win32":
+        local_app_data = str(cur_env.get("LOCALAPPDATA", "") or "").strip()
+        if local_app_data:
+            return Path(local_app_data) / "Jarvis"
+        return cur_home / "AppData" / "Local" / "Jarvis"
+
+    if cur_platform == "darwin":
+        return cur_home / "Library" / "Application Support" / "Jarvis"
+
+    xdg_data_home = str(cur_env.get("XDG_DATA_HOME", "") or "").strip()
+    if xdg_data_home:
+        return Path(xdg_data_home) / "jarvis"
+    return cur_home / ".local" / "share" / "jarvis"
+
 
 # ---------------------------------------------------------------------------
 # BASE_DIR / RESOURCE_DIR / APP_DIR – read-only bundled assets (ui, models, config, etc.)
@@ -35,12 +69,7 @@ APP_DIR: Path = RESOURCE_DIR
 # ---------------------------------------------------------------------------
 # DATA_DIR – writable runtime data (db, logs, exports, json backups)
 # ---------------------------------------------------------------------------
-_env_override = os.environ.get("JARVIS_DATA_DIR", "").strip()
-if _env_override:
-    DATA_DIR: Path = Path(_env_override)
-else:
-    _localappdata = os.environ.get("LOCALAPPDATA") or os.path.expandvars("%LOCALAPPDATA%")
-    DATA_DIR: Path = Path(_localappdata) / "Jarvis"
+DATA_DIR: Path = resolve_data_dir()
 
 # Ensure the data directory exists on first import so callers never have to.
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -63,6 +92,7 @@ DEFAULT_PROCEDURES_JSON: Path = RESOURCE_DIR / "config" / "default_procedures.js
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 __all__ = [
+    "resolve_data_dir",
     "BASE_DIR",
     "RESOURCE_DIR",
     "APP_DIR",

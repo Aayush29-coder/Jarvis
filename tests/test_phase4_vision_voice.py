@@ -411,7 +411,7 @@ def test_permission_broker_vision_tiers_prompts_and_verify_rules() -> None:
                 call_id="c3",
                 name="screen_analyze",
                 arguments={"question": "What is visible?"},
-                result={"ok": True, "description": "A toolbar with Save and Export buttons."},
+                result={"ok": True, "found": True, "description": "A toolbar with Save and Export buttons."},
             )
         ],
     )
@@ -468,7 +468,7 @@ def test_voice_approve_resolves_confirm_task_approvals(isolated_data_dir: Path, 
                 assert req["generation_config"]["thinking_level"] == "medium"
                 return _make_interaction(
                     f"vv_{idx}",
-                    output_text=VerificationOutput(verified=True, reason="clicked ok").model_dump_json(),
+                    output_text=VerificationOutput(verified=True, reason="clicked ok", goal_satisfied=True).model_dump_json(),
                 )
             if not state["called"]:
                 state["called"] = True
@@ -550,7 +550,7 @@ def test_voice_blocks_high_risk_approve_and_allows_deny(
             if req.get("response_format") and "verifier" in sys_inst.lower():
                 return _make_interaction(
                     f"hv_{idx}",
-                    output_text=VerificationOutput(verified=True, reason="denied cleanly").model_dump_json(),
+                    output_text=VerificationOutput(verified=True, reason="denied cleanly", goal_satisfied=True).model_dump_json(),
                 )
             if not state["called"]:
                 state["called"] = True
@@ -648,7 +648,7 @@ def test_api_cli_auto_enable_vision_and_hud_badges(isolated_data_dir: Path, monk
             if req.get("response_format"):
                 return _make_interaction(
                     f"av_{idx}",
-                    output_text=VerificationOutput(verified=True, reason="ok").model_dump_json(),
+                    output_text=VerificationOutput(verified=True, reason="ok", goal_satisfied=True).model_dump_json(),
                 )
             return _make_interaction(f"aa_{idx}", output_text="done")
 
@@ -719,7 +719,7 @@ def test_api_cli_auto_enable_vision_and_hud_badges(isolated_data_dir: Path, monk
         if req.get("response_format") and "verifier" in sys_inst.lower():
             return _make_interaction(
                 f"fv_{idx}",
-                output_text=VerificationOutput(verified=True, reason="fallback enabled").model_dump_json(),
+                output_text=VerificationOutput(verified=True, reason="fallback enabled", goal_satisfied=True).model_dump_json(),
             )
         if not state["inspected"]:
             state["inspected"] = True

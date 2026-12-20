@@ -339,7 +339,7 @@ def test_failover_503_hydrogen_to_38_flash_uses_checkpoint_context(isolated_data
         if rf and "verified" in json.dumps(rf):
             assert model == "gemini-3.8-flash"
             assert kwargs.get("previous_interaction_id") == "flash_int_1"
-            ver = VerificationOutput(verified=True, reason="Postcondition satisfied")
+            ver = VerificationOutput(verified=True, reason="Postcondition satisfied", goal_satisfied=True)
             return _make_interaction("flash_int_2", output_text=ver.model_dump_json())
 
         raise AssertionError(f"Unexpected call: {kwargs}")
@@ -395,7 +395,7 @@ def test_cloud_exhaustion_falls_back_to_local_qwen(isolated_data_dir: Path) -> N
             return {"model": "local:qwen3.5:4b", "reply": "Executed locally"}
         return {
             "model": "local:qwen3.5:4b",
-            "reply": VerificationOutput(verified=True, reason="Verified locally").model_dump_json(),
+            "reply": VerificationOutput(verified=True, reason="Verified locally", goal_satisfied=True).model_dump_json(),
         }
 
     fake_client, _api = _make_fake_client(handler)
@@ -445,7 +445,7 @@ def test_expired_previous_interaction_id_400_recovers_from_sqlite(isolated_data_
             assert "Verified earlier step" in body
             assert "Earlier output OK" in body
             return _make_interaction("fresh_int_1", output_text="Step 1 executed after replay.")
-        ver = VerificationOutput(verified=True, reason="Verified after replay")
+        ver = VerificationOutput(verified=True, reason="Verified after replay", goal_satisfied=True)
         return _make_interaction("fresh_int_2", output_text=ver.model_dump_json())
 
     fake_client, _api = _make_fake_client(handler)
@@ -489,18 +489,18 @@ def test_pause_after_step_2_and_resume_picks_up_at_step_3(isolated_data_dir: Pat
             return _make_interaction("int_plan", output_text=plan.model_dump_json())
 
         if not rf:
-            if "Step 1 task" in inp:
+            if "CURRENT STEP (0): Step 1 task" in inp:
                 executed_steps.append("step_1")
                 return _make_interaction("int_s1", output_text="Step 1 done")
-            if "Step 2 task" in inp:
+            if "CURRENT STEP (1): Step 2 task" in inp:
                 executed_steps.append("step_2")
                 return _make_interaction("int_s2", output_text="Step 2 done")
-            if "Step 3 task" in inp:
+            if "CURRENT STEP (2): Step 3 task" in inp:
                 executed_steps.append("step_3")
                 return _make_interaction("int_s3", output_text="Step 3 done")
 
         if rf and "verified" in json.dumps(rf):
-            ver = VerificationOutput(verified=True, reason="ok")
+            ver = VerificationOutput(verified=True, reason="ok", goal_satisfied=True)
             return _make_interaction(f"int_v_{idx}", output_text=ver.model_dump_json())
 
         raise AssertionError(f"Unexpected call: {kwargs}")
@@ -572,10 +572,10 @@ def test_double_verification_failure_triggers_bounded_replan(isolated_data_dir: 
                 return _make_interaction("act_s0", output_text="s0 done")
 
         if rf and "verified" in json.dumps(rf):
-            if "Flaky step 1" in inp:
+            if "STEP (1): Flaky step 1" in inp:
                 ver = VerificationOutput(verified=False, reason="Expected artifact missing file")
             else:
-                ver = VerificationOutput(verified=True, reason="Postcondition met")
+                ver = VerificationOutput(verified=True, reason="Postcondition met", goal_satisfied=True)
             return _make_interaction(f"ver_{idx}", output_text=ver.model_dump_json())
 
         raise AssertionError(f"Unexpected call: {kwargs}")
@@ -621,7 +621,7 @@ def test_task_api_endpoints_auth_and_resume(isolated_data_dir: Path) -> None:
 
     def handler(kwargs: Dict[str, Any], idx: int) -> Any:
         if kwargs.get("response_format"):
-            return _make_interaction("api_v1", output_text=VerificationOutput(verified=True, reason="ok").model_dump_json())
+            return _make_interaction("api_v1", output_text=VerificationOutput(verified=True, reason="ok", goal_satisfied=True).model_dump_json())
         return _make_interaction("api_a1", output_text="B done")
 
     fake_client, _api = _make_fake_client(handler)
@@ -695,7 +695,7 @@ def test_real_sdk_429_retry_after_3600_fails_fast_and_fails_over(
                 ]
             ).model_dump_json()
         elif rf and "verified" in json.dumps(rf):
-            txt = VerificationOutput(verified=True, reason="Verified on 3.8-flash").model_dump_json()
+            txt = VerificationOutput(verified=True, reason="Verified on 3.8-flash", goal_satisfied=True).model_dump_json()
         else:
             txt = "Completed on 3.8-flash."
         return httpx.Response(
@@ -814,7 +814,7 @@ def test_default_cli_tools_registered_and_executable_end_to_end(isolated_data_di
             return _make_interaction("cli_plan", output_text=plan.model_dump_json())
 
         if rf and "verified" in json.dumps(rf):
-            return _make_interaction(f"cli_ver_{idx}", output_text=VerificationOutput(verified=True, reason="ok").model_dump_json())
+            return _make_interaction(f"cli_ver_{idx}", output_text=VerificationOutput(verified=True, reason="ok", goal_satisfied=True).model_dump_json())
 
         if isinstance(inp, list):
             # Tool result round
@@ -950,7 +950,7 @@ def test_resume_from_last_model_rotates_full_chain(isolated_data_dir: Path, monk
             raise _FakeAPIError(503, "503 UNAVAILABLE: overloaded")
         rf = kwargs.get("response_format")
         if rf:
-            return _make_interaction("rot_v", output_text=VerificationOutput(verified=True, reason="ok").model_dump_json())
+            return _make_interaction("rot_v", output_text=VerificationOutput(verified=True, reason="ok", goal_satisfied=True).model_dump_json())
         return _make_interaction("rot_a", output_text="Done on earlier model")
 
     fake_client, _api = _make_fake_client(handler)
@@ -987,7 +987,7 @@ def test_daily_429_puts_model_on_cooldown_for_rest_of_run(isolated_data_dir: Pat
             )
             return _make_interaction("cd_plan", output_text=plan.model_dump_json())
         if rf and "verified" in json.dumps(rf):
-            return _make_interaction(f"cd_v_{idx}", output_text=VerificationOutput(verified=True, reason="ok").model_dump_json())
+            return _make_interaction(f"cd_v_{idx}", output_text=VerificationOutput(verified=True, reason="ok", goal_satisfied=True).model_dump_json())
         return _make_interaction(f"cd_a_{idx}", output_text="done")
 
     fake_client, _api = _make_fake_client(handler)
@@ -1030,7 +1030,7 @@ def test_transient_503_retries_once_after_2_5s_before_advancing(
             )
             return _make_interaction("t503_plan", output_text=plan.model_dump_json())
         if rf and "verified" in json.dumps(rf):
-            return _make_interaction("t503_v", output_text=VerificationOutput(verified=True, reason="ok").model_dump_json())
+            return _make_interaction("t503_v", output_text=VerificationOutput(verified=True, reason="ok", goal_satisfied=True).model_dump_json())
         return _make_interaction("t503_a", output_text="done")
 
     fake_client, _api = _make_fake_client(handler)
@@ -1083,7 +1083,7 @@ def test_skips_redundant_verify_llm_for_verification_and_read_steps(
 
         if rf and "verified" in json.dumps(rf):
             verify_llm_calls += 1
-            return _make_interaction(f"sv_ver_{idx}", output_text=VerificationOutput(verified=True, reason="write verified").model_dump_json())
+            return _make_interaction(f"sv_ver_{idx}", output_text=VerificationOutput(verified=True, reason="write verified", goal_satisfied=True).model_dump_json())
 
         if isinstance(inp, list):
             return _make_interaction(f"sv_done_{idx}", output_text="tool ok")
@@ -1163,7 +1163,7 @@ def test_planner_and_actor_prompts_enforce_windows_and_step_scoping(isolated_dat
             )
             return _make_interaction("wp_plan", output_text=plan.model_dump_json())
         if rf and "verified" in json.dumps(rf):
-            return _make_interaction("wp_ver", output_text=VerificationOutput(verified=True, reason="ok").model_dump_json())
+            return _make_interaction("wp_ver", output_text=VerificationOutput(verified=True, reason="ok", goal_satisfied=True).model_dump_json())
         return _make_interaction("wp_act", output_text="inspected")
 
     fake_client, _api = _make_fake_client(handler)
@@ -1221,7 +1221,7 @@ def test_role_based_routing_uses_planner_and_executor_chains(isolated_data_dir: 
             assert kwargs["timeout"] == 20.0
             if verify_calls <= 2:
                 return _make_interaction(f"rb_ver_{idx}", output_text=VerificationOutput(verified=False, reason="retry needed").model_dump_json())
-            return _make_interaction(f"rb_ver_{idx}", output_text=VerificationOutput(verified=True, reason="ok").model_dump_json())
+            return _make_interaction(f"rb_ver_{idx}", output_text=VerificationOutput(verified=True, reason="ok", goal_satisfied=True).model_dump_json())
 
         # ACT turn must switch to EXECUTOR_CHAIN[0] (gemini-3.6-flash), never inherit Hydrogen's interaction ID
         assert kwargs["model"] == EXECUTOR_CHAIN[0] == "gemini-3.6-flash"
@@ -1279,7 +1279,7 @@ def test_empty_search_files_does_not_auto_verify(isolated_data_dir: Path, tmp_pa
             return _make_interaction("es_plan", output_text=plan.model_dump_json())
         if rf and "verified" in json.dumps(rf):
             verify_thinking_levels.append(kwargs["generation_config"]["thinking_level"])
-            return _make_interaction("es_ver", output_text=VerificationOutput(verified=True, reason="confirmed empty").model_dump_json())
+            return _make_interaction("es_ver", output_text=VerificationOutput(verified=True, reason="confirmed empty", goal_satisfied=True).model_dump_json())
         if isinstance(inp, list):
             assert inp[0]["result"]["ok"] is True
             assert inp[0]["result"]["matches"] == []
@@ -1330,7 +1330,7 @@ def test_write_file_always_triggers_medium_llm_verification(isolated_data_dir: P
             return _make_interaction("wf_plan", output_text=plan.model_dump_json())
         if rf and "verified" in json.dumps(rf):
             verify_thinking_levels.append(kwargs["generation_config"]["thinking_level"])
-            return _make_interaction("wf_ver", output_text=VerificationOutput(verified=True, reason="file written").model_dump_json())
+            return _make_interaction("wf_ver", output_text=VerificationOutput(verified=True, reason="file written", goal_satisfied=True).model_dump_json())
         if isinstance(inp, list):
             assert inp[0]["result"]["ok"] is True
             return _make_interaction("wf_done", output_text="wrote check.txt")
@@ -1433,7 +1433,7 @@ def test_transient_cooldown_skips_timed_out_and_503_models_with_expiry_and_fallb
             )
             return _make_interaction(f"tc_plan_{idx}", output_text=plan.model_dump_json())
         if rf and "verified" in json.dumps(rf):
-            return _make_interaction(f"tc_ver_{idx}", output_text=VerificationOutput(verified=True, reason="ok").model_dump_json())
+            return _make_interaction(f"tc_ver_{idx}", output_text=VerificationOutput(verified=True, reason="ok", goal_satisfied=True).model_dump_json())
         return _make_interaction(f"tc_act_{idx}", output_text="done")
 
     fake_client, _api = _make_fake_client(handler)
@@ -1467,7 +1467,7 @@ def test_transient_cooldown_skips_timed_out_and_503_models_with_expiry_and_fallb
         if rf and "steps" in json.dumps(rf):
             return _make_interaction("fb_p", output_text=PlanOutput(steps=[{"description": "Only step", "phase": "act", "expected_postcondition": "ok"}]).model_dump_json())
         if rf and "verified" in json.dumps(rf):
-            return _make_interaction("fb_v", output_text=VerificationOutput(verified=True, reason="ok").model_dump_json())
+            return _make_interaction("fb_v", output_text=VerificationOutput(verified=True, reason="ok", goal_satisfied=True).model_dump_json())
         return _make_interaction("fb_a", output_text="recovered")
 
     fake_fb, _ = _make_fake_client(all_ok_handler)

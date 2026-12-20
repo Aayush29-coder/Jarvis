@@ -24,9 +24,11 @@ from __future__ import annotations
 import asyncio
 import atexit
 from contextlib import AsyncExitStack
+import ipaddress
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -76,6 +78,58 @@ BLOCKED_BROWSER_TOOL_NAMES: frozenset[str] = frozenset({
 BLOCKED_BROWSER_TOOL_PREFIXES: Tuple[str, ...] = ("webmcp_",)
 
 _ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
+_BLOCKED_LOOPBACK_HOSTS = frozenset({
+    "localhost",
+    "localhost.localdomain",
+    "ip6-localhost",
+    "ip6-loopback",
+})
+_BLOCKED_EXTRA_ARG_PREFIXES = (
+    "--isolated",
+    "--extension",
+    "--user-data-dir",
+    "--webmcp",
+    "--cdp-endpoint",
+    "--caps",
+    "--executable-path",
+)
+_SAFE_NPX_ENV_ALLOWLIST = frozenset({
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PUBLIC",
+    "NODE_PATH",
+    "NODE_OPTIONS",
+    "NPM_CONFIG_CACHE",
+    "NPM_CONFIG_PREFIX",
+    "PLAYWRIGHT_BROWSERS_PATH",
+    "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD",
+    "DISPLAY",
+    "XAUTHORITY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "NODE_EXTRA_CA_CERTS",
+})
 _PROFILE_LOCK_ERROR_PATTERNS: Tuple[str, ...] = (
     "processsingleton",
     "singletonlock",
@@ -123,8 +177,37 @@ def filter_allowed_browser_tools(tool_names: Sequence[str]) -> List[str]:
     return [name for name in tool_names if not is_blocked_browser_tool(name)]
 
 
+def _is_blocked_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return bool(
+        addr.is_loopback
+        or addr.is_link_local
+        or addr.is_private
+        or addr.is_unspecified
+        or addr.is_multicast
+        or addr.is_reserved
+    )
+
+
+def _build_sanitized_npx_env(explicit_env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """Return a minimal allowlisted environment for ``npx`` so API keys/secrets never leak."""
+    if explicit_env is not None:
+        return dict(explicit_env)
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper() in _SAFE_NPX_ENV_ALLOWLIST
+    }
+
+
 def validate_navigation_url(raw_url: str) -> Tuple[bool, str]:
-    """Validate that a navigation URL uses strictly ``http`` or ``https`` with a host."""
+    """Validate that a navigation URL uses strictly ``http`` or ``https`` and targets a public host.
+
+    Rejects non-http/https schemes, embedded credentials, loopback hostnames,
+    RFC1918 private addresses, link-local (including cloud metadata 169.254.169.254),
+    unspecified, multicast, and reserved IP literals (including hex/octal/integer IPv4 forms).
+    """
     url = str(raw_url or "").strip()
     if not url:
         return False, "URL must not be empty."
@@ -140,6 +223,32 @@ def validate_navigation_url(raw_url: str) -> Tuple[bool, str]:
         )
     if not parsed.netloc:
         return False, f"Invalid URL '{url}': missing hostname."
+    if parsed.username is not None or parsed.password is not None:
+        return False, "Blocked URL: embedded credentials (user:pass@host) are not allowed."
+
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False, f"Invalid URL '{url}': missing hostname."
+    if host in _BLOCKED_LOOPBACK_HOSTS or host.endswith(".localhost"):
+        return False, f"Blocked URL host '{host}': loopback addresses are not allowed."
+
+    raw_ip = host.strip("[]")
+    try:
+        ip_obj = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is None and ":" not in raw_ip:
+        # Catch obfuscated IPv4 literals (e.g., 2130706433, 0x7f000001, 127.1, 0177.0.0.1) without DNS.
+        try:
+            packed = socket.inet_aton(raw_ip)
+            ip_obj = ipaddress.IPv4Address(packed)
+        except OSError:
+            ip_obj = None
+    if ip_obj is not None and _is_blocked_ip(ip_obj):
+        return (
+            False,
+            f"Blocked URL host '{host}': loopback, link-local, or private network addresses are not allowed.",
+        )
     return True, url
 
 
@@ -251,12 +360,12 @@ def build_playwright_mcp_args(
     if output_dir is not None and str(output_dir).strip():
         args.extend(["--output-dir", str(output_dir)])
     if extra_args:
-        forbidden_prefixes = ("--isolated", "--extension", "--user-data-dir")
         for item in extra_args:
             val = str(item).strip()
             if not val:
                 continue
-            if any(val == p or val.startswith(f"{p}=") for p in forbidden_prefixes):
+            low = val.lower()
+            if any(low == p or low.startswith(f"{p}=") for p in _BLOCKED_EXTRA_ARG_PREFIXES):
                 continue
             if val not in args:
                 args.append(val)
@@ -494,6 +603,10 @@ class PlaywrightMCPManager:
         self._state_lock = threading.Lock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
+        self._connect_lock: Optional[asyncio.Lock] = None
+        self._connect_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._op_lock: Optional[asyncio.Lock] = None
+        self._op_lock_loop: Optional[asyncio.AbstractEventLoop] = None
         self._stack: Optional[AsyncExitStack] = None
         self._client: Optional[Any] = None
         self._available_tools: Optional[frozenset[str]] = None
@@ -537,12 +650,10 @@ class PlaywrightMCPManager:
                 eff_user_data_dir.mkdir(parents=True, exist_ok=True)
             except OSError:
                 pass
-        eff_env = dict(self._env) if self._env is not None else None
+        eff_env = _build_sanitized_npx_env(self._env)
         if self.profile_mode == "extension":
             ext_tok = load_extension_token()
             if ext_tok:
-                if eff_env is None:
-                    eff_env = dict(os.environ)
                 eff_env["PLAYWRIGHT_MCP_EXTENSION_TOKEN"] = ext_tok
         args = build_playwright_mcp_args(
             profile_mode=self.profile_mode,
@@ -610,57 +721,83 @@ class PlaywrightMCPManager:
             return SIGNIN_BROWSER_LOCK_MESSAGE
         return redact_secrets(f"{type(exc).__name__}: {exc}")
 
+    def _get_connect_lock(self) -> asyncio.Lock:
+        """Return an ``asyncio.Lock`` bound to the currently running event loop."""
+        cur_loop = asyncio.get_running_loop()
+        with self._state_lock:
+            if self._connect_lock is None or self._connect_lock_loop is not cur_loop:
+                self._connect_lock = asyncio.Lock()
+                self._connect_lock_loop = cur_loop
+            return self._connect_lock
+
+    def _get_op_lock(self) -> asyncio.Lock:
+        """Return a per-loop ``asyncio.Lock`` serializing MCP tool operations."""
+        cur_loop = asyncio.get_running_loop()
+        with self._state_lock:
+            if self._op_lock is None or self._op_lock_loop is not cur_loop:
+                self._op_lock = asyncio.Lock()
+                self._op_lock_loop = cur_loop
+            return self._op_lock
+
     async def _async_ensure_connected(self) -> Any:
-        if self._client is not None:
-            return self._client
+        with self._state_lock:
+            existing = self._client
+        if existing is not None:
+            return existing
 
-        if self.profile_mode == "persistent" and is_signin_browser_running(self._user_data_dir):
-            raise RuntimeError(SIGNIN_BROWSER_LOCK_MESSAGE)
-
-        params = self._build_server_params()
-        self.last_server_params = params
-
-        stack = AsyncExitStack()
-        try:
-            errlog: TextIO
-            if self._errlog is not None:
-                errlog = self._errlog
-            else:
-                # Use os.devnull so stdio_client never fails on missing fileno() under pythonw/pytest.
-                errlog = stack.enter_context(open(os.devnull, "w", encoding="utf-8"))
-
-            if self._client_factory is not None:
-                client = self._client_factory(params, errlog)
-            else:
-                transport = stdio_client(params, errlog=errlog)
-                client = Client(transport, mode="auto")
-
-            connected_client = await stack.enter_async_context(client)
-            listed = await connected_client.list_tools()
-            raw_tools = list(getattr(listed, "tools", None) or ())
-            raw_names = [
-                str(getattr(t, "name", "") or "").strip()
-                for t in raw_tools
-            ]
-            allowed_names = filter_allowed_browser_tools([n for n in raw_names if n])
-            allowed_set = frozenset(allowed_names)
-            schema_cache: Dict[str, Dict[str, Any]] = {}
-            for t in raw_tools:
-                tname = str(getattr(t, "name", "") or "").strip()
-                if tname and tname in allowed_set:
-                    schema_cache[tname] = _extract_tool_input_properties(t)
+        async with self._get_connect_lock():
             with self._state_lock:
-                self._stack = stack
-                self._client = connected_client
-                self._available_tools = allowed_set
-                self._tool_schemas = schema_cache
-            return connected_client
-        except BaseException:
+                existing = self._client
+            if existing is not None:
+                return existing
+
+            if self.profile_mode == "persistent" and is_signin_browser_running(self._user_data_dir):
+                raise RuntimeError(SIGNIN_BROWSER_LOCK_MESSAGE)
+
+            params = self._build_server_params()
+            self.last_server_params = params
+
+            stack = AsyncExitStack()
             try:
-                await stack.aclose()
-            except Exception:
-                pass
-            raise
+                errlog: TextIO
+                if self._errlog is not None:
+                    errlog = self._errlog
+                else:
+                    # Use os.devnull so stdio_client never fails on missing fileno() under pythonw/pytest.
+                    errlog = stack.enter_context(open(os.devnull, "w", encoding="utf-8"))
+
+                if self._client_factory is not None:
+                    client = self._client_factory(params, errlog)
+                else:
+                    transport = stdio_client(params, errlog=errlog)
+                    client = Client(transport, mode="auto")
+
+                connected_client = await stack.enter_async_context(client)
+                listed = await connected_client.list_tools()
+                raw_tools = list(getattr(listed, "tools", None) or ())
+                raw_names = [
+                    str(getattr(t, "name", "") or "").strip()
+                    for t in raw_tools
+                ]
+                allowed_names = filter_allowed_browser_tools([n for n in raw_names if n])
+                allowed_set = frozenset(allowed_names)
+                schema_cache: Dict[str, Dict[str, Any]] = {}
+                for t in raw_tools:
+                    tname = str(getattr(t, "name", "") or "").strip()
+                    if tname and tname in allowed_set:
+                        schema_cache[tname] = _extract_tool_input_properties(t)
+                with self._state_lock:
+                    self._stack = stack
+                    self._client = connected_client
+                    self._available_tools = allowed_set
+                    self._tool_schemas = schema_cache
+                return connected_client
+            except BaseException:
+                try:
+                    await stack.aclose()
+                except Exception:
+                    pass
+                raise
 
     async def _async_disconnect(self, *, call_remote_close: bool = True) -> bool:
         with self._state_lock:
@@ -724,11 +861,12 @@ class PlaywrightMCPManager:
         eff_timeout = max(1.0, float(timeout if timeout is not None else self.call_timeout_s))
 
         async def _op() -> Dict[str, Any]:
-            client = await self._async_ensure_connected()
-            with self._state_lock:
-                schema_props = self._tool_schemas.get(name)
-            mapped_args = adapt_browser_tool_args(name, eff_args, schema_props)
-            result = await client.call_tool(name, mapped_args)
+            async with self._get_op_lock():
+                client = await self._async_ensure_connected()
+                with self._state_lock:
+                    schema_props = self._tool_schemas.get(name)
+                mapped_args = adapt_browser_tool_args(name, eff_args, schema_props)
+                result = await client.call_tool(name, mapped_args)
             text = _extract_result_text(result)
             is_err = _is_result_error(result)
             payload: Dict[str, Any] = {
@@ -801,6 +939,10 @@ class PlaywrightMCPManager:
         with self._state_lock:
             self._loop = None
             self._thread = None
+            self._connect_lock = None
+            self._connect_lock_loop = None
+            self._op_lock = None
+            self._op_lock_loop = None
             self._client = None
             self._stack = None
             self._available_tools = None

@@ -191,7 +191,7 @@ def test_free_vs_paid_vs_paid_priority_chaining_fallback_and_service_tier(
             )
             return _make_interaction("fp_plan", output_text=plan.model_dump_json())
         if rf and "verified" in json.dumps(rf):
-            return _make_interaction(f"fp_ver_{idx}", output_text=VerificationOutput(verified=True, reason="ok").model_dump_json())
+            return _make_interaction(f"fp_ver_{idx}", output_text=VerificationOutput(verified=True, reason="ok", goal_satisfied=True).model_dump_json())
         return _make_interaction(f"fp_act_{idx}", output_text="step ok")
 
     free_client, free_calls = _make_fake_client(free_handler)
@@ -235,7 +235,7 @@ def test_free_vs_paid_vs_paid_priority_chaining_fallback_and_service_tier(
             )
             return _make_interaction("pp_plan", output_text=plan.model_dump_json())
         if rf and "verified" in json.dumps(rf):
-            return _make_interaction(f"pp_ver_{idx}", output_text=VerificationOutput(verified=True, reason="ok").model_dump_json())
+            return _make_interaction(f"pp_ver_{idx}", output_text=VerificationOutput(verified=True, reason="ok", goal_satisfied=True).model_dump_json())
         return _make_interaction(f"pp_act_{idx}", output_text="done")
 
     paid_client, paid_calls = _make_fake_client(paid_handler)
@@ -277,7 +277,7 @@ def test_free_vs_paid_vs_paid_priority_chaining_fallback_and_service_tier(
         lambda kw, i: _make_interaction(
             f"cmp_{i}",
             output_text=(
-                VerificationOutput(verified=True, reason="ok").model_dump_json()
+                VerificationOutput(verified=True, reason="ok", goal_satisfied=True).model_dump_json()
                 if kw.get("response_format")
                 else "done"
             ),
@@ -353,7 +353,7 @@ def test_sqlite_usage_columns_migrate_and_accumulate_across_steps(
             )
             return _make_interaction("m_plan", output_text=plan.model_dump_json(), usage=usage)
         if rf and "verified" in json.dumps(rf):
-            return _make_interaction("m_ver", output_text=VerificationOutput(verified=True, reason="ok").model_dump_json(), usage=usage)
+            return _make_interaction("m_ver", output_text=VerificationOutput(verified=True, reason="ok", goal_satisfied=True).model_dump_json(), usage=usage)
         return _make_interaction("m_act", output_text="ok", usage=usage)
 
     client, _calls = _make_fake_client(handler)
@@ -403,7 +403,9 @@ def test_direct_exec_auto_allow_bypasses_act_llm_and_falls_back_on_error(
     assert _can_direct_exec_step({"tool_name": "read_file", "tool_args": {}}, tools) is None
     assert _can_direct_exec_step({"tool_name": "write_file", "tool_args": {"path": "a.txt", "content": "x"}}, tools) is None
     assert "ONE logical step" in _PLANNER_SYSTEM_PROMPT
-    assert "youtube.com/results?search_query=" in _PLANNER_SYSTEM_PROMPT
+    assert "parameterized query or canonical target URLs" in _PLANNER_SYSTEM_PROMPT
+    assert "youtube.com" not in _PLANNER_SYSTEM_PROMPT.lower()
+    assert "calculator" not in _PLANNER_SYSTEM_PROMPT.lower()
 
     events: List[Dict[str, Any]] = []
     act_calls = 0
@@ -423,7 +425,7 @@ def test_direct_exec_auto_allow_bypasses_act_llm_and_falls_back_on_error(
             return _make_interaction("d_plan", output_text=plan.model_dump_json())
         if rf and "verified" in json.dumps(rf):
             verify_calls += 1
-            return _make_interaction(f"d_ver_{idx}", output_text=VerificationOutput(verified=True, reason="ok").model_dump_json())
+            return _make_interaction(f"d_ver_{idx}", output_text=VerificationOutput(verified=True, reason="ok", goal_satisfied=True).model_dump_json())
         act_calls += 1
         assert "missing.txt" in inp
         return _make_interaction(f"d_act_{idx}", output_text="Handled missing file via LLM fallback")
@@ -734,7 +736,7 @@ def test_service_tier_fallback_cost_and_expired_retry_recovery(
             raise err
         rf = kwargs.get("response_format")
         if rf and "verified" in json.dumps(rf):
-            return _make_interaction(f"exp_ver_{idx}", output_text=VerificationOutput(verified=True, reason="ok").model_dump_json())
+            return _make_interaction(f"exp_ver_{idx}", output_text=VerificationOutput(verified=True, reason="ok", goal_satisfied=True).model_dump_json())
         return _make_interaction(f"exp_ok_{idx}", output_text="recovered via replay")
 
     exp_client, exp_calls = _make_fake_client(exp_handler)
@@ -1026,7 +1028,7 @@ def test_done_event_emitted_exactly_once_across_runner_manager_and_sse_reconnect
             plan = PlanOutput(steps=[{"description": "Single step", "phase": "act", "expected_postcondition": "done"}])
             return _make_interaction("do_plan", output_text=plan.model_dump_json())
         if rf and "verified" in json.dumps(rf):
-            return _make_interaction("do_ver", output_text=VerificationOutput(verified=True, reason="ok").model_dump_json())
+            return _make_interaction("do_ver", output_text=VerificationOutput(verified=True, reason="ok", goal_satisfied=True).model_dump_json())
         return _make_interaction("do_act", output_text="finished")
 
     j = JarvisCore(config_path=isolated_data_dir / "no_cfg_done.json")
@@ -1091,7 +1093,7 @@ def test_free_chains_exhaust_31_flash_lite_before_ollama_fallback(
             plan = PlanOutput(steps=[{"description": "Run on 3.1", "phase": "act", "expected_postcondition": "done"}])
             return _make_interaction("f31_plan", output_text=plan.model_dump_json())
         if rf and "verified" in json.dumps(rf):
-            return _make_interaction("f31_ver", output_text=VerificationOutput(verified=True, reason="ok").model_dump_json())
+            return _make_interaction("f31_ver", output_text=VerificationOutput(verified=True, reason="ok", goal_satisfied=True).model_dump_json())
         return _make_interaction("f31_act", output_text="ok on 3.1")
 
     def fake_local(**_kw: Any) -> Dict[str, Any]:

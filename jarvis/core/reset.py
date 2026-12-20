@@ -5,7 +5,7 @@ Phase 1 (`trigger_factory_reset`):
   2. Stops background subsystems (audio watcher, speaker, gestures, sleep_event).
   3. Checkpoints (`PRAGMA wal_checkpoint(TRUNCATE)`), switches `journal_mode=DELETE`,
      and closes every registered/known SQLite connection cleanly across threads.
-  4. Writes `%LOCALAPPDATA%\\Jarvis\\factory_reset.pending` (or `JARVIS_DATA_DIR`).
+  4. Writes `<DATA_DIR>/factory_reset.pending` (via `paths.DATA_DIR` or `JARVIS_DATA_DIR`).
   5. Requests server shutdown and optionally spawns a clean relaunch + exits immediately.
 
 Phase 2 (`apply_pending_factory_reset`):
@@ -73,6 +73,8 @@ _DATA_FILE_NAMES = (
 _DATA_DIR_NAMES = (
     "chroma_db",
     "chrome_profile",
+    "browser_profile",
+    "exports",
     "external_ai_memory",
     "external_chats",
     "memory_sync",
@@ -107,16 +109,15 @@ _EXPORT_KEYWORDS = ("chatgpt", "claude", "gemini", "external_ai", "export")
 
 
 def resolve_app_data_dir(app_data_dir: Optional[Path] = None) -> Path:
-    """Resolve app data directory purely from argument/env without side-effect imports."""
+    """Resolve app data directory from argument, JARVIS_DATA_DIR, or paths.DATA_DIR."""
     if app_data_dir is not None:
         return Path(app_data_dir)
     override = os.environ.get("JARVIS_DATA_DIR", "").strip()
     if override:
         return Path(override)
-    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
-    if local_app_data:
-        return Path(local_app_data) / "Jarvis"
-    return Path.home() / ".jarvis"
+    from jarvis.core import paths
+
+    return paths.DATA_DIR
 
 
 def get_sentinel_path(app_data_dir: Optional[Path] = None) -> Path:

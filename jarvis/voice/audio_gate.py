@@ -7,8 +7,8 @@ from typing import Any, Optional, Tuple
 import numpy as np
 import sounddevice as sd
 
-from main import JarvisCore, Priority
 from jarvis.audio.device_watcher import is_audio_disconnect_error, reinitialize_sounddevice
+from jarvis.core.types import Priority
 from jarvis.voice.voice_offline import resolve_input_microphone
 
 
@@ -150,7 +150,7 @@ def _init_wake_model(wake_word: str):
             return Model(inference_framework="onnx")
 
 
-async def start_audio_gate(jarvis: JarvisCore):
+async def start_audio_gate(jarvis: Any):
     """Runs offline wake-word detection while ASLEEP (0 tokens) and feeds mic PCM chunks when AWAKE."""
     audio_cfg = jarvis.config.get("audio", {})
     sample_rate = int(audio_cfg.get("sample_rate", 16000))

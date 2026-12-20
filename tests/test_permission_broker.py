@@ -45,21 +45,26 @@ def test_tool_classifications_and_fail_closed_unknown_default(isolated_data_dir:
     ):
         assert pb.classify_tool(tool_name) == pb.AUTO_ALLOW
 
-    # Auto-allow: keyboard, mouse, cursor, shortcuts, and gesture cursor control
+    # Auto-allow: local gesture cursor toggles only; arbitrary input tools are gated below
+    for tool_name in (
+        "control_camera_gestures",
+        "toggle_hand_gestures",
+        "set_gesture_mode",
+    ):
+        assert pb.classify_tool(tool_name) == pb.AUTO_ALLOW
+
+    # Gated: legacy arbitrary mouse/keyboard/UI/shortcut/dictation tools
     for tool_name in (
         "full_mouse_control",
-        "full_keyboard_control",
         "smart_click_ui",
         "click_ui_sequence",
         "execute_visual_task",
         "quick_desktop_action",
         "execute_app_shortcut",
         "dictate_text",
-        "control_camera_gestures",
-        "toggle_hand_gestures",
-        "set_gesture_mode",
     ):
-        assert pb.classify_tool(tool_name) == pb.AUTO_ALLOW
+        assert pb.classify_tool(tool_name) == pb.CONFIRM
+    assert pb.classify_tool("full_keyboard_control") == pb.HIGH_RISK
 
     # Confirm: file/folder modifications, email, calls/SMS, browser DOM writes, macros, MCP/CAD writes
     for tool_name in (
@@ -437,11 +442,11 @@ def test_spoken_prompt_formatting() -> None:
 
     s_high = pb.format_spoken_prompt("execute_system_script", {"language": "powershell", "code": "dir"}, pb.HIGH_RISK)
     assert "powershell" in s_high.lower()
-    assert s_high.endswith("Say confirm approve to run, or deny to cancel.")
+    assert s_high.endswith("Manual HUD approval is required, or say deny to cancel.")
 
     s_del = pb.format_spoken_prompt("forget_memory", {"query": "passwords"}, pb.HIGH_RISK)
     assert "passwords" in s_del
-    assert s_del.endswith("Say confirm approve to run, or deny to cancel.")
+    assert s_del.endswith("Manual HUD approval is required, or say deny to cancel.")
 
 
 def test_voice_confirm_deny_ambiguity_and_offline_llm_blocking(
@@ -574,7 +579,7 @@ def test_voice_high_risk_requires_explicit_confirm_and_rejects_bare_yes(isolated
             await asyncio.sleep(0.01)
         broker.wait_for_tts(timeout=1.0)
 
-        # Bare "yes" / "yeah" / "approve" MUST NOT approve HIGH_RISK; re-prompts instead
+        # Bare "yes" / "yeah" / even "confirm approve" MUST NOT approve HIGH_RISK via voice
         assert broker.handle_voice_transcript("yes") is True
         broker.wait_for_tts(timeout=1.0)
         assert broker.has_pending_approval() is True
@@ -583,26 +588,25 @@ def test_voice_high_risk_requires_explicit_confirm_and_rejects_bare_yes(isolated
         broker.wait_for_tts(timeout=1.0)
         assert broker.has_pending_approval() is True
 
-        # Explicit phrase approves
         assert broker.handle_voice_transcript("confirm approve") is True
+        broker.wait_for_tts(timeout=1.0)
+        assert broker.has_pending_approval() is True
+
+        # Direct resolve_approval(source="voice") must also fail closed for HIGH_RISK
+        req_id = broker.get_active_pending_id()
+        assert req_id is not None
+        assert broker.resolve_approval(req_id, approved=True, source="voice") is False
+        assert broker.has_pending_approval() is True
+
+        # Voice denial cancels HIGH_RISK cleanly
+        assert broker.handle_voice_transcript("no") is True
         dec = await t_req
         broker.wait_for_tts(timeout=1.0)
-        assert dec.approved is True
+        assert dec.approved is False
         assert dec.source == "voice"
 
-        # Deny also cancels HIGH_RISK cleanly
-        t_req2 = asyncio.create_task(broker.request_approval("forget_memory", {"query": "notes"}))
-        while not broker.has_pending_approval():
-            await asyncio.sleep(0.01)
-        broker.wait_for_tts(timeout=1.0)
-        assert broker.handle_voice_transcript("no") is True
-        dec2 = await t_req2
-        broker.wait_for_tts(timeout=1.0)
-        assert dec2.approved is False
-        assert dec2.source == "voice"
-
     asyncio.run(_run_high_risk())
-    assert spoken.count("High risk action. Say confirm approve, or deny.") == 2
+    assert spoken.count("High risk action requires manual HUD approval, or say deny to cancel.") == 3
 
 
 def test_voice_echo_window_and_post_tts_cooldown(isolated_data_dir: Path) -> None:
@@ -1065,20 +1069,28 @@ def test_batch_consolidation_single_prompt(isolated_data_dir: Path) -> None:
 
     # Entire multi-tool batch produced ONE consolidated approval prompt and ONE spoken question
     assert len(prompts) == 1
+    assert "full_mouse_control" in prompts[0]["question"]
     assert "organize_folder" in prompts[0]["question"]
     assert "write_clipboard" in prompts[0]["question"]
-    assert len([s for s in spoken if "Say approve or deny" in s or "Say confirm approve" in s]) == 1
+    assert len([s for s in spoken if "Say approve or deny" in s or "Manual HUD approval" in s]) == 1
 
     entries = _read_audit_entries(isolated_data_dir)
-    assert len(entries) == 2
-    assert entries[0]["tool_name"] == "organize_folder"
+    assert len(entries) == 3
+    assert entries[0]["tool_name"] == "full_mouse_control"
     assert entries[0]["source"] == "hud"
-    assert entries[1]["tool_name"] == "write_clipboard"
+    assert entries[1]["tool_name"] == "organize_folder"
     assert entries[1]["source"] == "task_grant"
+    assert entries[2]["tool_name"] == "write_clipboard"
+    assert entries[2]["source"] == "task_grant"
 
 
 def test_keyboard_mouse_cursor_tools_auto_allow_execute_without_prompt(isolated_data_dir: Path) -> None:
-    cursor_and_input_tools = (
+    auto_allow_gesture_tools = (
+        "control_camera_gestures",
+        "toggle_hand_gestures",
+        "set_gesture_mode",
+    )
+    gated_input_tools = (
         "full_mouse_control",
         "full_keyboard_control",
         "smart_click_ui",
@@ -1087,9 +1099,6 @@ def test_keyboard_mouse_cursor_tools_auto_allow_execute_without_prompt(isolated_
         "quick_desktop_action",
         "execute_app_shortcut",
         "dictate_text",
-        "control_camera_gestures",
-        "toggle_hand_gestures",
-        "set_gesture_mode",
     )
 
     prompts: list[dict] = []
@@ -1097,7 +1106,8 @@ def test_keyboard_mouse_cursor_tools_auto_allow_execute_without_prompt(isolated_
 
     j = JarvisCore(config_path=isolated_data_dir / "nonexistent.json")
     j.load_modules()
-    # Even with BOTH HUD and voice disconnected, AUTO_ALLOW tools must execute without prompting
+    # Even with BOTH HUD and voice disconnected, AUTO_ALLOW gesture toggles run without prompting;
+    # arbitrary input tools MUST fail closed without approval.
     j.permission_broker = pb.PermissionBroker(
         core=j,
         hud_connected_fn=lambda: False,
@@ -1106,21 +1116,31 @@ def test_keyboard_mouse_cursor_tools_auto_allow_execute_without_prompt(isolated_
         tts_cooldown_sec=0.0,
     )
 
-    for tool_name in cursor_and_input_tools:
+    for tool_name in auto_allow_gesture_tools:
         assert pb.classify_tool(tool_name) == pb.AUTO_ALLOW
+        j.tool_registry[tool_name] = (lambda n: lambda **_kw: executed.append(n) or {"status": "ok"})(tool_name)
+    for tool_name in gated_input_tools:
+        expected = pb.HIGH_RISK if tool_name == "full_keyboard_control" else pb.CONFIRM
+        assert pb.classify_tool(tool_name) == expected
         j.tool_registry[tool_name] = (lambda n: lambda **_kw: executed.append(n) or {"status": "ok"})(tool_name)
 
     async def _run_all():
         results = []
-        for tool_name in cursor_and_input_tools:
-            results.append(await j.execute_tool_call(tool_name, {"target": "test"}))
+        for tool_name in auto_allow_gesture_tools + gated_input_tools:
+            results.append((tool_name, await j.execute_tool_call(tool_name, {"target": "test"})))
         return results
 
     outcomes = asyncio.run(_run_all())
-    assert executed == list(cursor_and_input_tools)
-    assert all(status == "ok" for _, status in outcomes)
+    assert executed == list(auto_allow_gesture_tools)
+    for name, (_res, status) in outcomes:
+        if name in auto_allow_gesture_tools:
+            assert status == "ok"
+        else:
+            assert status == "denied"
     assert prompts == []
-    assert _read_audit_entries(isolated_data_dir) == []
+    audit = _read_audit_entries(isolated_data_dir)
+    assert len(audit) == len(gated_input_tools)
+    assert all(e["approved"] is False for e in audit)
 
 
 

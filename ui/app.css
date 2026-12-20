@@ -1929,6 +1929,10 @@ html.dark ::-webkit-scrollbar-thumb:hover {
   border-radius: 4px;
   font-weight: 700;
 }
+.tier-high-risk .approval-args {
+  max-height: 280px;
+}
+
 .approval-args {
   max-height: 120px;
   overflow: auto;

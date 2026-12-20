@@ -15,6 +15,7 @@ HUD_SHOW_EVENT_NAME = r"Local\JarvisHudShowEvent"
 _ERROR_ALREADY_EXISTS = 183
 _SW_RESTORE = 9
 _SINGLE_INSTANCE_MUTEX_HANDLE: Optional[int] = None
+_FACTORY_RESET_APPLIED: bool = False
 
 
 def _write_boot_log_line(message: str) -> None:
@@ -74,7 +75,7 @@ def _bring_existing_hud_to_foreground() -> bool:
 
 
 def _is_local_port_in_use(host: str = "127.0.0.1", port: int = 8000, timeout: float = 0.2) -> bool:
-    """Fast pre-bind TCP check to detect an already-running Jarvis backend without WinError 10048."""
+    """Fast pre-bind TCP check to detect an already-bound local port without WinError 10048."""
     import socket as _sock
 
     try:
@@ -82,6 +83,47 @@ def _is_local_port_in_use(host: str = "127.0.0.1", port: int = 8000, timeout: fl
             return True
     except OSError:
         return False
+
+
+def _probe_is_jarvis_running(host: str = "127.0.0.1", port: int = 8000, timeout: float = 0.5) -> bool:
+    """Probe /api/health (and fallback /api/memory/ping) to confirm the listener is Jarvis."""
+    import json as _json
+    import urllib.error as _urlerr
+    import urllib.request as _urlreq
+
+    base = f"http://{host}:{int(port)}"
+    # Primary check: unauthenticated /api/health
+    try:
+        req = _urlreq.Request(f"{base}/api/health", method="GET")
+        with _urlreq.urlopen(req, timeout=timeout) as resp:
+            if int(getattr(resp, "status", 0) or resp.getcode() or 0) == 200:
+                body = _json.loads(resp.read().decode("utf-8", errors="ignore"))
+                if isinstance(body, dict) and body.get("ok") is True and body.get("app") == "jarvis":
+                    return True
+    except Exception:
+        pass
+
+    # Fallback check for older Jarvis instances: /api/memory/ping returns 401 with bridge-token JSON
+    try:
+        req = _urlreq.Request(f"{base}/api/memory/ping", method="GET")
+        with _urlreq.urlopen(req, timeout=timeout) as resp:
+            if int(getattr(resp, "status", 0) or resp.getcode() or 0) == 200:
+                body = _json.loads(resp.read().decode("utf-8", errors="ignore"))
+                if isinstance(body, dict) and body.get("ok") is True:
+                    return True
+    except _urlerr.HTTPError as exc:
+        if exc.code == 401:
+            try:
+                raw = exc.read().decode("utf-8", errors="ignore")
+                body = _json.loads(raw)
+                err_msg = str(body.get("error", "")).lower() if isinstance(body, dict) else ""
+                if "bridge token" in err_msg:
+                    return True
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return False
 
 
 def _resolve_configured_listen_addr() -> Tuple[str, int]:
@@ -143,24 +185,19 @@ def _release_single_instance_mutex(handle: Optional[int]) -> None:
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
-    # Execute any deferred Factory Reset wipe BEFORE logging, SQLite, Vault, Settings, or pywebview
+
+if sys.platform == "win32":
     try:
-        from jarvis.core.reset import apply_pending_factory_reset as _apply_pending_reset
-        _apply_pending_reset()
+        import ctypes as _ctypes
+        try:
+            _ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            try:
+                _ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
     except Exception:
         pass
-
-try:
-    import ctypes as _ctypes
-    try:
-        _ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    except Exception:
-        try:
-            _ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
-except Exception:
-    pass
 
 if __name__ == "__main__" and "--hud" in sys.argv and "--backend" not in sys.argv:
     try:
@@ -182,6 +219,7 @@ if __name__ == "__main__" and "--hud" in sys.argv and "--backend" not in sys.arg
 if __name__ == "__main__":
     import atexit as _atexit
 
+    # Acquire single-instance mutex BEFORE running deferred Factory Reset
     _acquired_mutex, _SINGLE_INSTANCE_MUTEX_HANDLE = _acquire_single_instance_mutex()
     if not _acquired_mutex:
         _bring_existing_hud_to_foreground()
@@ -189,15 +227,29 @@ if __name__ == "__main__":
         sys.exit(0)
     if _SINGLE_INSTANCE_MUTEX_HANDLE:
         _atexit.register(_release_single_instance_mutex, _SINGLE_INSTANCE_MUTEX_HANDLE)
+
+    # Execute any deferred Factory Reset wipe ONCE before logging, SQLite, Vault, Settings, or pywebview
+    try:
+        from jarvis.core.reset import apply_pending_factory_reset as _apply_pending_reset
+        _apply_pending_reset(log_fn=_write_boot_log_line)
+        _FACTORY_RESET_APPLIED = True
+    except Exception as _reset_exc:
+        _write_boot_log_line(f"Deferred factory reset failed: {_reset_exc}")
+
     _pre_host, _pre_port = _resolve_configured_listen_addr()
     if _is_local_port_in_use(_pre_host, _pre_port):
-        _bring_existing_hud_to_foreground()
+        if _probe_is_jarvis_running(_pre_host, _pre_port):
+            _bring_existing_hud_to_foreground()
+            _write_boot_log_line(
+                f"Jarvis backend already listening on {_pre_host}:{_pre_port}; signaled existing HUD and exiting cleanly."
+            )
+            _release_single_instance_mutex(_SINGLE_INSTANCE_MUTEX_HANDLE)
+            _SINGLE_INSTANCE_MUTEX_HANDLE = None
+            sys.exit(0)
         _write_boot_log_line(
-            f"Jarvis backend already listening on {_pre_host}:{_pre_port}; signaled existing HUD and exiting cleanly."
+            f"Port {_pre_host}:{_pre_port} is occupied by another application (not Jarvis); "
+            "continuing boot and will fall back to an available port."
         )
-        _release_single_instance_mutex(_SINGLE_INSTANCE_MUTEX_HANDLE)
-        _SINGLE_INSTANCE_MUTEX_HANDLE = None
-        sys.exit(0)
 
 import asyncio
 import atexit
@@ -225,8 +277,13 @@ if sys.stdout is None or sys.stderr is None:
 
 from google import genai
 from google.genai import types
-import pyaudio
+try:
+    import pyaudio  # type: ignore[import-not-found]
+except ImportError:
+    pyaudio = None  # type: ignore[assignment]
 import uvicorn
+
+from jarvis.core.types import MISSING_GEMINI_KEY_ERROR, Priority
 
 VOICE_SLEEP_RE = re.compile(
     r"\b(go\s+to\s+sleep|go\s+sleep|sleep\s+now|sleep\s+mode|jarvis\s+sleep|turn\s+off\s+listening)\b",
@@ -239,18 +296,6 @@ HUD_SESSION_TOKEN: str = (
     or os.environ.pop("JARVIS_HUD_TOKEN", "").strip()
     or secrets.token_urlsafe(32)
 )
-
-MISSING_GEMINI_KEY_ERROR = (
-    "Gemini API key is missing. Add your Gemini API key in Settings to use "
-    "Cloud · Gemini mode, or switch to Local · Ollama."
-)
-
-
-class Priority(IntEnum):
-    CRITICAL_INTERRUPT = 1
-    USER_WAKE = 2
-    PROACTIVE_ALERT = 3
-    BACKGROUND = 4
 
 
 def _py_type_to_schema_type(annotation: Any) -> str:
@@ -377,10 +422,17 @@ class AudioSpeakerPlayer:
 
     def _open_backend_locked(self) -> bool:
         self._close_backend_locked()
+        pa_mod = pyaudio
+        if pa_mod is None:
+            try:
+                import pyaudio as pa_mod  # type: ignore[import-not-found,no-redef]
+            except ImportError:
+                self._log("Speaker open skipped: pyaudio is not installed.")
+                return False
         pa = None
         stream = None
         try:
-            pa = pyaudio.PyAudio()
+            pa = pa_mod.PyAudio()
             out_name = ""
             out_idx = None
             try:
@@ -393,7 +445,7 @@ class AudioSpeakerPlayer:
             except Exception:
                 out_idx = None
             stream = pa.open(
-                format=pyaudio.paInt16,
+                format=pa_mod.paInt16,
                 channels=1,
                 rate=self.sample_rate,
                 output=True,
@@ -2631,6 +2683,10 @@ def should_auto_open_hud(
     )
 
 
+def _is_addr_in_use_error(exc: OSError) -> bool:
+    return getattr(exc, "winerror", None) == 10048 or exc.errno in (10048, 98, 48)
+
+
 def _bind_local_server_socket(host: str, port: int) -> socket.socket:
     """Bind the localhost TCP listener exclusively before persisting session.token or spawning HUD."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -2645,10 +2701,62 @@ def _bind_local_server_socket(host: str, port: int) -> socket.socket:
     return sock
 
 
+def _bind_server_socket_with_fallback(
+    host: str,
+    preferred_port: int,
+    *,
+    bind_fn: Callable[[str, int], socket.socket] = _bind_local_server_socket,
+    probe_fn: Callable[[str, int], bool] = _probe_is_jarvis_running,
+    log_fn: Callable[[str], None] = _write_boot_log_line,
+    max_attempts: int = 20,
+) -> Tuple[Optional[socket.socket], int, bool]:
+    """Bind preferred_port, or fall back to an available port if occupied by another app.
+
+    Returns ``(sock, bound_port, fell_back)``. ``sock`` is ``None`` when the listener on
+    ``preferred_port`` is confirmed to be an existing Jarvis instance.
+    """
+    try:
+        sock = bind_fn(host, int(preferred_port))
+        return sock, int(preferred_port), False
+    except OSError as exc:
+        if not _is_addr_in_use_error(exc):
+            raise
+        if probe_fn(host, int(preferred_port)):
+            return None, int(preferred_port), False
+        log_fn(
+            f"Port {host}:{preferred_port} is occupied by another application (not Jarvis); "
+            "searching for an available fallback port."
+        )
+
+    candidates = [int(preferred_port) + offset for offset in range(1, max(1, int(max_attempts)) + 1) if int(preferred_port) + offset <= 65535]
+    candidates.append(0)  # Ephemeral OS-assigned fallback as last resort
+    last_err: Optional[OSError] = None
+    for candidate in candidates:
+        try:
+            sock = bind_fn(host, candidate)
+            actual_port = int(sock.getsockname()[1])
+            log_fn(f"Falling back to available port {host}:{actual_port}.")
+            return sock, actual_port, True
+        except OSError as exc:
+            if not _is_addr_in_use_error(exc):
+                raise
+            last_err = exc
+    if last_err is not None:
+        raise last_err
+    raise OSError(f"Unable to bind any local port starting from {preferred_port}")
+
+
 async def main():
+    global _FACTORY_RESET_APPLIED
     from jarvis.core.reset import apply_pending_factory_reset, is_factory_resetting
 
-    apply_pending_factory_reset()
+    if not _FACTORY_RESET_APPLIED:
+        try:
+            apply_pending_factory_reset(log_fn=_write_boot_log_line)
+        except Exception as _reset_exc:
+            _write_boot_log_line(f"Deferred factory reset failed: {_reset_exc}")
+        _FACTORY_RESET_APPLIED = True
+
     jarvis = JarvisCore()
     jarvis._is_live_server = True
     jarvis.loop = asyncio.get_running_loop()
@@ -2665,25 +2773,37 @@ async def main():
     srv_cfg = jarvis.config.get("server", {})
     raw_host = str(srv_cfg.get("host", "127.0.0.1")).strip()
     host = "127.0.0.1" if raw_host not in ("127.0.0.1", "localhost") else raw_host
-    port = int(srv_cfg.get("port", 8000))
+    preferred_port = int(srv_cfg.get("port", 8000))
 
+    bound_sock, port, fell_back = _bind_server_socket_with_fallback(
+        host,
+        preferred_port,
+        log_fn=lambda msg: (
+            _write_boot_log_line(msg),
+            jarvis.log_and_broadcast("Boot", msg),
+        ),
+    )
+    if bound_sock is None:
+        _bring_existing_hud_to_foreground()
+        _write_boot_log_line(
+            f"Port {host}:{preferred_port} is already served by Jarvis; signaled existing HUD and exiting cleanly."
+        )
+        return
+
+    app.state.server_port = port
     uv_config = build_uvicorn_config(app, host=host, port=port)
     server = uvicorn.Server(uv_config)
     jarvis._uvicorn_server = server
-    try:
-        bound_sock = _bind_local_server_socket(host, port)
-    except OSError as exc:
-        if getattr(exc, "winerror", None) == 10048 or exc.errno in (10048, 98, 48):
-            _bring_existing_hud_to_foreground()
-            _write_boot_log_line(
-                f"Port {host}:{port} became occupied before bind (WinError 10048); exiting cleanly."
-            )
-            return
-        raise
     write_session_token_file(jarvis.hud_session_token)
     atexit.register(remove_session_token_file, jarvis.hud_session_token)
 
-    jarvis.log_and_broadcast("Boot", f"Jarvis Local HUD Server listening on http://{host}:{port}")
+    if fell_back:
+        jarvis.log_and_broadcast(
+            "Boot",
+            f"Preferred port {preferred_port} was busy; Jarvis Local HUD Server listening on http://{host}:{port}",
+        )
+    else:
+        jarvis.log_and_broadcast("Boot", f"Jarvis Local HUD Server listening on http://{host}:{port}")
 
     auto_open_hud = should_auto_open_hud(jarvis.settings, jarvis.config, srv_cfg)
     if auto_open_hud:
@@ -2695,11 +2815,16 @@ async def main():
             hud_env = dict(os.environ)
             hud_env["JARVIS_SESSION_TOKEN"] = jarvis.hud_session_token
             hud_env["JARVIS_BACKEND_MANAGED"] = "1"
+            hud_env["JARVIS_SERVER_PORT"] = str(port)
+            popen_kwargs: Dict[str, Any] = {
+                "cwd": hud_cwd,
+                "env": hud_env,
+            }
+            if sys.platform == "win32":
+                popen_kwargs["creationflags"] = 0x08000000
             jarvis.hud_proc = subprocess.Popen(
                 get_hud_launch_cmd(),
-                cwd=hud_cwd,
-                env=hud_env,
-                creationflags=0x08000000,
+                **popen_kwargs,
             )
 
     background_tasks = [

@@ -184,6 +184,23 @@ def _safe_children(ctrl: Any) -> List[Any]:
         return []
 
 
+def _reject_if_browser_window(
+    win: Any,
+    action_hint: str = "use browser_* (Playwright-MCP) instead",
+) -> Optional[Dict[str, Any]]:
+    win_info = _safe_element_info(win)
+    proc_name = _lookup_process_name(win_info["pid"])
+    if proc_name.lower() in _BROWSER_PROCESS_NAMES:
+        return {
+            "ok": False,
+            "error": (
+                f"Refusing UIA operation on browser process '{proc_name}'; "
+                f"{action_hint}."
+            ),
+        }
+    return None
+
+
 def _compile_title_regex(title_re: str) -> Tuple[Optional[re.Pattern[str]], str]:
     raw = str(title_re or "").strip()
     if not raw:
@@ -469,16 +486,14 @@ def build_uia_tool_map(
             win = _find_matching_window(desktop, pattern)
             if win is None:
                 return {"ok": False, "error": f"No visible window matching regex '{title_re}'."}
+            blocked = _reject_if_browser_window(
+                win,
+                action_hint="use browser_snapshot (Playwright-MCP) instead",
+            )
+            if blocked is not None:
+                return blocked
             win_info = _safe_element_info(win)
             proc_name = _lookup_process_name(win_info["pid"])
-            if proc_name.lower() in _BROWSER_PROCESS_NAMES:
-                return {
-                    "ok": False,
-                    "error": (
-                        f"Refusing deep UIA tree walk on browser process '{proc_name}'; "
-                        "use browser_snapshot (Playwright-MCP) instead."
-                    ),
-                }
             tree, count, truncated = _build_capped_tree(
                 win,
                 max_depth=eff_depth,
@@ -519,6 +534,12 @@ def build_uia_tool_map(
             win = _find_matching_window(desktop, pattern)
             if win is None:
                 return {"ok": False, "error": f"No visible window matching regex '{title_re}'."}
+            blocked = _reject_if_browser_window(
+                win,
+                action_hint="use browser_click (Playwright-MCP) instead",
+            )
+            if blocked is not None:
+                return blocked
             ctrl, truncated = _find_matching_control(
                 win,
                 name=name,
@@ -570,6 +591,12 @@ def build_uia_tool_map(
             win = _find_matching_window(desktop, pattern)
             if win is None:
                 return {"ok": False, "error": f"No visible window matching regex '{title_re}'."}
+            blocked = _reject_if_browser_window(
+                win,
+                action_hint="use browser_type (Playwright-MCP) instead",
+            )
+            if blocked is not None:
+                return blocked
             ctrl, truncated = _find_matching_control(
                 win,
                 name=name,
@@ -613,6 +640,12 @@ def build_uia_tool_map(
             win = _find_matching_window(desktop, pattern)
             if win is None:
                 return {"ok": False, "error": f"No visible window matching regex '{title_re}'."}
+            blocked = _reject_if_browser_window(
+                win,
+                action_hint="use browser_press_key (Playwright-MCP) instead",
+            )
+            if blocked is not None:
+                return blocked
             set_focus = getattr(win, "set_focus", None)
             if callable(set_focus):
                 try:

@@ -280,9 +280,11 @@ def test_windows_notifier_callbacks_high_risk_guard_and_error_safety() -> None:
     title_c = toast_c.text_fields[0] if hasattr(toast_c, "text_fields") else toast_c["title"]
     assert title_c == "Jarvis Needs Approval"
 
-    # Clicking inline Approve resolves via callback
+    # Clicking inline Approve resolves via callback (using serialized JSON button payload)
     cb_c = toast_c.on_activated if hasattr(toast_c, "on_activated") else toast_c["on_activated"]
-    cb_c(SimpleNamespace(arguments="approve:t1:a1"))
+    actions_c = list(getattr(toast_c, "actions", None) or toast_c.get("buttons", []))
+    approve_arg = getattr(actions_c[0], "arguments", None) or actions_c[0]["arguments"]
+    cb_c(SimpleNamespace(arguments=approve_arg))
     assert decisions == [("t1", "a1", "approve")]
 
     # Clicking toast body focuses HUD
@@ -387,7 +389,7 @@ def test_autonomy_api_cli_hud_and_packaging_spec(isolated_data_dir: Path, monkey
                     ).model_dump_json(),
                 )
             if req.get("response_format") and "verifier" in sys_inst.lower():
-                return _make_interaction(f"av_{idx}", output_text=VerificationOutput(verified=True, reason="ok").model_dump_json())
+                return _make_interaction(f"av_{idx}", output_text=VerificationOutput(verified=True, reason="ok", goal_satisfied=True).model_dump_json())
             if state["count"] < 2:
                 state["count"] += 1
                 n = state["count"]

@@ -30,28 +30,46 @@ _ENTROPY_BYTES = b"JarvisAssistant-DPAPI-Vault-v1"
 _LOCK = threading.Lock()
 _LOG = logging.getLogger(__name__)
 
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
 _REDACT_PATTERNS = (
     re.compile(r"AIza[A-Za-z0-9_-]{20,}"),
     re.compile(r"AQ\.[A-Za-z0-9._-]{20,}"),
     re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
     re.compile(r"hf_[A-Za-z0-9]{20,}"),
+    re.compile(r"ghp_[A-Za-z0-9]{20,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-+=]{8,}"),
+    re.compile(r"(?i)\bBasic\s+[A-Za-z0-9+/=]{8,}"),
 )
 _HEADER_REDACT_RE = re.compile(
-    r"(?i)((?:X-Jarvis-Bridge-Token|X-Jarvis-Session-Token|Authorization)\s*[:=]\s*(?:Bearer\s+)?)([^\s,;\"']+)"
+    r"(?i)((?:X-Jarvis-Bridge-Token|X-Jarvis-Session-Token|Authorization)\s*[:=]\s*(?:(?:Bearer|Basic)\s+)?)([^\s,;\"']+)"
+)
+_URL_QUERY_TOKEN_RE = re.compile(
+    r"(?i)([?&](?:token|api_key|apikey|access_token|refresh_token|client_secret|auth|secret)=)([^&\s\"'#]+)"
 )
 _JSON_TOKEN_RE = re.compile(
-    r'(?i)("(?:gemini_api_key|google_api_key|bridge_token|session_token|hf_token|onshape_secret_key|password)"\s*:\s*")([^"]+)(")'
+    r'(?i)("(?:gemini_api_key|google_api_key|api_key|secret_key|private_key|bridge_token|session_token|'
+    r'hf_token|onshape_secret_key|client_secret|access_token|refresh_token|password|token)"\s*:\s*")([^"]+)(")'
+)
+_KV_TOKEN_RE = re.compile(
+    r"(?i)(\b(?:client_secret|access_token|refresh_token|onshape_secret_key|gemini_api_key|google_api_key)\s*[:=]\s*['\"]?)([^\s,;\"'&]+)"
 )
 
 
 def redact_secrets(text: str) -> str:
-    """Mask API keys, auth tokens, and credential headers before logging or error reporting."""
+    """Mask API keys, auth tokens, PEM blocks, query tokens, and credential headers before logging or display."""
     out = str(text or "")
+    out = _PEM_PRIVATE_KEY_RE.sub("[REDACTED_PEM_PRIVATE_KEY]", out)
     for pat in _REDACT_PATTERNS:
         out = pat.sub("[REDACTED]", out)
     out = _HEADER_REDACT_RE.sub(r"\1[REDACTED]", out)
+    out = _URL_QUERY_TOKEN_RE.sub(r"\1[REDACTED]", out)
     out = _JSON_TOKEN_RE.sub(r"\1[REDACTED]\3", out)
+    out = _KV_TOKEN_RE.sub(r"\1[REDACTED]", out)
     return out
 
 

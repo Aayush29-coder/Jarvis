@@ -53,16 +53,30 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _format_args_preview(args: Dict[str, Any], limit: int = _MAX_ARGS_PREVIEW_CHARS) -> str:
-    """Serialize redacted tool arguments into a compact bounded preview string."""
+def _format_args_preview(
+    args: Dict[str, Any],
+    *,
+    tier: str = CONFIRM,
+    limit: int = _MAX_ARGS_PREVIEW_CHARS,
+) -> Tuple[str, bool, int]:
+    """Serialize redacted tool arguments.
+
+    For ``HIGH_RISK`` actions the full redacted payload is NEVER silently
+    truncated so reviewers can inspect every character of the command/code.
+    For ``CONFIRM`` actions, long payloads are bounded and flagged with
+    ``truncated=True``.
+    """
     try:
         raw = json.dumps(args or {}, indent=2, ensure_ascii=False, default=str)
     except Exception:
         raw = str(args or {})
     redacted = redact_secrets(raw)
-    if len(redacted) > limit:
-        return redacted[:limit].rstrip() + "..."
-    return redacted
+    total_chars = len(redacted)
+    if tier == HIGH_RISK:
+        return redacted, False, total_chars
+    if total_chars > limit:
+        return redacted[:limit].rstrip() + "...", True, total_chars
+    return redacted, False, total_chars
 
 
 @dataclass
@@ -76,6 +90,8 @@ class _PendingHudApproval:
     prompt: str
     created_at: str
     timeout_sec: float
+    args_truncated: bool = False
+    args_total_chars: int = 0
     escalated_reason: str = ""
     autonomy_mode: str = ""
     allow_similar_available: bool = False
@@ -93,9 +109,12 @@ class _PendingHudApproval:
             "task_id": self.task_id,
             "tool": self.tool,
             "tier": self.tier,
-            "target": self.target,
+            "target": redact_secrets(self.target),
             "args_preview": self.args_preview,
-            "prompt": self.prompt,
+            "truncated": bool(self.args_truncated),
+            "args_truncated": bool(self.args_truncated),
+            "args_total_chars": int(self.args_total_chars),
+            "prompt": redact_secrets(self.prompt),
             "created_at": self.created_at,
             "timeout_sec": round(float(self.timeout_sec), 2),
             "voice_hint": (
@@ -135,6 +154,7 @@ class HudPermissionBroker(PermissionBroker):
             else None
         )
         self._notifier = notifier
+        self._emit_approval_toasts: bool = True
         self._event_cb = event_cb
         self._is_task_stopped_fn = is_task_stopped_fn
         self._hud_lock = threading.Lock()
@@ -212,6 +232,11 @@ class HudPermissionBroker(PermissionBroker):
         with self._hud_lock:
             self._is_task_stopped_fn = fn
 
+    def set_toast_emission_enabled(self, enabled: bool) -> None:
+        """Enable or disable direct approval toast emission (disabled when TaskManager owns toasts)."""
+        with self._hud_lock:
+            self._emit_approval_toasts = bool(enabled)
+
     def _emit_event(self, payload: Dict[str, Any]) -> None:
         with self._hud_lock:
             cb = self._event_cb
@@ -282,6 +307,7 @@ class HudPermissionBroker(PermissionBroker):
         reason: str,
         source: str,
         task_id: Optional[str] = None,
+        grant_allow_similar: bool = False,
     ) -> Optional[_PendingHudApproval]:
         with self._hud_lock:
             pending = self._pending_by_id.get(approval_id)
@@ -293,6 +319,11 @@ class HudPermissionBroker(PermissionBroker):
             pending.approved = bool(approved)
             pending.reason = str(reason or ("user_approved" if approved else "user_denied"))
             pending.source = str(source or "hud")
+            # Record task-scoped allow-similar grant atomically inside finalization
+            # so timed-out or cancelled approvals can NEVER leak a grant.
+            if pending.approved and pending.tier == CONFIRM and bool(grant_allow_similar):
+                self._allowed_similar_by_task.setdefault(pending.task_id, set()).add(pending.tool)
+                pending.allow_similar_granted = True
             self._pending_by_id.pop(approval_id, None)
             ids = self._pending_ids_by_task.get(pending.task_id)
             if ids is not None:
@@ -359,7 +390,6 @@ class HudPermissionBroker(PermissionBroker):
             return None
 
         norm_source = str(source or "hud").strip().lower()
-        granted_similar = False
         with self._hud_lock:
             pending = self._pending_by_id.get(aid)
             if pending is None or pending.resolved or pending.task_id != tid:
@@ -374,10 +404,6 @@ class HudPermissionBroker(PermissionBroker):
                     raise HighRiskConfirmationError(
                         f"HIGH_RISK tool '{pending.tool}' requires confirm_high_risk=True to approve."
                     )
-            if norm_decision == "approve" and pending.tier == CONFIRM and bool(allow_similar_for_task):
-                self._allowed_similar_by_task.setdefault(tid, set()).add(pending.tool)
-                pending.allow_similar_granted = True
-                granted_similar = True
 
         approved = norm_decision == "approve"
         eff_reason = reason or ("user_approved" if approved else "user_denied")
@@ -387,6 +413,7 @@ class HudPermissionBroker(PermissionBroker):
             reason=eff_reason,
             source=source,
             task_id=tid,
+            grant_allow_similar=(approved and bool(allow_similar_for_task)),
         )
         if done is None:
             return None
@@ -396,7 +423,7 @@ class HudPermissionBroker(PermissionBroker):
             "decision": "approve" if done.approved else "deny",
             "reason": done.reason,
             "source": done.source,
-            "allow_similar_for_task": granted_similar,
+            "allow_similar_for_task": done.allow_similar_granted,
         }
 
     def resolve_approval(
@@ -535,16 +562,19 @@ class HudPermissionBroker(PermissionBroker):
 
         tout = self.default_timeout if timeout is None else max(0.05, float(timeout))
         escalated_reason = eff_reason if eff_reason.startswith("sensitive_escalated:") else ""
+        preview_str, args_truncated, args_total_chars = _format_args_preview(arg_map, tier=tier)
         pending = _PendingHudApproval(
             approval_id=approval_id,
             task_id=eff_task_id,
             tool=name,
             tier=tier,
-            target=target,
-            args_preview=_format_args_preview(arg_map),
-            prompt=question,
+            target=redact_secrets(target),
+            args_preview=preview_str,
+            prompt=redact_secrets(question),
             created_at=_utc_now_iso(),
             timeout_sec=tout,
+            args_truncated=args_truncated,
+            args_total_chars=args_total_chars,
             escalated_reason=escalated_reason,
             autonomy_mode=eff_mode,
             allow_similar_available=(tier == CONFIRM),
@@ -571,9 +601,12 @@ class HudPermissionBroker(PermissionBroker):
 
         pub = pending.to_public_dict()
         self._emit_event({"type": "approval_required", **pub})
-        if self._notifier is not None:
+        with self._hud_lock:
+            emit_toast = self._emit_approval_toasts
+            notifier = self._notifier
+        if emit_toast and notifier is not None:
             try:
-                self._notifier.notify_approval_required(
+                notifier.notify_approval_required(
                     pub,
                     on_decision=lambda tid, aid, dec: self.resolve_task_approval(
                         tid,

@@ -177,15 +177,7 @@ TOOL_RISK_TIERS: Dict[str, str] = {
     "set_system_volume": AUTO_ALLOW,
     "set_screen_brightness": AUTO_ALLOW,
     "go_to_sleep": AUTO_ALLOW,
-    # Keyboard, mouse, shortcut, visual cursor, and gesture cursor control (zero gating)
-    "full_mouse_control": AUTO_ALLOW,
-    "full_keyboard_control": AUTO_ALLOW,
-    "smart_click_ui": AUTO_ALLOW,
-    "click_ui_sequence": AUTO_ALLOW,
-    "execute_visual_task": AUTO_ALLOW,
-    "quick_desktop_action": AUTO_ALLOW,
-    "execute_app_shortcut": AUTO_ALLOW,
-    "dictate_text": AUTO_ALLOW,
+    # Gesture cursor toggles remain local AUTO_ALLOW; arbitrary input tools are gated below
     "control_camera_gestures": AUTO_ALLOW,
     "toggle_hand_gestures": AUTO_ALLOW,
     "set_gesture_mode": AUTO_ALLOW,
@@ -207,7 +199,14 @@ TOOL_RISK_TIERS: Dict[str, str] = {
     "screen_capture": AUTO_ALLOW,
     "screen_analyze": AUTO_ALLOW,
 
-    # ── CONFIRM: File/folder changes, comms, browser DOM writes, plan/memory/macro writes, MCP/CAD ──
+    # ── CONFIRM: File/folder changes, comms, browser DOM writes, desktop input, plan/memory/macro writes, MCP/CAD ──
+    "full_mouse_control": CONFIRM,
+    "smart_click_ui": CONFIRM,
+    "click_ui_sequence": CONFIRM,
+    "execute_visual_task": CONFIRM,
+    "quick_desktop_action": CONFIRM,
+    "execute_app_shortcut": CONFIRM,
+    "dictate_text": CONFIRM,
     "organize_folder": CONFIRM,
     "find_and_open_file": CONFIRM,
     "write_file": CONFIRM,
@@ -234,7 +233,8 @@ TOOL_RISK_TIERS: Dict[str, str] = {
     "look_at_camera": CONFIRM,
     "toggle_live_camera": CONFIRM,
 
-    # ── HIGH_RISK: Arbitrary code/script execution & destructive deletes ──
+    # ── HIGH_RISK: Arbitrary code/script/keystroke execution & destructive deletes ──
+    "full_keyboard_control": HIGH_RISK,
     "execute_system_script": HIGH_RISK,
     "run_shell_command": HIGH_RISK,
     "uia_send_keys": HIGH_RISK,
@@ -259,14 +259,52 @@ _FILE_ARG_KEYS = (
     "dir",
 )
 
-# Deterministic voice confirmation matching (strict word/phrase boundaries; normalized input)
-_DENY_RE = re.compile(r"(?<!\w)(?:no|deny|cancel|stop|abort|reject|don't)(?!\w)")
+# Deterministic voice confirmation matching (strict anchored phrases; any negation disqualifies)
+_VOICE_NEGATION_RE = re.compile(
+    r"(?<!\w)(?:not|never|don't|dont|do\s+not|cannot|can't|cant|won't|wont|"
+    r"wait|hold|pause|no|nope|nah|deny|denied|reject|rejected|cancel|cancelled|canceled|stop|abort)(?!\w)"
+)
+_NEGATED_APPROVAL_RE = re.compile(
+    r"(?<!\w)(?:do\s+not|don't|dont|never|not|no|cannot|can't|cant|won't|wont)\s+"
+    r"(?:ever\s+)?(?:confirm\s+)?(?:yes\s+)?(?:approve|approved|confirm|go\s+ahead|proceed|execute|do\s+it)(?!\w)"
+)
+_DENY_RE = re.compile(
+    r"(?<!\w)(?:no|nope|nah|deny|denied|cancel|cancelled|canceled|stop|abort|reject|rejected|don't|dont|do\s+not|never|not)(?!\w)"
+)
 _CONFIRM_APPROVE_RE = re.compile(
-    r"(?<!\w)(?:yes|yeah|approve|approved|confirm|go\s+ahead|proceed|do\s+it)(?!\w)"
+    r"^(?:yes|yeah|approve|approved|confirm|go\s+ahead|proceed|do\s+it|"
+    r"yes\s+approve|yes\s+confirm|yes\s+go\s+ahead|yes\s+proceed|yes\s+do\s+it|"
+    r"confirm\s+approve|yes\s+execute|approve\s+script|confirm\s+delete)$"
 )
 _HIGH_RISK_APPROVE_RE = re.compile(
-    r"(?<!\w)(?:confirm\s+approve|yes\s+approve|yes\s+execute|approve\s+script|confirm\s+delete)(?!\w)"
+    r"^(?:confirm\s+approve|yes\s+approve|yes\s+execute|approve\s+script|confirm\s+delete)$"
 )
+
+
+def parse_voice_decision(text: str) -> Optional[str]:
+    """Parse a normalized voice transcript strictly into ``'approve'``, ``'deny'``, or ``None``.
+
+    Rules:
+      - Any explicit negated approval (e.g. ``"do not approve"``, ``"do not confirm approve"``)
+        immediately returns ``'deny'``.
+      - Any negation/hesitation token (``not``, ``never``, ``don't``, ``wait``, ``hold``, ``no``,
+        etc.) disqualifies approval.
+      - Pure deny tokens return ``'deny'``; mixed/ambiguous approve+deny phrases return ``None``.
+      - Approval requires an exact anchored approval phrase with zero negation tokens.
+    """
+    norm = _normalize_voice_text(text)
+    if not norm:
+        return None
+    if _NEGATED_APPROVAL_RE.search(norm):
+        return "deny"
+    has_negation = bool(_VOICE_NEGATION_RE.search(norm))
+    has_deny = bool(_DENY_RE.search(norm))
+    is_anchored_approve = bool(_CONFIRM_APPROVE_RE.fullmatch(norm))
+    if is_anchored_approve and not has_negation:
+        return "approve"
+    if has_deny and not re.search(r"(?<!\w)(?:yes|yeah|approve|approved|confirm|go\s+ahead|proceed|do\s+it)(?!\w)", norm):
+        return "deny"
+    return None
 
 
 def _normalize_voice_text(text: str) -> str:
@@ -570,6 +608,10 @@ def extract_target(tool_name: str, args: Optional[Dict[str, Any]] = None) -> str
 
 def format_confirmation_prompt(tool_name: str, args: Optional[Dict[str, Any]] = None) -> str:
     """Generate a specific, plain-English confirmation question naming the exact target."""
+    return redact_secrets(_format_confirmation_prompt_raw(tool_name, args))
+
+
+def _format_confirmation_prompt_raw(tool_name: str, args: Optional[Dict[str, Any]] = None) -> str:
     name = str(tool_name or "").strip()
     arg_map = args if isinstance(args, dict) else {}
 
@@ -649,8 +691,8 @@ def format_confirmation_prompt(tool_name: str, args: Optional[Dict[str, Any]] = 
 
     target = extract_target(name, arg_map)
     if target and target != name:
-        return f'Allow "{name}" on target "{target}"?'
-    return f'Allow "{name}" to run?'
+        return redact_secrets(f'Allow "{name}" on target "{target}"?')
+    return redact_secrets(f'Allow "{name}" to run?')
 
 
 def format_spoken_prompt(
@@ -659,6 +701,14 @@ def format_spoken_prompt(
     tier: Optional[str] = None,
 ) -> str:
     """Generate a natural, concise spoken confirmation question naming the exact target."""
+    return redact_secrets(_format_spoken_prompt_raw(tool_name, args, tier=tier))
+
+
+def _format_spoken_prompt_raw(
+    tool_name: str,
+    args: Optional[Dict[str, Any]] = None,
+    tier: Optional[str] = None,
+) -> str:
     name = str(tool_name or "").strip()
     arg_map = args if isinstance(args, dict) else {}
     eff_tier = tier or classify_tool(name, arg_map)
@@ -670,18 +720,18 @@ def format_spoken_prompt(
             keys = _truncate_preview(arg_map.get("keys") or "", limit=80)
             return (
                 f'High risk action: send keys "{keys}" to window "{win}". '
-                "Say confirm approve to run, or deny to cancel."
+                "Manual HUD approval is required, or say deny to cancel."
             )
         if name == "execute_system_script":
             lang = str(arg_map.get("language") or "system").strip()
             return (
                 f"High risk action: execute a {lang} script on your computer. "
-                "Say confirm approve to run, or deny to cancel."
+                "Manual HUD approval is required, or say deny to cancel."
             )
         if name == "forget_memory":
             return (
                 f'High risk action: permanently delete memory matching "{target}". '
-                "Say confirm approve to run, or deny to cancel."
+                "Manual HUD approval is required, or say deny to cancel."
             )
         if name in ("delete_macro", "delete_procedure") or (
             name in ("manage_daily_plan", "list_or_delete_reminders")
@@ -689,11 +739,11 @@ def format_spoken_prompt(
         ):
             return (
                 f'High risk action: delete "{target}" using {name.replace("_", " ")}. '
-                "Say confirm approve to run, or deny to cancel."
+                "Manual HUD approval is required, or say deny to cancel."
             )
         return (
             f'High risk action: run "{name or "unknown"}" on "{target}". '
-            "Say confirm approve to run, or deny to cancel."
+            "Manual HUD approval is required, or say deny to cancel."
         )
 
     if _is_file_or_folder_tool(name, arg_map):
@@ -772,7 +822,7 @@ def _format_batch_prompts(
     if highest_tier == HIGH_RISK:
         spoken = (
             f"High risk task requires {len(items)} actions: {', '.join(n.replace('_', ' ') for n, *_ in items[:3])}. "
-            "Say confirm approve to run, or deny to cancel."
+            "Manual HUD approval is required, or say deny to cancel."
         )
     else:
         spoken = (
@@ -925,21 +975,22 @@ class PermissionBroker:
                     self._active_task_id = None
                     self._task_started_at = 0.0
                 return False
-            if required_tier == HIGH_RISK and grant.get("tier_cap") != HIGH_RISK:
+            if required_tier == HIGH_RISK:
+                return False
+            if grant.get("tier_cap") != CONFIRM:
                 return False
             grant["last_used"] = now
             return True
 
     def _store_task_grant(self, task_id: Optional[str], tier_cap: str) -> None:
-        if not task_id:
+        # Hard security cap: NEVER cache HIGH_RISK task-wide grants.
+        if not task_id or tier_cap == HIGH_RISK:
             return
         now = self._clock()
         with self._lock:
-            existing = self._task_grants.get(task_id)
-            eff_cap = HIGH_RISK if (tier_cap == HIGH_RISK or (existing and existing.get("tier_cap") == HIGH_RISK)) else CONFIRM
             self._task_grants[task_id] = {
                 "granted": True,
-                "tier_cap": eff_cap,
+                "tier_cap": CONFIRM,
                 "granted_at": now,
                 "last_used": now,
             }
@@ -1261,7 +1312,7 @@ class PermissionBroker:
             should_log = not pending.logged
             pending.logged = True
 
-        if bool(approved) and pending.task_id:
+        if bool(approved) and pending.task_id and pending.tier == CONFIRM:
             self._store_task_grant(pending.task_id, pending.tier)
 
         if should_log:
@@ -1341,8 +1392,19 @@ class PermissionBroker:
         if not req_id:
             return False
         ok = approved is True
+        norm_source = str(source or "hud").strip().lower()
+        if ok and norm_source == "voice":
+            with self._lock:
+                pending = self._pending.get(req_id)
+                if pending is not None and pending.tier == HIGH_RISK:
+                    _LOG.warning(
+                        "Rejected voice approval attempt for HIGH_RISK tool '%s' (%s).",
+                        pending.tool_name,
+                        req_id,
+                    )
+                    return False
         eff_reason = reason or ("user_approved" if ok else "user_denied")
-        speak_feedback = source == "voice"
+        speak_feedback = norm_source == "voice"
         return (
             self._finalize_pending(
                 req_id,
@@ -1358,7 +1420,7 @@ class PermissionBroker:
         """Deterministically intercept spoken approval/denial transcripts while a request is pending.
 
         Returns True when the transcript was consumed for a pending approval decision (or high-risk
-        re-prompt), False when no approval is pending or the utterance should pass to normal handling.
+        block notice), False when no approval is pending or the utterance should pass to normal handling.
         """
         with self._lock:
             pending = next(iter(self._pending.values()), None)
@@ -1370,20 +1432,11 @@ class PermissionBroker:
         if self.is_tts_cooldown_active():
             return False
 
-        norm = _normalize_voice_text(text)
-        if not norm:
+        decision = parse_voice_decision(text)
+        if decision is None:
             return False
 
-        has_deny = bool(_DENY_RE.search(norm))
-        has_confirm_approve = bool(_CONFIRM_APPROVE_RE.search(norm))
-        has_high_risk_approve = bool(_HIGH_RISK_APPROVE_RE.search(norm))
-        has_any_approve = has_confirm_approve or has_high_risk_approve
-
-        # Ambiguous utterances containing both approve & deny words must keep prompt safely pending
-        if has_deny and has_any_approve:
-            return False
-
-        if has_deny:
+        if decision == "deny":
             self.resolve_approval(
                 pending.request_id,
                 approved=False,
@@ -1392,19 +1445,17 @@ class PermissionBroker:
             )
             return True
 
-        if has_any_approve:
-            if pending.tier == HIGH_RISK and not has_high_risk_approve:
-                self._spawn_speech("High risk action. Say confirm approve, or deny.")
-                return True
-            self.resolve_approval(
-                pending.request_id,
-                approved=True,
-                reason="user_approved",
-                source="voice",
-            )
+        # decision == "approve"
+        if pending.tier == HIGH_RISK:
+            self._spawn_speech("High risk action requires manual HUD approval, or say deny to cancel.")
             return True
-
-        return False
+        self.resolve_approval(
+            pending.request_id,
+            approved=True,
+            reason="user_approved",
+            source="voice",
+        )
+        return True
 
     def cancel_pending_on_disconnect(self, reason: str = "hud_disconnected") -> int:
         """Fail-closed deny all queued/active approvals if no authenticated HUD remains connected."""
@@ -1433,10 +1484,10 @@ class PermissionBroker:
             "request_id": request_id,
             "tier": tier,
             "tool_name": tool_name,
-            "question": question,
-            "spoken_prompt": spoken_prompt,
-            "target": target,
-            "raw_args": _format_raw_args(raw_args),
+            "question": redact_secrets(question),
+            "spoken_prompt": redact_secrets(spoken_prompt),
+            "target": redact_secrets(target),
+            "raw_args": redact_secrets(_format_raw_args(raw_args)),
             "timeout_sec": round(float(timeout_sec), 2),
         }
 
@@ -2045,6 +2096,7 @@ __all__ = [
     "extract_target",
     "format_confirmation_prompt",
     "format_spoken_prompt",
+    "parse_voice_decision",
     "make_denied_result",
     "get_permission_broker",
     "set_permission_broker",

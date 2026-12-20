@@ -230,7 +230,7 @@ def test_permission_broker_tiers_and_prompts_for_browser_and_uia() -> None:
     assert "Terminal" in p_send and "^c" in p_send
 
     spoken_hr = pb.format_spoken_prompt("uia_send_keys", {"title_re": "Terminal", "keys": "%{F4}"})
-    assert "High risk" in spoken_hr and "confirm approve" in spoken_hr and "Terminal" in spoken_hr
+    assert "High risk" in spoken_hr and "Manual HUD approval" in spoken_hr and "Terminal" in spoken_hr
 
     # CliPermissionBroker --auto-approve-safe allows CONFIRM, blocks HIGH_RISK uia_send_keys
     broker = CliPermissionBroker(auto_approve_safe=True, interactive=False)
@@ -720,6 +720,7 @@ def test_task_runner_runs_medium_verify_after_browser_click(isolated_data_dir: P
                 id="v1",
                 output_text=json.dumps({
                     "verified": True,
+                    "goal_satisfied": True,
                     "reason": "Submit click confirmed",
                     "observed_outcome": "Clicked Submit",
                 }),

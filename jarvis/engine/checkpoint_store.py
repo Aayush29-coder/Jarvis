@@ -13,6 +13,7 @@ can resume cleanly from the next unverified step without repeating verified work
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -21,7 +22,7 @@ import re
 import sqlite3
 import threading
 import uuid
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence
 
 from jarvis.core import paths
 from jarvis.security.secrets_manager import redact_secrets
@@ -105,8 +106,14 @@ class CheckpointStore:
             conn = None
 
         if conn is None:
-            conn = sqlite3.connect(target_str, check_same_thread=False, timeout=10.0)
+            conn = sqlite3.connect(
+                target_str,
+                check_same_thread=False,
+                timeout=10.0,
+                isolation_level=None,
+            )
             conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=10000")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA foreign_keys=ON")
             conn.row_factory = sqlite3.Row
@@ -125,74 +132,92 @@ class CheckpointStore:
                     self._initialized_paths.add(target_str)
         return conn
 
+    @contextmanager
+    def _write_tx(self, conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+        """Run a write transaction with ``BEGIN IMMEDIATE`` and automatic rollback on error."""
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+            conn.execute("COMMIT")
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+
     def _init_schema(self, conn: sqlite3.Connection) -> None:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS tasks (
-                task_id TEXT PRIMARY KEY,
-                goal TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pending'
-                    CHECK (status IN ('pending', 'running', 'paused', 'completed', 'failed')),
-                active_model TEXT NOT NULL DEFAULT '',
-                last_interaction_id TEXT DEFAULT NULL,
-                plan_json TEXT NOT NULL DEFAULT '[]',
-                current_step_index INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                error_summary TEXT NOT NULL DEFAULT '',
-                final_output TEXT NOT NULL DEFAULT '',
-                input_tokens INTEGER NOT NULL DEFAULT 0,
-                cached_input_tokens INTEGER NOT NULL DEFAULT 0,
-                output_tokens INTEGER NOT NULL DEFAULT 0,
-                estimated_cost_usd REAL NOT NULL DEFAULT 0.0
+        with self._write_tx(conn):
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tasks (
+                    task_id TEXT PRIMARY KEY,
+                    goal TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending', 'running', 'paused', 'completed', 'failed')),
+                    active_model TEXT NOT NULL DEFAULT '',
+                    last_interaction_id TEXT DEFAULT NULL,
+                    plan_json TEXT NOT NULL DEFAULT '[]',
+                    current_step_index INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    error_summary TEXT NOT NULL DEFAULT '',
+                    final_output TEXT NOT NULL DEFAULT '',
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+                    replans_used INTEGER NOT NULL DEFAULT 0,
+                    options_json TEXT NOT NULL DEFAULT '{}'
+                )
+                """
             )
-            """
-        )
-        # Idempotent migration for existing SQLite databases created before final_output / usage metering existed.
-        existing_task_cols = {
-            str(r["name"])
-            for r in conn.execute("PRAGMA table_info(tasks)").fetchall()
-        }
-        migrations = (
-            ("final_output", "TEXT NOT NULL DEFAULT ''"),
-            ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
-            ("cached_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
-            ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
-            ("estimated_cost_usd", "REAL NOT NULL DEFAULT 0.0"),
-        )
-        for col_name, col_def in migrations:
-            if col_name not in existing_task_cols:
-                conn.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_def}")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS task_steps (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_id TEXT NOT NULL,
-                step_index INTEGER NOT NULL,
-                description TEXT NOT NULL,
-                phase TEXT NOT NULL DEFAULT 'act',
-                tool_name TEXT NOT NULL DEFAULT '',
-                tool_args_json TEXT NOT NULL DEFAULT '{}',
-                expected_postcondition TEXT NOT NULL DEFAULT '',
-                actual_result TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL DEFAULT 'pending'
-                    CHECK (status IN ('pending', 'running', 'verified', 'failed', 'skipped')),
-                attempts INTEGER NOT NULL DEFAULT 0,
-                model_used TEXT NOT NULL DEFAULT '',
-                thinking_level TEXT NOT NULL DEFAULT '',
-                latency_ms INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY (task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
+            # Idempotent migration for existing SQLite databases created before new columns existed.
+            existing_task_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(tasks)").fetchall()
+            }
+            migrations = (
+                ("final_output", "TEXT NOT NULL DEFAULT ''"),
+                ("input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("cached_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("estimated_cost_usd", "REAL NOT NULL DEFAULT 0.0"),
+                ("replans_used", "INTEGER NOT NULL DEFAULT 0"),
+                ("options_json", "TEXT NOT NULL DEFAULT '{}'"),
             )
-            """
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_task_steps_task_idx ON task_steps(task_id, step_index)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at DESC)"
-        )
-        conn.commit()
+            for col_name, col_def in migrations:
+                if col_name not in existing_task_cols:
+                    conn.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_def}")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS task_steps (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL,
+                    step_index INTEGER NOT NULL,
+                    description TEXT NOT NULL,
+                    phase TEXT NOT NULL DEFAULT 'act',
+                    tool_name TEXT NOT NULL DEFAULT '',
+                    tool_args_json TEXT NOT NULL DEFAULT '{}',
+                    expected_postcondition TEXT NOT NULL DEFAULT '',
+                    actual_result TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending', 'running', 'verified', 'failed', 'skipped')),
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    model_used TEXT NOT NULL DEFAULT '',
+                    thinking_level TEXT NOT NULL DEFAULT '',
+                    latency_ms INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_task_steps_task_idx ON task_steps(task_id, step_index)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at DESC)"
+            )
 
     def close(self) -> None:
         """Close the current thread's SQLite connection (used on shutdown / test teardown)."""
@@ -214,6 +239,14 @@ class CheckpointStore:
                 plan = []
         except Exception:
             plan = []
+        keys = set(row.keys())
+        opts_raw = str(row["options_json"] or "{}") if "options_json" in keys else "{}"
+        try:
+            opts = json.loads(opts_raw)
+            if not isinstance(opts, dict):
+                opts = {}
+        except Exception:
+            opts = {}
         data: Dict[str, Any] = {
             "task_id": str(row["task_id"]),
             "goal": str(row["goal"]),
@@ -226,11 +259,14 @@ class CheckpointStore:
             "created_at": str(row["created_at"]),
             "updated_at": str(row["updated_at"]),
             "error_summary": str(row["error_summary"] or ""),
-            "final_output": str(row["final_output"] or "") if "final_output" in row.keys() else "",
-            "input_tokens": int(row["input_tokens"] or 0) if "input_tokens" in row.keys() else 0,
-            "cached_input_tokens": int(row["cached_input_tokens"] or 0) if "cached_input_tokens" in row.keys() else 0,
-            "output_tokens": int(row["output_tokens"] or 0) if "output_tokens" in row.keys() else 0,
-            "estimated_cost_usd": float(row["estimated_cost_usd"] or 0.0) if "estimated_cost_usd" in row.keys() else 0.0,
+            "final_output": str(row["final_output"] or "") if "final_output" in keys else "",
+            "input_tokens": int(row["input_tokens"] or 0) if "input_tokens" in keys else 0,
+            "cached_input_tokens": int(row["cached_input_tokens"] or 0) if "cached_input_tokens" in keys else 0,
+            "output_tokens": int(row["output_tokens"] or 0) if "output_tokens" in keys else 0,
+            "estimated_cost_usd": float(row["estimated_cost_usd"] or 0.0) if "estimated_cost_usd" in keys else 0.0,
+            "replans_used": int(row["replans_used"] or 0) if "replans_used" in keys else 0,
+            "options_json": opts_raw,
+            "options": opts,
         }
         if steps is not None:
             data["steps"] = steps
@@ -271,6 +307,8 @@ class CheckpointStore:
         active_model: str = "",
         task_id: Optional[str] = None,
         status: str = "pending",
+        options: Optional[Mapping[str, Any]] = None,
+        replans_used: int = 0,
     ) -> Dict[str, Any]:
         clean_goal = redact_secrets(str(goal or "").strip())
         if not clean_goal:
@@ -279,19 +317,30 @@ class CheckpointStore:
             raise ValueError(f"Invalid task status: {status!r}")
         tid = str(task_id or f"task_{uuid.uuid4().hex[:12]}").strip()
         now = _utc_now_iso()
+        opts_json = redact_secrets(json.dumps(dict(options or {}), ensure_ascii=False, default=str))
 
         conn = self._get_conn()
-        conn.execute(
-            """
-            INSERT INTO tasks (
-                task_id, goal, status, active_model, last_interaction_id,
-                plan_json, current_step_index, created_at, updated_at, error_summary, final_output,
-                input_tokens, cached_input_tokens, output_tokens, estimated_cost_usd
-            ) VALUES (?, ?, ?, ?, NULL, '[]', 0, ?, ?, '', '', 0, 0, 0, 0.0)
-            """,
-            (tid, clean_goal, status, str(active_model or ""), now, now),
-        )
-        conn.commit()
+        with self._write_tx(conn):
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    task_id, goal, status, active_model, last_interaction_id,
+                    plan_json, current_step_index, created_at, updated_at, error_summary, final_output,
+                    input_tokens, cached_input_tokens, output_tokens, estimated_cost_usd,
+                    replans_used, options_json
+                ) VALUES (?, ?, ?, ?, NULL, '[]', 0, ?, ?, '', '', 0, 0, 0, 0.0, ?, ?)
+                """,
+                (
+                    tid,
+                    clean_goal,
+                    status,
+                    str(active_model or ""),
+                    now,
+                    now,
+                    max(0, int(replans_used or 0)),
+                    opts_json,
+                ),
+            )
         return self.get_task(tid) or {}
 
     def get_task(self, task_id: str, *, include_steps: bool = True) -> Optional[Dict[str, Any]]:
@@ -335,6 +384,8 @@ class CheckpointStore:
         current_step_index: Optional[int] = None,
         error_summary: Optional[str] = None,
         final_output: Optional[str] = None,
+        replans_used: Optional[int] = None,
+        options: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         updates: List[str] = ["updated_at = ?"]
         params: List[Any] = [_utc_now_iso()]
@@ -352,7 +403,7 @@ class CheckpointStore:
             params.append(None if last_interaction_id is None else str(last_interaction_id))
         if plan is not None:
             updates.append("plan_json = ?")
-            params.append(json.dumps(list(plan), ensure_ascii=False, default=str))
+            params.append(redact_secrets(json.dumps(list(plan), ensure_ascii=False, default=str)))
         if current_step_index is not None:
             updates.append("current_step_index = ?")
             params.append(max(0, int(current_step_index)))
@@ -362,13 +413,19 @@ class CheckpointStore:
         if final_output is not None:
             updates.append("final_output = ?")
             params.append(redact_secrets(str(final_output)))
+        if replans_used is not None:
+            updates.append("replans_used = ?")
+            params.append(max(0, int(replans_used)))
+        if options is not None:
+            updates.append("options_json = ?")
+            params.append(redact_secrets(json.dumps(dict(options), ensure_ascii=False, default=str)))
 
         params.append(str(task_id))
         conn = self._get_conn()
-        cur = conn.execute(f"UPDATE tasks SET {', '.join(updates)} WHERE task_id = ?", params)
-        if cur.rowcount == 0:
-            raise KeyError(f"Task not found: {task_id}")
-        conn.commit()
+        with self._write_tx(conn):
+            cur = conn.execute(f"UPDATE tasks SET {', '.join(updates)} WHERE task_id = ?", params)
+            if cur.rowcount == 0:
+                raise KeyError(f"Task not found: {task_id}")
         return self.get_task(task_id) or {}
 
     def add_task_usage(
@@ -386,31 +443,31 @@ class CheckpointStore:
         out_tok = max(0, int(output_tokens or 0))
         cost = max(0.0, float(estimated_cost_usd or 0.0))
         conn = self._get_conn()
-        cur = conn.execute(
-            """
-            UPDATE tasks
-            SET input_tokens = input_tokens + ?,
-                cached_input_tokens = cached_input_tokens + ?,
-                output_tokens = output_tokens + ?,
-                estimated_cost_usd = ROUND(estimated_cost_usd + ?, 8),
-                updated_at = ?
-            WHERE task_id = ?
-            """,
-            (in_tok, cached_tok, out_tok, cost, _utc_now_iso(), str(task_id)),
-        )
-        if cur.rowcount == 0:
-            raise KeyError(f"Task not found: {task_id}")
-        conn.commit()
+        with self._write_tx(conn):
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET input_tokens = input_tokens + ?,
+                    cached_input_tokens = cached_input_tokens + ?,
+                    output_tokens = output_tokens + ?,
+                    estimated_cost_usd = ROUND(estimated_cost_usd + ?, 8),
+                    updated_at = ?
+                WHERE task_id = ?
+                """,
+                (in_tok, cached_tok, out_tok, cost, _utc_now_iso(), str(task_id)),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"Task not found: {task_id}")
         return self.get_task(task_id, include_steps=False) or {}
 
     def clear_interaction_id(self, task_id: str) -> None:
         """Clear persisted ``last_interaction_id`` (e.g., on 400 expiry or model failover)."""
         conn = self._get_conn()
-        conn.execute(
-            "UPDATE tasks SET last_interaction_id = NULL, updated_at = ? WHERE task_id = ?",
-            (_utc_now_iso(), str(task_id)),
-        )
-        conn.commit()
+        with self._write_tx(conn):
+            conn.execute(
+                "UPDATE tasks SET last_interaction_id = NULL, updated_at = ? WHERE task_id = ?",
+                (_utc_now_iso(), str(task_id)),
+            )
 
     def get_steps(self, task_id: str) -> List[Dict[str, Any]]:
         conn = self._get_conn()
@@ -462,92 +519,92 @@ class CheckpointStore:
         now = _utc_now_iso()
         start_idx = max(0, int(start_step_index))
 
-        if preserve_verified and start_idx > 0:
-            preserved_rows = conn.execute(
-                """
-                SELECT * FROM task_steps
-                WHERE task_id = ? AND step_index < ? AND status IN ('verified', 'skipped')
-                ORDER BY step_index ASC, id ASC
-                """,
-                (str(task_id), start_idx),
-            ).fetchall()
-            preserved = [self._row_to_step(r) for r in preserved_rows]
-            conn.execute(
-                """
-                DELETE FROM task_steps
-                WHERE task_id = ? AND (step_index >= ? OR status NOT IN ('verified', 'skipped'))
-                """,
-                (str(task_id), start_idx),
-            )
-            next_index = max((s["step_index"] for s in preserved), default=-1) + 1
-        else:
-            preserved = []
-            conn.execute("DELETE FROM task_steps WHERE task_id = ?", (str(task_id),))
-            next_index = 0
+        with self._write_tx(conn):
+            if preserve_verified and start_idx > 0:
+                preserved_rows = conn.execute(
+                    """
+                    SELECT * FROM task_steps
+                    WHERE task_id = ? AND step_index < ? AND status IN ('verified', 'skipped')
+                    ORDER BY step_index ASC, id ASC
+                    """,
+                    (str(task_id), start_idx),
+                ).fetchall()
+                preserved = [self._row_to_step(r) for r in preserved_rows]
+                conn.execute(
+                    """
+                    DELETE FROM task_steps
+                    WHERE task_id = ? AND (step_index >= ? OR status NOT IN ('verified', 'skipped'))
+                    """,
+                    (str(task_id), start_idx),
+                )
+                next_index = max((s["step_index"] for s in preserved), default=-1) + 1
+            else:
+                preserved = []
+                conn.execute("DELETE FROM task_steps WHERE task_id = ?", (str(task_id),))
+                next_index = 0
 
-        full_plan: List[Dict[str, Any]] = [
-            {
-                "step_index": s["step_index"],
-                "description": s["description"],
-                "phase": s["phase"],
-                "tool_name": s["tool_name"],
-                "tool_args": s["tool_args"],
-                "expected_postcondition": s["expected_postcondition"],
-            }
-            for s in preserved
-        ]
-
-        for offset, item in enumerate(steps):
-            sidx = next_index + offset
-            desc = redact_secrets(str(item.get("description") or "").strip())
-            phase = str(item.get("phase") or "act").strip() or "act"
-            tool_name = str(item.get("tool_name") or "").strip()
-            raw_args = item.get("tool_args") if isinstance(item.get("tool_args"), dict) else {}
-            if not raw_args and isinstance(item.get("tool_args_json"), str):
-                try:
-                    loaded = json.loads(item["tool_args_json"])
-                    if isinstance(loaded, dict):
-                        raw_args = loaded
-                except Exception:
-                    raw_args = {}
-            args_json = redact_secrets(json.dumps(raw_args, ensure_ascii=False, default=str))
-            expected = redact_secrets(str(item.get("expected_postcondition") or "").strip())
-            conn.execute(
-                """
-                INSERT INTO task_steps (
-                    task_id, step_index, description, phase, tool_name,
-                    tool_args_json, expected_postcondition, actual_result,
-                    status, attempts, model_used, thinking_level, latency_ms, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, '', 'pending', 0, '', '', 0, ?)
-                """,
-                (str(task_id), sidx, desc, phase, tool_name, args_json, expected, now),
-            )
-            full_plan.append(
+            full_plan: List[Dict[str, Any]] = [
                 {
-                    "step_index": sidx,
-                    "description": desc,
-                    "phase": phase,
-                    "tool_name": tool_name,
-                    "tool_args": raw_args,
-                    "expected_postcondition": expected,
+                    "step_index": s["step_index"],
+                    "description": s["description"],
+                    "phase": s["phase"],
+                    "tool_name": s["tool_name"],
+                    "tool_args": s["tool_args"],
+                    "expected_postcondition": s["expected_postcondition"],
                 }
-            )
+                for s in preserved
+            ]
 
-        updates = ["plan_json = ?", "current_step_index = ?", "updated_at = ?"]
-        params: List[Any] = [
-            json.dumps(full_plan, ensure_ascii=False, default=str),
-            next_index,
-            now,
-        ]
-        if active_model is not None:
-            updates.append("active_model = ?")
-            params.append(str(active_model))
-        params.append(str(task_id))
+            for offset, item in enumerate(steps):
+                sidx = next_index + offset
+                desc = redact_secrets(str(item.get("description") or "").strip())
+                phase = str(item.get("phase") or "act").strip() or "act"
+                tool_name = str(item.get("tool_name") or "").strip()
+                raw_args = item.get("tool_args") if isinstance(item.get("tool_args"), dict) else {}
+                if not raw_args and isinstance(item.get("tool_args_json"), str):
+                    try:
+                        loaded = json.loads(item["tool_args_json"])
+                        if isinstance(loaded, dict):
+                            raw_args = loaded
+                    except Exception:
+                        raw_args = {}
+                args_json = redact_secrets(json.dumps(raw_args, ensure_ascii=False, default=str))
+                expected = redact_secrets(str(item.get("expected_postcondition") or "").strip())
+                conn.execute(
+                    """
+                    INSERT INTO task_steps (
+                        task_id, step_index, description, phase, tool_name,
+                        tool_args_json, expected_postcondition, actual_result,
+                        status, attempts, model_used, thinking_level, latency_ms, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, '', 'pending', 0, '', '', 0, ?)
+                    """,
+                    (str(task_id), sidx, desc, phase, tool_name, args_json, expected, now),
+                )
+                full_plan.append(
+                    {
+                        "step_index": sidx,
+                        "description": desc,
+                        "phase": phase,
+                        "tool_name": tool_name,
+                        "tool_args": raw_args,
+                        "expected_postcondition": expected,
+                    }
+                )
 
-        cur = conn.execute(f"UPDATE tasks SET {', '.join(updates)} WHERE task_id = ?", params)
-        if cur.rowcount == 0:
-            raise KeyError(f"Task not found: {task_id}")
-        conn.commit()
+            updates = ["plan_json = ?", "current_step_index = ?", "updated_at = ?"]
+            params: List[Any] = [
+                redact_secrets(json.dumps(full_plan, ensure_ascii=False, default=str)),
+                next_index,
+                now,
+            ]
+            if active_model is not None:
+                updates.append("active_model = ?")
+                params.append(str(active_model))
+            params.append(str(task_id))
+
+            cur = conn.execute(f"UPDATE tasks SET {', '.join(updates)} WHERE task_id = ?", params)
+            if cur.rowcount == 0:
+                raise KeyError(f"Task not found: {task_id}")
         return self.get_steps(task_id)
 
     def record_step_checkpoint(
@@ -571,77 +628,77 @@ class CheckpointStore:
     ) -> Dict[str, Any]:
         """Persist a step-level checkpoint immediately to WAL SQLite."""
         conn = self._get_conn()
-        existing = conn.execute(
-            "SELECT * FROM task_steps WHERE task_id = ? AND step_index = ? ORDER BY id DESC LIMIT 1",
-            (str(task_id), int(step_index)),
-        ).fetchone()
-        if existing is None:
-            raise KeyError(f"Task step not found: task_id={task_id}, step_index={step_index}")
+        with self._write_tx(conn):
+            existing = conn.execute(
+                "SELECT * FROM task_steps WHERE task_id = ? AND step_index = ? ORDER BY id DESC LIMIT 1",
+                (str(task_id), int(step_index)),
+            ).fetchone()
+            if existing is None:
+                raise KeyError(f"Task step not found: task_id={task_id}, step_index={step_index}")
 
-        updates: List[str] = []
-        params: List[Any] = []
+            updates: List[str] = []
+            params: List[Any] = []
 
-        if status is not None:
-            if status not in STEP_STATUSES:
-                raise ValueError(f"Invalid step status: {status!r}")
-            updates.append("status = ?")
-            params.append(status)
-        if description is not None:
-            updates.append("description = ?")
-            params.append(redact_secrets(str(description)))
-        if phase is not None:
-            updates.append("phase = ?")
-            params.append(str(phase))
-        if tool_name is not None:
-            updates.append("tool_name = ?")
-            params.append(str(tool_name))
-        if tool_args is not None:
-            updates.append("tool_args_json = ?")
-            params.append(redact_secrets(json.dumps(tool_args, ensure_ascii=False, default=str)))
-        if expected_postcondition is not None:
-            updates.append("expected_postcondition = ?")
-            params.append(redact_secrets(str(expected_postcondition)))
-        if actual_result is not None:
-            if isinstance(actual_result, str):
-                res_str = actual_result
+            if status is not None:
+                if status not in STEP_STATUSES:
+                    raise ValueError(f"Invalid step status: {status!r}")
+                updates.append("status = ?")
+                params.append(status)
+            if description is not None:
+                updates.append("description = ?")
+                params.append(redact_secrets(str(description)))
+            if phase is not None:
+                updates.append("phase = ?")
+                params.append(str(phase))
+            if tool_name is not None:
+                updates.append("tool_name = ?")
+                params.append(str(tool_name))
+            if tool_args is not None:
+                updates.append("tool_args_json = ?")
+                params.append(redact_secrets(json.dumps(tool_args, ensure_ascii=False, default=str)))
+            if expected_postcondition is not None:
+                updates.append("expected_postcondition = ?")
+                params.append(redact_secrets(str(expected_postcondition)))
+            if actual_result is not None:
+                if isinstance(actual_result, str):
+                    res_str = actual_result
+                else:
+                    try:
+                        res_str = json.dumps(actual_result, ensure_ascii=False, default=str)
+                    except Exception:
+                        res_str = str(actual_result)
+                updates.append("actual_result = ?")
+                params.append(redact_secrets(strip_base64_blobs(res_str)))
+            if attempts is not None:
+                updates.append("attempts = ?")
+                params.append(max(0, int(attempts)))
+            elif increment_attempts:
+                updates.append("attempts = attempts + 1")
+            if model_used is not None:
+                updates.append("model_used = ?")
+                params.append(str(model_used))
+            if thinking_level is not None:
+                updates.append("thinking_level = ?")
+                params.append(str(thinking_level))
+            if latency_ms is not None:
+                updates.append("latency_ms = ?")
+                params.append(max(0, int(latency_ms)))
+
+            if updates:
+                params.append(int(existing["id"]))
+                conn.execute(f"UPDATE task_steps SET {', '.join(updates)} WHERE id = ?", params)
+
+            now = _utc_now_iso()
+            if update_current_step:
+                conn.execute(
+                    "UPDATE tasks SET current_step_index = ?, updated_at = ? WHERE task_id = ?",
+                    (max(0, int(step_index)), now, str(task_id)),
+                )
             else:
-                try:
-                    res_str = json.dumps(actual_result, ensure_ascii=False, default=str)
-                except Exception:
-                    res_str = str(actual_result)
-            updates.append("actual_result = ?")
-            params.append(redact_secrets(strip_base64_blobs(res_str)))
-        if attempts is not None:
-            updates.append("attempts = ?")
-            params.append(max(0, int(attempts)))
-        elif increment_attempts:
-            updates.append("attempts = attempts + 1")
-        if model_used is not None:
-            updates.append("model_used = ?")
-            params.append(str(model_used))
-        if thinking_level is not None:
-            updates.append("thinking_level = ?")
-            params.append(str(thinking_level))
-        if latency_ms is not None:
-            updates.append("latency_ms = ?")
-            params.append(max(0, int(latency_ms)))
-
-        if updates:
-            params.append(int(existing["id"]))
-            conn.execute(f"UPDATE task_steps SET {', '.join(updates)} WHERE id = ?", params)
-
-        now = _utc_now_iso()
-        if update_current_step:
-            conn.execute(
-                "UPDATE tasks SET current_step_index = ?, updated_at = ? WHERE task_id = ?",
-                (max(0, int(step_index)), now, str(task_id)),
-            )
-        else:
-            conn.execute(
-                "UPDATE tasks SET updated_at = ? WHERE task_id = ?",
-                (now, str(task_id)),
-            )
-        conn.commit()
+                conn.execute(
+                    "UPDATE tasks SET updated_at = ? WHERE task_id = ?",
+                    (now, str(task_id)),
+                )
         return self.get_step(task_id, step_index) or {}
 
     def build_checkpoint_summary(

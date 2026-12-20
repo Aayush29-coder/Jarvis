@@ -24,6 +24,7 @@ import logging
 import re
 import shlex
 import threading
+import time
 from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from jarvis.engine.browser_mcp import (
@@ -53,8 +54,8 @@ from jarvis.security.permission_broker import (
     AUTONOMY_MODES,
     DEFAULT_AUTONOMY_MODE,
     HIGH_RISK,
-    _normalize_voice_text,
     normalize_autonomy_mode,
+    parse_voice_decision,
 )
 from jarvis.security.secrets_manager import redact_secrets
 
@@ -101,12 +102,8 @@ _VISION_HINT_RE = re.compile(
     r"click\s+(?:at\s+)?(?:the\s+)?(?:screen\s+)?(?:point|coordinates?|pixel|icon|button\s+on\s+screen)|"
     r"screen_capture|screen_analyze|screen_click_point)\b",
 )
-_TASK_VOICE_APPROVE_RE = re.compile(
-    r"(?<!\w)(?:yes\s+approve|confirm\s+approve|approve|approved|confirm|go\s+ahead)(?!\w)"
-)
-_TASK_VOICE_DENY_RE = re.compile(
-    r"(?<!\w)(?:deny|denied|reject|rejected|cancel|stop|abort|don't\s+approve)(?!\w)"
-)
+# Voice approval parsing uses the shared strict anchored parser
+# (negations such as "do not approve" / "do not confirm approve" deny immediately).
 _EXPLICIT_TASK_CMD_RE = re.compile(r"^\s*/task(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _EXPLICIT_TASK_PREFIX_RE = re.compile(
     r"^\s*(?:run\s+(?:an?\s+)?(?:autonomous\s+)?task|autonomous\s+task|start\s+(?:an?\s+)?task)\s*[:\-]\s*(.+)$",
@@ -168,12 +165,30 @@ def _infer_tool_flags(goal: str) -> Tuple[bool, bool, bool]:
     return enable_browser, enable_uia, enable_vision
 
 
+def _strip_outer_quotes(token: str) -> str:
+    """Strip one pair of matching outer quotes (including ``--flag="val"`` forms)."""
+    s = str(token or "")
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        return s[1:-1]
+    if "=" in s and s.startswith("--"):
+        key, val = s.split("=", 1)
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            return f"{key}={val[1:-1]}"
+    return s
+
+
+def _tokenize_windows_safe(raw_args: str) -> List[str]:
+    """Tokenize CLI-style task args without corrupting Windows backslash paths."""
+    try:
+        raw_tokens = shlex.split(raw_args, posix=False)
+    except ValueError:
+        raw_tokens = raw_args.split()
+    return [_strip_outer_quotes(t) for t in raw_tokens]
+
+
 def _parse_task_flags(raw_args: str) -> Dict[str, Any]:
     """Parse optional CLI-style flags from ``/task ...`` without failing on unmatched quotes."""
-    try:
-        tokens = shlex.split(raw_args, posix=True)
-    except ValueError:
-        tokens = raw_args.split()
+    tokens = _tokenize_windows_safe(raw_args)
 
     enable_browser: Optional[bool] = None
     enable_uia: Optional[bool] = None
@@ -413,9 +428,12 @@ class TaskManager:
         self._warm_browser_profile_mode: Optional[str] = None
         self._warm_browser_idle_timer: Optional[threading.Timer] = None
         self._active_browser_tasks: set[str] = set()
+        self._warm_browser_owner: Optional[str] = None
 
         self._lock = threading.Lock()
+        self._warm_browser_cond = threading.Condition(self._lock)
         self._runs: Dict[str, _ActiveRun] = {}
+        self._reserved_tasks: set[str] = set()
         self._task_options: Dict[str, Dict[str, Any]] = {}
         self._cancelled_tasks: set[str] = set()
         self._seq: Dict[str, int] = {}
@@ -423,6 +441,11 @@ class TaskManager:
         self._subscribers: Dict[str, List[Tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = {}
         self._terminal_emitted: Dict[str, bool] = {}
 
+        # TaskManager is the single owner of approval toast notifications.
+        if self._notifier is None and getattr(self.broker, "_notifier", None) is not None:
+            self._notifier = self.broker._notifier
+        if callable(getattr(self.broker, "set_toast_emission_enabled", None)):
+            self.broker.set_toast_emission_enabled(False)
         self.broker.set_event_callback(self._on_broker_event)
         self.broker.set_task_stopped_checker(self._get_stop_reason)
 
@@ -435,19 +458,62 @@ class TaskManager:
             except Exception:
                 pass
 
-    def _acquire_warm_browser_manager(self, profile_mode: Optional[str] = None) -> Any:
+    def _acquire_browser_manager_for_task(
+        self,
+        profile_mode: Optional[str] = None,
+        *,
+        task_id: Optional[str] = None,
+        lease_timeout_s: float = 60.0,
+    ) -> Tuple[Any, bool]:
+        """Acquire a browser manager for ``task_id``.
+
+        Returns ``(manager, is_warm_leased)``. For ``isolated`` mode when another
+        task already holds the warm browser, spawns a dedicated isolated manager so
+        tasks never hijack or close each other's tabs. For ``persistent`` mode,
+        serializes ownership via a per-task lease until the owning task releases it.
+        """
         eff_mode = resolve_browser_profile_mode(profile_mode)
+        owner_tid = str(task_id or "").strip() or None
+        deadline = time.monotonic() + max(0.1, float(lease_timeout_s))
         to_close: Optional[Any] = None
-        with self._lock:
+
+        with self._warm_browser_cond:
             self._cancel_warm_browser_timer_locked()
             if (
-                self._warm_browser_manager is not None
-                and self._warm_browser_profile_mode == eff_mode
+                eff_mode == "isolated"
+                and owner_tid is not None
+                and self._warm_browser_owner is not None
+                and self._warm_browser_owner != owner_tid
             ):
-                return self._warm_browser_manager
-            to_close = self._warm_browser_manager
-            self._warm_browser_manager = None
-            self._warm_browser_profile_mode = None
+                spawn_dedicated = True
+            else:
+                spawn_dedicated = False
+                if owner_tid is not None:
+                    while self._warm_browser_owner is not None and self._warm_browser_owner != owner_tid:
+                        if owner_tid in self._cancelled_tasks or self._get_stop_reason_locked(owner_tid):
+                            raise RuntimeError("Task stopped while waiting for persistent browser lease.")
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError(
+                                f"Persistent browser profile is currently leased by task '{self._warm_browser_owner}'."
+                            )
+                        self._warm_browser_cond.wait(timeout=min(remaining, 0.25))
+                    self._warm_browser_owner = owner_tid
+                if (
+                    self._warm_browser_manager is not None
+                    and self._warm_browser_profile_mode == eff_mode
+                ):
+                    if owner_tid is not None:
+                        self._active_browser_tasks.add(owner_tid)
+                    return self._warm_browser_manager, True
+                to_close = self._warm_browser_manager
+                self._warm_browser_manager = None
+                self._warm_browser_profile_mode = None
+
+        if spawn_dedicated:
+            if callable(self._browser_manager_factory):
+                return self._browser_manager_factory(profile_mode="isolated"), False
+            return PlaywrightMCPManager(profile_mode="isolated"), False
 
         if to_close is not None:
             try:
@@ -455,20 +521,37 @@ class TaskManager:
             except Exception:
                 pass
 
-        if callable(self._browser_manager_factory):
-            mgr = self._browser_manager_factory(profile_mode=eff_mode)
-        else:
-            mgr = PlaywrightMCPManager(profile_mode=eff_mode)
-        with self._lock:
+        try:
+            if callable(self._browser_manager_factory):
+                mgr = self._browser_manager_factory(profile_mode=eff_mode)
+            else:
+                mgr = PlaywrightMCPManager(profile_mode=eff_mode)
+        except BaseException:
+            if owner_tid is not None:
+                with self._warm_browser_cond:
+                    if self._warm_browser_owner == owner_tid:
+                        self._warm_browser_owner = None
+                        self._active_browser_tasks.discard(owner_tid)
+                        self._warm_browser_cond.notify_all()
+            raise
+
+        with self._warm_browser_cond:
             self._warm_browser_manager = mgr
             self._warm_browser_profile_mode = eff_mode
+            if owner_tid is not None:
+                self._active_browser_tasks.add(owner_tid)
+            return mgr, True
+
+    def _acquire_warm_browser_manager(self, profile_mode: Optional[str] = None) -> Any:
+        """Backwards-compatible warm browser accessor returning the manager instance."""
+        mgr, _leased = self._acquire_browser_manager_for_task(profile_mode, task_id=None)
         return mgr
 
     def _close_warm_browser_if_idle(self) -> None:
         to_close: Optional[Any] = None
-        with self._lock:
+        with self._warm_browser_cond:
             self._warm_browser_idle_timer = None
-            if self._active_browser_tasks:
+            if self._active_browser_tasks or self._warm_browser_owner is not None:
                 return
             to_close = self._warm_browser_manager
             self._warm_browser_manager = None
@@ -481,9 +564,17 @@ class TaskManager:
 
     def _release_warm_browser_manager(self, tid: str) -> None:
         should_arm = False
-        with self._lock:
+        timer: Optional[threading.Timer] = None
+        with self._warm_browser_cond:
             self._active_browser_tasks.discard(tid)
-            if not self._active_browser_tasks and self._warm_browser_manager is not None:
+            if self._warm_browser_owner == tid:
+                self._warm_browser_owner = None
+                self._warm_browser_cond.notify_all()
+            if (
+                not self._active_browser_tasks
+                and self._warm_browser_owner is None
+                and self._warm_browser_manager is not None
+            ):
                 self._cancel_warm_browser_timer_locked()
                 timer = threading.Timer(self._warm_browser_idle_timeout_s, self._close_warm_browser_if_idle)
                 timer.daemon = True
@@ -492,13 +583,19 @@ class TaskManager:
         if should_arm and timer is not None:
             timer.start()
 
-    def close_warm_browser(self) -> bool:
-        """Close the warm Playwright MCP subprocess immediately (e.g. profile switch / sign-in / shutdown)."""
-        with self._lock:
+    def close_warm_browser(self, *, force: bool = False) -> bool:
+        """Close the warm Playwright MCP subprocess immediately when idle (or forced on shutdown)."""
+        with self._warm_browser_cond:
+            if not force and self._warm_browser_owner is not None:
+                return False
             self._cancel_warm_browser_timer_locked()
             mgr = self._warm_browser_manager
             self._warm_browser_manager = None
             self._warm_browser_profile_mode = None
+            if force:
+                self._warm_browser_owner = None
+                self._active_browser_tasks.clear()
+                self._warm_browser_cond.notify_all()
         if mgr is None:
             return False
         try:
@@ -511,11 +608,13 @@ class TaskManager:
             mgr = self._warm_browser_manager
             mode = self._warm_browser_profile_mode
             active = len(self._active_browser_tasks)
+            owner = self._warm_browser_owner
         return {
             "warm": mgr is not None,
             "connected": bool(mgr is not None and getattr(mgr, "is_connected", False)),
             "profile_mode": mode or resolve_browser_profile_mode(),
             "active_browser_tasks": active,
+            "lease_owner": owner,
         }
 
     def attach_default_runner(self, runner: Optional[TaskRunner]) -> None:
@@ -529,15 +628,19 @@ class TaskManager:
         with self._lock:
             self._event_broadcast_fn = fn
 
+    def _get_stop_reason_locked(self, task_id: str) -> Optional[str]:
+        tid = str(task_id or "").strip()
+        run = self._runs.get(tid)
+        if run is not None and run.stop_reason:
+            return run.stop_reason
+        if tid in self._cancelled_tasks:
+            return "task_cancelled"
+        return None
+
     def _get_stop_reason(self, task_id: str) -> Optional[str]:
         tid = str(task_id or "").strip()
         with self._lock:
-            run = self._runs.get(tid)
-            if run is not None and run.stop_reason:
-                return run.stop_reason
-            if tid in self._cancelled_tasks:
-                return "task_cancelled"
-        return None
+            return self._get_stop_reason_locked(tid)
 
     def _on_broker_event(self, payload: Dict[str, Any]) -> None:
         tid = str(payload.get("task_id") or "").strip()
@@ -597,11 +700,16 @@ class TaskManager:
         model = options.get("model") or None
         no_local_fallback = bool(options.get("no_local_fallback", False))
         p_chain, e_chain = self._chain_pair(model, api_tier=api_tier, deep=deep)
+        # Respect explicit opt-out: when enable_vision is False, never silently auto-inject vision tools.
+        eff_auto_enable_vision: Optional[bool] = False if options.get("enable_vision") is False else None
         warm_browser_mgr = None
+        close_browser_on_exit = True
         if enable_browser and self._default_runner is None and not callable(self._runner_factory):
-            warm_browser_mgr = self._acquire_warm_browser_manager(browser_profile_mode)
-            with self._lock:
-                self._active_browser_tasks.add(tid)
+            warm_browser_mgr, is_warm_leased = self._acquire_browser_manager_for_task(
+                browser_profile_mode,
+                task_id=tid,
+            )
+            close_browser_on_exit = not is_warm_leased
 
         if reuse_default and self._default_runner is not None:
             runner = self._default_runner
@@ -625,6 +733,7 @@ class TaskManager:
                 "enable_browser": enable_browser,
                 "enable_uia": enable_uia,
                 "enable_vision": enable_vision,
+                "auto_enable_vision": eff_auto_enable_vision,
                 "autonomy_mode": autonomy_mode,
                 "api_tier": api_tier,
                 "service_tier": service_tier,
@@ -660,13 +769,14 @@ class TaskManager:
             enable_browser=enable_browser,
             enable_uia=enable_uia,
             enable_vision=enable_vision,
+            auto_enable_vision=eff_auto_enable_vision,
             autonomy_mode=autonomy_mode,
             api_tier=api_tier,
             service_tier=service_tier,
             deep=deep,
             browser_profile_mode=browser_profile_mode,
             browser_manager=warm_browser_mgr,
-            close_browser_on_exit=(warm_browser_mgr is None),
+            close_browser_on_exit=close_browser_on_exit,
             enable_local_fallback=not no_local_fallback,
             on_event=self._make_runner_event_cb(tid),
         )
@@ -682,6 +792,17 @@ class TaskManager:
         ev["task_id"] = tid
         ev_type = ev["type"]
 
+        # Perform any SQLite enrichment outside self._lock to avoid lock contention/deadlocks.
+        db_row: Optional[Dict[str, Any]] = None
+        if ev_type == "done" and not ev.get("active_model"):
+            with self._lock:
+                already_done = bool(self._terminal_emitted.get(tid))
+            if not already_done:
+                try:
+                    db_row = self.store.get_task(tid, include_steps=False)
+                except Exception:
+                    db_row = None
+
         with self._lock:
             run = self._runs.get(tid)
             if ev_type == "done":
@@ -694,17 +815,12 @@ class TaskManager:
                 opts_snap = dict(self._task_options.get(tid) or {})
                 if opts_snap.get("chat_session_id") and not ev.get("chat_session_id"):
                     ev["chat_session_id"] = opts_snap["chat_session_id"]
-                if not ev.get("active_model"):
-                    try:
-                        t_row = self.store.get_task(tid, include_steps=False)
-                    except Exception:
-                        t_row = None
-                    if t_row:
-                        ev["active_model"] = str(t_row.get("active_model") or "")
-                        if ev.get("status") == "completed" and not ev.get("final_output"):
-                            ev["final_output"] = redact_secrets(str(t_row.get("final_output") or ""))
-                        elif ev.get("status") == "failed" and not ev.get("error"):
-                            ev["error"] = redact_secrets(str(t_row.get("error_summary") or ""))
+                if db_row is not None and not ev.get("active_model"):
+                    ev["active_model"] = str(db_row.get("active_model") or "")
+                    if ev.get("status") == "completed" and not ev.get("final_output"):
+                        ev["final_output"] = redact_secrets(str(db_row.get("final_output") or ""))
+                    elif ev.get("status") == "failed" and not ev.get("error"):
+                        ev["error"] = redact_secrets(str(db_row.get("error_summary") or ""))
             elif ev_type == "planning":
                 if run is not None:
                     run.planning = True
@@ -840,7 +956,7 @@ class TaskManager:
             cancelled = tid in self._cancelled_tasks or (
                 str(data.get("error_summary") or "").strip().lower().startswith("cancelled by user")
             )
-            opts = dict(self._task_options.get(tid) or {})
+            opts = dict(self._task_options.get(tid) or data.get("options") or {})
 
         raw_status = str(data.get("status") or "pending")
         if pending is not None:
@@ -887,6 +1003,7 @@ class TaskManager:
             self._cancelled_tasks.discard(tid)
             self._terminal_emitted[tid] = False
             self._runs[tid] = run
+            self._reserved_tasks.discard(tid)
 
         def _worker() -> None:
             final_task: Optional[Dict[str, Any]] = None
@@ -963,6 +1080,10 @@ class TaskManager:
                         )
                 if stop_reason != "task_paused" and str((final_task or {}).get("status") or "").lower() != "paused":
                     self.broker.clear_task_state(tid)
+                try:
+                    self.store.close()
+                except Exception:
+                    pass
 
         thread = threading.Thread(target=_worker, daemon=True, name=f"jarvis-task-{tid}")
         run.thread = thread
@@ -1017,18 +1138,52 @@ class TaskManager:
             "chat_session_id": (str(chat_session_id).strip() if chat_session_id else None),
         }
         p_chain, _e_chain = self._chain_pair(options["model"], api_tier=eff_api_tier, deep=bool(deep))
-        created = self.store.create_task(
-            clean_goal,
-            active_model=p_chain[0],
-            task_id=task_id,
-            status="pending",
-        )
-        tid = created["task_id"]
-        with self._lock:
-            self._task_options[tid] = options
-        self.broker.set_task_autonomy_mode(tid, eff_autonomy)
-        runner = self._build_runner(tid, options, reuse_default=False)
-        self._spawn_worker(tid, runner, options)
+        explicit_tid = str(task_id).strip() if task_id else None
+        if explicit_tid:
+            with self._lock:
+                existing_run = self._runs.get(explicit_tid)
+                is_active = (
+                    (existing_run is not None and existing_run.thread is not None and existing_run.thread.is_alive())
+                    or explicit_tid in self._reserved_tasks
+                )
+                if is_active:
+                    existing_row = None
+                else:
+                    self._reserved_tasks.add(explicit_tid)
+            if is_active:
+                existing_row = self.store.get_task(explicit_tid, include_steps=True)
+                enriched = self.enrich_task(existing_row) if existing_row else {"task_id": explicit_tid, "status": "running", "display_status": "running"}
+                return {
+                    "ok": True,
+                    "task_id": explicit_tid,
+                    "status": enriched.get("status", "running"),
+                    "display_status": enriched.get("display_status", "running"),
+                    "already_running": True,
+                    "task": enriched,
+                }
+
+        tid: Optional[str] = explicit_tid
+        try:
+            created = self.store.create_task(
+                clean_goal,
+                active_model=p_chain[0],
+                task_id=explicit_tid,
+                status="pending",
+                options=options,
+            )
+            tid = created["task_id"]
+            with self._lock:
+                self._reserved_tasks.add(tid)
+                self._task_options[tid] = options
+            self.broker.set_task_autonomy_mode(tid, eff_autonomy)
+            runner = self._build_runner(tid, options, reuse_default=False)
+            self._spawn_worker(tid, runner, options)
+        except BaseException:
+            if tid:
+                with self._lock:
+                    self._reserved_tasks.discard(tid)
+                self._release_warm_browser_manager(tid)
+            raise
         detail = self.get_task_detail(tid)
         task_obj = detail["task"] if detail else self.enrich_task(created)
         return {
@@ -1060,7 +1215,18 @@ class TaskManager:
         if existing is None:
             raise KeyError(f"Task not found: {tid}")
 
-        if self.is_task_running(tid):
+        # Atomically check & reserve task_id under self._lock so concurrent calls never spawn two workers.
+        with self._lock:
+            run = self._runs.get(tid)
+            already_active = (
+                (run is not None and run.thread is not None and run.thread.is_alive())
+                or tid in self._reserved_tasks
+            )
+            if not already_active:
+                self._reserved_tasks.add(tid)
+                saved_opts = dict(self._task_options.get(tid) or existing.get("options") or {})
+
+        if already_active:
             enriched = self.enrich_task(existing)
             return {
                 "ok": True,
@@ -1071,48 +1237,52 @@ class TaskManager:
                 "task": enriched,
             }
 
-        with self._lock:
-            saved_opts = dict(self._task_options.get(tid) or {})
-        eff_autonomy = (
-            normalize_autonomy_mode(autonomy_mode, strict_validation=True)
-            if autonomy_mode is not None and str(autonomy_mode).strip()
-            else str(saved_opts.get("autonomy_mode") or self.broker.get_default_autonomy_mode())
-        )
-        eff_api_tier = resolve_api_tier(api_tier if api_tier is not None else saved_opts.get("api_tier"))
-        if service_tier is not None and str(service_tier).strip():
-            eff_service_tier = normalize_service_tier(service_tier, strict_validation=True)
-        elif saved_opts.get("service_tier"):
-            eff_service_tier = saved_opts.get("service_tier")
-        else:
-            eff_service_tier = "priority" if eff_api_tier == "paid_priority" else None
-        eff_browser_profile = resolve_browser_profile_mode(
-            browser_profile_mode if browser_profile_mode is not None else saved_opts.get("browser_profile_mode")
-        )
-        options = {
-            "enable_browser": saved_opts.get("enable_browser", False) if enable_browser is None else bool(enable_browser),
-            "enable_uia": saved_opts.get("enable_uia", False) if enable_uia is None else bool(enable_uia),
-            "enable_vision": saved_opts.get("enable_vision", False) if enable_vision is None else bool(enable_vision),
-            "autonomy_mode": eff_autonomy,
-            "api_tier": eff_api_tier,
-            "service_tier": eff_service_tier,
-            "deep": saved_opts.get("deep", False) if deep is None else bool(deep),
-            "browser_profile_mode": eff_browser_profile,
-            "model": saved_opts.get("model") if model is None else (str(model).strip() or None),
-            "no_local_fallback": (
-                saved_opts.get("no_local_fallback", False)
-                if no_local_fallback is None
-                else bool(no_local_fallback)
-            ),
-            "chat_session_id": saved_opts.get("chat_session_id"),
-        }
-        with self._lock:
-            self._task_options[tid] = options
-            self._cancelled_tasks.discard(tid)
-        self.broker.set_task_autonomy_mode(tid, eff_autonomy)
+        try:
+            eff_autonomy = (
+                normalize_autonomy_mode(autonomy_mode, strict_validation=True)
+                if autonomy_mode is not None and str(autonomy_mode).strip()
+                else str(saved_opts.get("autonomy_mode") or self.broker.get_default_autonomy_mode())
+            )
+            eff_api_tier = resolve_api_tier(api_tier if api_tier is not None else saved_opts.get("api_tier"))
+            if service_tier is not None and str(service_tier).strip():
+                eff_service_tier = normalize_service_tier(service_tier, strict_validation=True)
+            elif saved_opts.get("service_tier"):
+                eff_service_tier = saved_opts.get("service_tier")
+            else:
+                eff_service_tier = "priority" if eff_api_tier == "paid_priority" else None
+            eff_browser_profile = resolve_browser_profile_mode(
+                browser_profile_mode if browser_profile_mode is not None else saved_opts.get("browser_profile_mode")
+            )
+            options = {
+                "enable_browser": saved_opts.get("enable_browser", False) if enable_browser is None else bool(enable_browser),
+                "enable_uia": saved_opts.get("enable_uia", False) if enable_uia is None else bool(enable_uia),
+                "enable_vision": saved_opts.get("enable_vision", False) if enable_vision is None else bool(enable_vision),
+                "autonomy_mode": eff_autonomy,
+                "api_tier": eff_api_tier,
+                "service_tier": eff_service_tier,
+                "deep": saved_opts.get("deep", False) if deep is None else bool(deep),
+                "browser_profile_mode": eff_browser_profile,
+                "model": saved_opts.get("model") if model is None else (str(model).strip() or None),
+                "no_local_fallback": (
+                    saved_opts.get("no_local_fallback", False)
+                    if no_local_fallback is None
+                    else bool(no_local_fallback)
+                ),
+                "chat_session_id": saved_opts.get("chat_session_id"),
+            }
+            with self._lock:
+                self._task_options[tid] = options
+                self._cancelled_tasks.discard(tid)
+            self.broker.set_task_autonomy_mode(tid, eff_autonomy)
 
-        updated = self.store.update_task(tid, status="running", error_summary="")
-        runner = self._build_runner(tid, options, reuse_default=(self._default_runner is not None))
-        self._spawn_worker(tid, runner, options)
+            updated = self.store.update_task(tid, status="running", error_summary="", options=options)
+            runner = self._build_runner(tid, options, reuse_default=(self._default_runner is not None))
+            self._spawn_worker(tid, runner, options)
+        except BaseException:
+            with self._lock:
+                self._reserved_tasks.discard(tid)
+            self._release_warm_browser_manager(tid)
+            raise
         enriched = self.enrich_task(updated)
         return {
             "ok": True,
@@ -1213,13 +1383,8 @@ class TaskManager:
         if pending is None:
             return None
 
-        norm = _normalize_voice_text(text)
-        if not norm:
-            return None
-
-        has_deny = bool(_TASK_VOICE_DENY_RE.search(norm))
-        has_approve = bool(_TASK_VOICE_APPROVE_RE.search(norm))
-        if (has_deny and has_approve) or (not has_deny and not has_approve):
+        decision = parse_voice_decision(text)
+        if decision is None:
             return None
 
         tid = str(pending.get("task_id") or "").strip()
@@ -1227,7 +1392,7 @@ class TaskManager:
         tool = str(pending.get("tool") or "action").strip()
         tier = str(pending.get("tier") or HIGH_RISK).strip().upper()
 
-        if has_deny:
+        if decision == "deny":
             resolved = self.resolve_approval(
                 tid,
                 aid,
@@ -1331,7 +1496,7 @@ class TaskManager:
             if th is not None and th.is_alive():
                 th.join(timeout=max(0.1, float(join_timeout)))
 
-        self.close_warm_browser()
+        self.close_warm_browser(force=True)
 
 
 _MANAGER_LOCK = threading.Lock()

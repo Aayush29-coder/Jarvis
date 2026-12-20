@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from main import Priority
+from jarvis.core.types import MISSING_GEMINI_KEY_ERROR, Priority
 from jarvis import __version__ as APP_VERSION
 from jarvis.core import paths
 from jarvis.engine.task_manager import parse_task_command
@@ -813,7 +813,6 @@ def create_app(jarvis) -> FastAPI:
                 "source": "local_llm",
             }
         if not getattr(jarvis, "api_key_ready", False) or getattr(jarvis, "client", None) is None:
-            from main import MISSING_GEMINI_KEY_ERROR
             jarvis.log_and_broadcast("LiveLoop", MISSING_GEMINI_KEY_ERROR)
             return {"ok": False, "error": MISSING_GEMINI_KEY_ERROR}
         from jarvis.core.model_router import (
@@ -1428,6 +1427,10 @@ def create_app(jarvis) -> FastAPI:
         except Exception as exc:
             return JSONResponse({"ok": False, "error": redact_secrets(str(exc))}, status_code=500)
 
+    @app.get("/api/health")
+    async def api_health():
+        return {"ok": True, "app": "jarvis", "version": APP_VERSION}
+
     @app.get("/api/memory/ping")
     async def api_memory_ping(request: Request):
         from jarvis.memory.ai_memory_bridge import verify_bridge_token
@@ -1448,7 +1451,7 @@ def create_app(jarvis) -> FastAPI:
         return {
             "ok": True,
             "has_token": bool(tok),
-            "bridge_url": f"http://127.0.0.1:{port}",
+            "bridge_url": f"http://127.0.0.1:{getattr(app.state, 'server_port', port)}",
             "extension_path": str(paths.APP_DIR / "browser_extension"),
             "total_threads": stats["total_threads"],
             "total_messages": stats["total_messages"],
@@ -1547,6 +1550,10 @@ def create_app(jarvis) -> FastAPI:
             )
         if sys.platform == "win32":
             subprocess.Popen(["explorer", str(ext_dir)], creationflags=0x08000000)
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(ext_dir)])
+        else:
+            subprocess.Popen(["xdg-open", str(ext_dir)])
         return {"ok": True, "path": str(ext_dir)}
 
     class AutonomySettingsPayload(BaseModel):
