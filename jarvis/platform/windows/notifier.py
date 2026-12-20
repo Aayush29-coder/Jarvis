@@ -418,6 +418,10 @@ class WindowsNotifier:
             on_activated=_on_activated,
         )
 
+    def reset(self) -> None:
+        """Reset cached toaster singleton state."""
+        reset_windows_notifier()
+
 
 _NOTIFIER_LOCK = threading.Lock()
 _DEFAULT_NOTIFIER: Optional[WindowsNotifier] = None

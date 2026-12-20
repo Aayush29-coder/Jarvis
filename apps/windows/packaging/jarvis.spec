@@ -7,11 +7,11 @@ import sys
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules, copy_metadata
 
 IS_WINDOWS = sys.platform == "win32"
-ROOT_DIR = os.path.abspath(os.path.join(SPECPATH, ".."))
+ROOT_DIR = os.path.abspath(os.path.join(SPECPATH, "..", "..", ".."))
 
 block_cipher = None
 
-datas = [(os.path.join(ROOT_DIR, "ui"), "ui")]
+datas = [(os.path.join(ROOT_DIR, "apps", "windows", "ui"), "ui")]
 if os.path.exists(os.path.join(ROOT_DIR, "config", "default_procedures.json")):
     datas.append((os.path.join(ROOT_DIR, "config", "default_procedures.json"), "config"))
 for _model_rel in ("models/gesture_recognizer.task", "models/hand_landmarker.task"):
@@ -52,10 +52,16 @@ hiddenimports = [
     "jarvis.engine.task_manager",
     "jarvis.engine.tools_adapter",
     "jarvis.engine.browser_mcp",
-    "jarvis.engine.uia_tools",
     "jarvis.engine.hud_broker",
     "jarvis.engine.vision_tools",
-    "jarvis.desktop.notifier",
+    "jarvis.platform",
+    "jarvis.platform.base",
+    "jarvis.platform.windows",
+    "jarvis.platform.windows.uia",
+    "jarvis.platform.windows.notifier",
+    "jarvis.platform.windows.vault_dpapi",
+    "jarvis.platform.windows.system",
+    "apps.windows.shell.hud",
 ]
 
 if IS_WINDOWS:

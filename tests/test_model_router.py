@@ -333,8 +333,8 @@ def test_settings_hud_command_and_cloud_turn_integration(
 
     # UI wiring checks
     root = Path(__file__).resolve().parent.parent
-    hud_html = (root / "ui" / "hud.html").read_text(encoding="utf-8")
-    app_js = (root / "ui" / "app.js").read_text(encoding="utf-8")
+    hud_html = (root / "apps" / "windows" / "ui" / "hud.html").read_text(encoding="utf-8")
+    app_js = (root / "apps" / "windows" / "ui" / "app.js").read_text(encoding="utf-8")
     assert "Cloud Model Mode" in hud_html
     assert 'id="setCloudModelMode"' in hud_html
     for label in ("Auto (Recommended)", "Fast · 3.5 Flash-Lite", "Balanced · 4 Hydrogen", "Deep · 4 Carbon"):

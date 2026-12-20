@@ -12,7 +12,8 @@ from typing import Any, Dict, List
 import pytest
 
 from jarvis.core import paths
-from jarvis.engine import browser_mcp, uia_tools
+from jarvis.engine import browser_mcp
+from jarvis.platform.windows import uia as uia_tools
 from jarvis.engine.checkpoint_store import CheckpointStore
 from jarvis.engine.hud_broker import HudPermissionBroker
 from jarvis.engine.task_manager import TaskManager

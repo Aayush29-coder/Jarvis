@@ -15,7 +15,8 @@ from typing import Any, Dict, List, Optional
 
 import pytest
 
-from jarvis.engine import browser_mcp, uia_tools
+from jarvis.engine import browser_mcp
+from jarvis.platform.windows import uia as uia_tools
 from jarvis.engine.checkpoint_store import CheckpointStore
 from jarvis.engine.interactions_client import InteractionResult, InteractionsClient, ToolCallEvent
 from jarvis.engine.task_runner import TaskRunner, _cli_main, _should_skip_verify_llm

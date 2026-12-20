@@ -752,9 +752,9 @@ def test_api_cli_auto_enable_vision_and_hud_badges(isolated_data_dir: Path, monk
     assert any(e["type"] == "vision_auto_enabled" for e in emitted)
 
     # 5) HUD markup/JS/CSS badges & Vision checkbox (zero inline onclick)
-    hud_html = (_ROOT / "ui" / "hud.html").read_text(encoding="utf-8")
-    app_js = (_ROOT / "ui" / "app.js").read_text(encoding="utf-8")
-    app_css = (_ROOT / "ui" / "app.css").read_text(encoding="utf-8")
+    hud_html = (_ROOT / "apps" / "windows" / "ui" / "hud.html").read_text(encoding="utf-8")
+    app_js = (_ROOT / "apps" / "windows" / "ui" / "app.js").read_text(encoding="utf-8")
+    app_css = (_ROOT / "apps" / "windows" / "ui" / "app.css").read_text(encoding="utf-8")
 
     assert "onclick=" not in hud_html.lower()
     assert 'id="taskEnableVision"' in hud_html

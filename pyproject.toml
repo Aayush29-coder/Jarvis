@@ -58,10 +58,13 @@ voice = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-v --tb=short"
+markers = [
+    "windows: tests that require Windows-only APIs (DPAPI, Win32 COM, mutexes, UIA, toasts)",
+]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["jarvis*"]
+include = ["jarvis*", "apps*"]
 
 [tool.setuptools]
-py-modules = ["main", "tray"]
+py-modules = ["main"]

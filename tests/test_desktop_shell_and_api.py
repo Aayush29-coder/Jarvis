@@ -4,7 +4,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 import pytest
 
-from jarvis.desktop import hud
+from apps.windows.shell import hud
 from jarvis.memory import memory, procedures
 from main import JarvisCore
 from jarvis.core.server import create_app
@@ -125,6 +125,7 @@ def test_window_state_persistence_and_offscreen_clamping(isolated_data_dir: Path
     assert 0 <= restored["y"] <= 1080 - 620
 
 
+@pytest.mark.windows
 def test_hud_win32_job_object_cleanup_and_tcp_readiness() -> None:
     import ctypes
     from ctypes import wintypes
@@ -169,6 +170,7 @@ def test_hud_win32_job_object_cleanup_and_tcp_readiness() -> None:
         srv.close()
 
 
+@pytest.mark.windows
 def test_hud_job_object_struct_size_and_exception_safety(
     isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -248,11 +250,12 @@ def test_backend_dispatch_and_uvicorn_log_config(monkeypatch: pytest.MonkeyPatch
     assert cfg.use_colors is False
 
 
+@pytest.mark.windows
 def test_tray_shares_session_token_and_command_succeeds(
     isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import main as main_mod
-    from jarvis.desktop import tray as tray_mod
+    from apps.windows.shell import tray as tray_mod
     from jarvis.security import secrets_manager as sm
 
     monkeypatch.delenv("JARVIS_SESSION_TOKEN", raising=False)
@@ -334,6 +337,7 @@ def test_tray_shares_session_token_and_command_succeeds(
         captured_api["token"] = inst.get_session_token()
         return inst
 
+    monkeypatch.setattr(hud, "_acquire_hud_single_instance_mutex", lambda: (True, None))
     monkeypatch.setattr(hud, "_probe_tcp_port", lambda **kw: True)
     monkeypatch.setattr(hud, "HudApi", _capture_api)
     monkeypatch.setattr(hud.webview, "screens", [])
@@ -377,7 +381,7 @@ def test_tray_shares_session_token_and_command_succeeds(
 
 
 def test_ui_app_js_surfaces_detail_and_http_status() -> None:
-    app_js = (Path(__file__).resolve().parent.parent / "ui" / "app.js").read_text(encoding="utf-8")
+    app_js = (Path(__file__).resolve().parent.parent / "apps" / "windows" / "ui" / "app.js").read_text(encoding="utf-8")
     assert "function formatApiError(" in app_js
     assert "data.error" in app_js
     assert "data.detail" in app_js
@@ -740,8 +744,8 @@ def test_hud_js_api_modes_dimensions_and_window_controls(
 
     # Confirm frameless config and zero pure #FFFFFF surfaces in CSS
     root = Path(__file__).resolve().parent.parent
-    hud_src = (root / "jarvis" / "desktop" / "hud.py").read_text(encoding="utf-8")
-    css_src = (root / "ui" / "app.css").read_text(encoding="utf-8")
+    hud_src = (root / "apps" / "windows" / "shell" / "hud.py").read_text(encoding="utf-8")
+    css_src = (root / "apps" / "windows" / "ui" / "app.css").read_text(encoding="utf-8")
     assert '"frameless": True' in hud_src
     assert '"easy_drag": False' in hud_src
     assert "DWMWA_WINDOW_CORNER_PREFERENCE" in hud_src
@@ -750,16 +754,17 @@ def test_hud_js_api_modes_dimensions_and_window_controls(
     assert "https://" not in css_src.lower()
 
 
+@pytest.mark.windows
 def test_no_eager_com_uia_toast_imports_before_webview_start() -> None:
     import subprocess
     import sys
 
     script = (
         "import sys\n"
-        "import jarvis.desktop.hud\n"
+        "import apps.windows.shell.hud\n"
         "import jarvis.tools.actions\n"
-        "import jarvis.desktop.notifier\n"
-        "forbidden = ['pywinauto', 'comtypes', 'uiautomation', 'jarvis.engine.uia_tools', 'windows_toasts']\n"
+        "import jarvis.platform.windows.notifier\n"
+        "forbidden = ['pywinauto', 'comtypes', 'uiautomation', 'jarvis.platform.windows.uia', 'windows_toasts']\n"
         "loaded = [m for m in forbidden if m in sys.modules]\n"
         "loaded += [m for m in sys.modules if m == 'winrt' or m.startswith('winrt.')]\n"
         "assert not loaded, f'Eager COM/UIA/toast imports found: {loaded}'\n"
@@ -906,13 +911,14 @@ def test_hud_webview2_storage_http_wait_and_boot_log(
     assert start_called == []
 
 
+@pytest.mark.windows
 def test_main_single_instance_mutex_and_hud_notifier_thread_isolation(
     isolated_data_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import ctypes
     import threading
     import main as main_mod
-    from jarvis.desktop import notifier as notifier_mod
+    from jarvis.platform.windows import notifier as notifier_mod
 
     # 1) Second acquire on same named mutex returns (False, None) cleanly
     mname = rf"Local\JarvisTestMutex_{isolated_data_dir.name}"

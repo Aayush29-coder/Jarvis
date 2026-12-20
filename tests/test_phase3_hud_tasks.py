@@ -678,9 +678,9 @@ def test_chat_routing_keeps_simple_chat_fast_and_dispatches_tasks(isolated_data_
 
 
 def test_hud_task_panel_and_approval_controls_present() -> None:
-    hud_html = (_ROOT / "ui" / "hud.html").read_text(encoding="utf-8")
-    app_js = (_ROOT / "ui" / "app.js").read_text(encoding="utf-8")
-    app_css = (_ROOT / "ui" / "app.css").read_text(encoding="utf-8")
+    hud_html = (_ROOT / "apps" / "windows" / "ui" / "hud.html").read_text(encoding="utf-8")
+    app_js = (_ROOT / "apps" / "windows" / "ui" / "app.js").read_text(encoding="utf-8")
+    app_css = (_ROOT / "apps" / "windows" / "ui" / "app.css").read_text(encoding="utf-8")
 
     for html_id in (
         "viewTasks",
@@ -698,7 +698,7 @@ def test_hud_task_panel_and_approval_controls_present() -> None:
         "chatActiveTaskBar",
         "navTasksBadge",
     ):
-        assert f'id="{html_id}"' in hud_html, f"Missing element id={html_id} in ui/hud.html"
+        assert f'id="{html_id}"' in hud_html, f"Missing element id={html_id} in apps/windows/ui/hud.html"
 
     # Zero inline onclick handlers (strict CSP)
     assert "onclick=" not in hud_html.lower()

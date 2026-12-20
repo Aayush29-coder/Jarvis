@@ -1,5 +1,5 @@
 ; Inno Setup 7 script for Jarvis Local Desktop Assistant
-; Build relative to the repository root: iscc packaging\jarvis.iss
+; Build relative to the repository root: iscc apps\windows\packaging\jarvis.iss
 
 #define MyAppName "Jarvis"
 #define MyAppVersion "1.1.0"
@@ -25,9 +25,9 @@ DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 
 ; Output & licensing (strictly relative to repo root)
-OutputDir=..\release
+OutputDir=..\..\..\release
 OutputBaseFilename=JarvisSetup-v{#MyAppVersion}
-LicenseFile=..\LICENSE
+LicenseFile=..\..\..\LICENSE
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
 
@@ -48,8 +48,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "..\dist\Jarvis\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\..\dist\Jarvis\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\..\..\THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"

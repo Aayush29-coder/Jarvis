@@ -32,7 +32,7 @@ import urllib.request
 import webview
 
 if not getattr(sys, "frozen", False):
-    _PROJECT_ROOT = Path(__file__).resolve().parents[2]
+    _PROJECT_ROOT = Path(__file__).resolve().parents[3]
     if str(_PROJECT_ROOT) not in sys.path:
         sys.path.insert(0, str(_PROJECT_ROOT))
 
@@ -71,7 +71,7 @@ _WEBVIEW_LOG_HANDLER_TAG = "_jarvis_hud_boot_handler"
 _COM_AUDIT_MODULES: Tuple[str, ...] = (
     "pywinauto",
     "comtypes",
-    "jarvis.engine.uia_tools",
+    "jarvis.platform.windows.uia",
     "windows_toasts",
     "winrt",
 )
@@ -105,7 +105,7 @@ MODE_DIMENSIONS: Dict[str, Tuple[int, int]] = {
     "workspace": (WORKSPACE_WIDTH, WORKSPACE_HEIGHT),
 }
 
-# Surface backgrounds synced with ui/app.css (no pure white)
+# Surface backgrounds synced with apps/windows/ui/app.css (no pure white)
 BG_DARK = "#1C1B19"
 BG_LIGHT = "#F7F6F2"
 

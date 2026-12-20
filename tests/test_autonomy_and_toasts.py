@@ -14,7 +14,7 @@ import pytest
 
 from jarvis.core.server import create_app
 from jarvis.core.settings_store import load_settings
-from jarvis.desktop.notifier import WindowsNotifier
+from jarvis.platform.windows.notifier import WindowsNotifier
 from jarvis.engine.checkpoint_store import CheckpointStore
 from jarvis.engine.hud_broker import HighRiskConfirmationError, HudPermissionBroker
 from jarvis.engine.interactions_client import InteractionsClient
@@ -461,15 +461,15 @@ def test_autonomy_api_cli_hud_and_packaging_spec(isolated_data_dir: Path, monkey
         mgr.shutdown()
 
     # PyInstaller spec & requirements include windows-toasts / winrt
-    spec_text = (_ROOT / "packaging" / "jarvis.spec").read_text(encoding="utf-8")
+    spec_text = (_ROOT / "apps" / "windows" / "packaging" / "jarvis.spec").read_text(encoding="utf-8")
     req_text = (_ROOT / "requirements.txt").read_text(encoding="utf-8")
     assert "windows_toasts" in spec_text
     assert "winrt" in spec_text
     assert "windows-toasts" in req_text
 
     # HUD controls present with strict CSP (no inline onclick)
-    hud_html = (_ROOT / "ui" / "hud.html").read_text(encoding="utf-8")
-    app_js = (_ROOT / "ui" / "app.js").read_text(encoding="utf-8")
+    hud_html = (_ROOT / "apps" / "windows" / "ui" / "hud.html").read_text(encoding="utf-8")
+    app_js = (_ROOT / "apps" / "windows" / "ui" / "app.js").read_text(encoding="utf-8")
     assert "onclick=" not in hud_html.lower()
     for el_id in (
         "globalAutonomySelect",

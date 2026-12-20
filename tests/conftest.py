@@ -10,6 +10,24 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    """Register platform markers so cross-platform test runs stay warning-free."""
+    config.addinivalue_line(
+        "markers",
+        "windows: mark test as requiring Windows-only APIs (auto-skipped off win32).",
+    )
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Auto-skip tests marked ``@pytest.mark.windows`` on non-Windows platforms."""
+    if sys.platform == "win32":
+        return
+    skip_win = pytest.mark.skip(reason="Windows-only test (sys.platform != 'win32')")
+    for item in items:
+        if "windows" in item.keywords:
+            item.add_marker(skip_win)
+
+
 def pytest_addoption(parser: pytest.Parser) -> None:
     """Register optional --live-llm flag for behavioral accuracy evals."""
     parser.addoption(

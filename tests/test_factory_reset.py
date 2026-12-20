@@ -12,7 +12,7 @@ import pytest
 
 from jarvis.core import flight_recorder, reset, settings_store
 from jarvis.core.server import create_app
-from jarvis.desktop import hud
+from apps.windows.shell import hud
 from jarvis.memory import ai_memory_bridge as amb
 from jarvis.memory import memory, waterfall
 from jarvis.security import secrets_manager as sm

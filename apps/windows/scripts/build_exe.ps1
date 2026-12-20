@@ -3,7 +3,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$RepoRoot = Split-Path -Parent $PSScriptRoot
+$RepoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 Set-Location $RepoRoot
 
 if ((Test-Path ".\.venv\Scripts\Activate.ps1") -and (Test-Path ".\.venv\Scripts\pyinstaller.exe")) {
@@ -29,7 +29,7 @@ if ($DebugConsole) {
     Write-Host "Building release bundle (console hidden)..." -ForegroundColor Cyan
 }
 
-python -m PyInstaller --noconfirm --distpath dist --workpath build packaging\jarvis.spec
+python -m PyInstaller --noconfirm --distpath dist --workpath build apps\windows\packaging\jarvis.spec
 if ($LASTEXITCODE -ne 0) {
     Write-Error "PyInstaller build failed."
     exit $LASTEXITCODE

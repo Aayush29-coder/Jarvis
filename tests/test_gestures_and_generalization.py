@@ -568,7 +568,7 @@ def test_one_euro_filter_3d_metric_pinch_monotonic_ts_and_packaging(
     with pytest.raises(FileNotFoundError, match="gesture_recognizer.task"):
         gestures._get_gesture_model_bytes()
 
-    spec_text = (Path(__file__).resolve().parent.parent / "packaging" / "jarvis.spec").read_text(encoding="utf-8")
+    spec_text = (Path(__file__).resolve().parent.parent / "apps" / "windows" / "packaging" / "jarvis.spec").read_text(encoding="utf-8")
     assert "models/gesture_recognizer.task" in spec_text
     assert '"mediapipe"' in spec_text
 

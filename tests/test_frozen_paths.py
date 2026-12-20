@@ -44,14 +44,14 @@ def test_main_hud_dispatch_preserves_session_token_before_pop() -> None:
     script = (
         "import os, runpy, sys, types\n"
         "captured = {}\n"
-        "fake_hud = types.ModuleType('jarvis.desktop.hud')\n"
+        "fake_hud = types.ModuleType('apps.windows.shell.hud')\n"
         "def _fake_hud_main():\n"
         "    captured['token'] = os.environ.get('JARVIS_SESSION_TOKEN', '')\n"
         "    captured['uvicorn_loaded'] = 'uvicorn' in sys.modules\n"
         "fake_hud.main = _fake_hud_main\n"
-        "import jarvis, jarvis.desktop\n"
-        "jarvis.desktop.hud = fake_hud\n"
-        "sys.modules['jarvis.desktop.hud'] = fake_hud\n"
+        "import apps, apps.windows, apps.windows.shell\n"
+        "apps.windows.shell.hud = fake_hud\n"
+        "sys.modules['apps.windows.shell.hud'] = fake_hud\n"
         "sys.argv = ['Jarvis.exe', '--hud']\n"
         "exit_code = None\n"
         "try:\n"
@@ -315,7 +315,7 @@ def test_probe_is_jarvis_running_recognizes_health_and_legacy_ping() -> None:
 
 
 def test_hud_resolve_server_port_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
-    from jarvis.desktop import hud
+    from apps.windows.shell import hud
 
     monkeypatch.delenv("JARVIS_SERVER_PORT", raising=False)
     assert hud._resolve_server_port() == 8000

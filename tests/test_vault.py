@@ -4,6 +4,8 @@ from pathlib import Path
 import pytest
 import jarvis.security.secrets_manager as sm
 
+pytestmark = pytest.mark.windows
+
 
 def test_vault_roundtrip_and_no_plaintext(isolated_data_dir: Path) -> None:
     secret_val = "VAULT_SECRET_VALUE_998877"

@@ -1,5 +1,5 @@
 $ErrorActionPreference = "Stop"
-$JarvisDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+$JarvisDir = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 Set-Location $JarvisDir
 
 Write-Host "[1/3] Installing Python dependencies..." -ForegroundColor Cyan
@@ -13,7 +13,7 @@ $shortcutPath = Join-Path $startupDir "JarvisAssistant.lnk"
 $wsh = New-Object -ComObject WScript.Shell
 $sc = $wsh.CreateShortcut($shortcutPath)
 $sc.TargetPath = $pyw.Trim()
-$sc.Arguments = "`"$JarvisDir\tray.py`""
+$sc.Arguments = "`"$JarvisDir\apps\windows\shell\tray.py`""
 $sc.WorkingDirectory = $JarvisDir
 $sc.WindowStyle = 7
 $sc.Description = "Jarvis Autonomous Windows Assistant"
@@ -27,7 +27,7 @@ Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.ex
         $cmd = $_.CommandLine
         $cmd -and (
             ($cmd -match $jarvisDirPattern -and $cmd -match '(?i)(?:^|[\s"\x27\\/])(?:main|tray|hud|status_dot)\.py(?:$|[\s"\x27])') -or
-            $cmd -match '(?i)(?:^|[\s"\x27\\/])jarvis[\\/]desktop[\\/](?:tray|hud|status_dot)\.py(?:$|[\s"\x27])' -or
+            $cmd -match '(?i)(?:^|[\s"\x27\\/])apps[\\/]windows[\\/]shell[\\/](?:tray|hud|status_dot)\.py(?:$|[\s"\x27])' -or
             $cmd -match '(?i)(?:^|[\s"\x27])tray\.py(?:$|[\s"\x27])'
         )
     } |

@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from google.genai import types
 import pytest
 
-from jarvis.audio.device_watcher import (
+from jarvis.voice.device_watcher import (
     AudioChangeEvent,
     AudioDeviceSnapshot,
     AudioDeviceWatcher,
@@ -45,6 +45,7 @@ def test_audio_disconnect_error_detection() -> None:
     assert is_audio_disconnect_error(ValueError("completely unrelated error")) is False
 
 
+@pytest.mark.windows
 def test_audio_device_watcher_debounces_and_reinitializes_in_order() -> None:
     events: List[str] = []
     received: List[AudioChangeEvent] = []
@@ -118,6 +119,7 @@ def test_audio_device_watcher_debounces_and_reinitializes_in_order() -> None:
     watcher.stop()
 
 
+@pytest.mark.windows
 def test_audio_device_watcher_poll_fallback_and_disconnect_recovery() -> None:
     swapped = threading.Event()
     received: List[AudioChangeEvent] = []

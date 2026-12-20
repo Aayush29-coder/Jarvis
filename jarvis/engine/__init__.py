@@ -68,10 +68,10 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
     "build_playwright_mcp_args": ("jarvis.engine.browser_mcp", "build_playwright_mcp_args"),
     "is_blocked_browser_tool": ("jarvis.engine.browser_mcp", "is_blocked_browser_tool"),
     "validate_navigation_url": ("jarvis.engine.browser_mcp", "validate_navigation_url"),
-    # uia_tools (Phase 2)
-    "UIA_SAFE_READ_TOOLS": ("jarvis.engine.uia_tools", "UIA_SAFE_READ_TOOLS"),
-    "UIA_TOOL_NAMES": ("jarvis.engine.uia_tools", "UIA_TOOL_NAMES"),
-    "build_uia_tool_map": ("jarvis.engine.uia_tools", "build_uia_tool_map"),
+    # uia (Phase 2 — Windows UI Automation adapter)
+    "UIA_SAFE_READ_TOOLS": ("jarvis.platform.windows.uia", "UIA_SAFE_READ_TOOLS"),
+    "UIA_TOOL_NAMES": ("jarvis.platform.windows.uia", "UIA_TOOL_NAMES"),
+    "build_uia_tool_map": ("jarvis.platform.windows.uia", "build_uia_tool_map"),
     # task_runner
     "DEFAULT_MAX_REPLANS": ("jarvis.engine.task_runner", "DEFAULT_MAX_REPLANS"),
     "PlanOutput": ("jarvis.engine.task_runner", "PlanOutput"),

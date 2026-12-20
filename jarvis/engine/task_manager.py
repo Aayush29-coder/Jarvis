@@ -682,7 +682,7 @@ class TaskManager:
         if self._notifier is not None:
             return self._notifier
         try:
-            from jarvis.desktop.notifier import get_windows_notifier
+            from jarvis.platform.windows.notifier import get_windows_notifier
 
             return get_windows_notifier()
         except Exception:

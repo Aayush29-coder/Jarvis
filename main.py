@@ -185,6 +185,15 @@ def _release_single_instance_mutex(handle: Optional[int]) -> None:
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
+    if any(arg in ("-h", "--help") for arg in sys.argv[1:]):
+        print(
+            "Usage: python main.py [--backend | --hud | --help]\n\n"
+            "Options:\n"
+            "  --backend   Run headless FastAPI/WebSocket backend server\n"
+            "  --hud       Launch the native desktop HUD window\n"
+            "  -h, --help  Show this help message and exit"
+        )
+        sys.exit(0)
 
 if sys.platform == "win32":
     try:
@@ -201,7 +210,7 @@ if sys.platform == "win32":
 
 if __name__ == "__main__" and "--hud" in sys.argv and "--backend" not in sys.argv:
     try:
-        from jarvis.desktop import hud
+        from apps.windows.shell import hud
         hud.main()
     except Exception:
         try:
@@ -494,7 +503,7 @@ class AudioSpeakerPlayer:
             self._hotswap_paused.clear()
 
     def _worker(self):
-        from jarvis.audio.device_watcher import is_audio_disconnect_error
+        from jarvis.voice.device_watcher import is_audio_disconnect_error
 
         with self._audio_lock:
             with self._stream_lock:
@@ -716,7 +725,7 @@ class JarvisCore:
         self.telemetry_ws_clients: Set[Any] = set()
         self.recent_logs: deque = deque(maxlen=150)
 
-        from jarvis.audio.device_watcher import AudioDeviceWatcher
+        from jarvis.voice.device_watcher import AudioDeviceWatcher
 
         self.audio_lock = threading.RLock()
         self.audio_device_watcher = AudioDeviceWatcher(
@@ -2537,7 +2546,7 @@ def get_hud_launch_cmd() -> List[str]:
     if getattr(sys, "frozen", False):
         return [sys.executable, "--hud"]
     from jarvis.core.paths import APP_DIR
-    return [sys.executable, str(APP_DIR / "jarvis" / "desktop" / "hud.py")]
+    return [sys.executable, str(APP_DIR / "apps" / "windows" / "shell" / "hud.py")]
 
 
 def build_uvicorn_config(app, host: str, port: int) -> uvicorn.Config:

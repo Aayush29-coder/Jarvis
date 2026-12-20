@@ -7,7 +7,7 @@ from typing import Any, Optional, Tuple
 import numpy as np
 import sounddevice as sd
 
-from jarvis.audio.device_watcher import is_audio_disconnect_error, reinitialize_sounddevice
+from jarvis.voice.device_watcher import is_audio_disconnect_error, reinitialize_sounddevice
 from jarvis.core.types import Priority
 from jarvis.voice.voice_offline import resolve_input_microphone
 

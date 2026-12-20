@@ -312,7 +312,7 @@ class OfflineSTT:
             self.model_size = model_size.strip()
 
         import sounddevice as sd
-        from jarvis.audio.device_watcher import is_audio_disconnect_error, reinitialize_sounddevice
+        from jarvis.voice.device_watcher import is_audio_disconnect_error, reinitialize_sounddevice
 
         block_sec = 0.1
         block_samples = int(sample_rate * block_sec)
@@ -535,7 +535,7 @@ class OfflineTTS:
         import time
         import traceback
         import sounddevice as sd
-        from jarvis.audio.device_watcher import is_audio_disconnect_error, reinitialize_sounddevice
+        from jarvis.voice.device_watcher import is_audio_disconnect_error, reinitialize_sounddevice
 
         with self._synth_lock:
             self._stop_event.clear()

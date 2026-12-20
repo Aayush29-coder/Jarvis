@@ -674,6 +674,74 @@ def build_uia_tool_map(
     }
 
 
+class WindowsUIAAdapter:
+    """Thin ``UIAutomationAdapter`` wrapping ``build_uia_tool_map()``."""
+
+    def __init__(self, *, desktop_factory: Optional[Callable[[], Any]] = None) -> None:
+        self._desktop_factory = desktop_factory
+        self._tools: Optional[Dict[str, Callable[..., Any]]] = None
+
+    def _get_tools(self) -> Dict[str, Callable[..., Any]]:
+        if self._tools is None:
+            self._tools = build_uia_tool_map(desktop_factory=self._desktop_factory)
+        return self._tools
+
+    def list_windows(self, max_windows: int = DEFAULT_MAX_WINDOWS) -> Dict[str, Any]:
+        return self._get_tools()["uia_list_windows"](max_windows=max_windows)
+
+    def inspect_window(
+        self,
+        title_re: str,
+        *,
+        max_depth: int = DEFAULT_MAX_UIA_DEPTH,
+        max_nodes: int = DEFAULT_MAX_UIA_NODES,
+    ) -> Dict[str, Any]:
+        return self._get_tools()["uia_inspect_window"](
+            title_re, max_depth=max_depth, max_nodes=max_nodes
+        )
+
+    def click_control(
+        self,
+        title_re: str,
+        *,
+        name: str = "",
+        auto_id: str = "",
+        control_type: str = "",
+    ) -> Dict[str, Any]:
+        return self._get_tools()["uia_click_control"](
+            title_re, name=name, auto_id=auto_id, control_type=control_type
+        )
+
+    def type_text(
+        self,
+        title_re: str,
+        text: str,
+        *,
+        name: str = "",
+        auto_id: str = "",
+        control_type: str = "",
+        clear_first: bool = False,
+    ) -> Dict[str, Any]:
+        return self._get_tools()["uia_type_text"](
+            title_re,
+            text,
+            name=name,
+            auto_id=auto_id,
+            control_type=control_type,
+            clear_first=clear_first,
+        )
+
+    def send_keys(self, title_re: str, keys: str) -> Dict[str, Any]:
+        return self._get_tools()["uia_send_keys"](title_re, keys)
+
+    def build_tool_map(
+        self,
+        *,
+        desktop_factory: Optional[Callable[[], Any]] = None,
+    ) -> Dict[str, Callable[..., Any]]:
+        return build_uia_tool_map(desktop_factory=desktop_factory or self._desktop_factory)
+
+
 __all__ = [
     "DEFAULT_UIA_TIMEOUT_S",
     "DEFAULT_MAX_WINDOWS",
@@ -684,5 +752,6 @@ __all__ = [
     "UIA_SAFE_READ_TOOLS",
     "UIA_MUTATION_TOOLS",
     "UIA_TOOL_NAMES",
+    "WindowsUIAAdapter",
     "build_uia_tool_map",
 ]

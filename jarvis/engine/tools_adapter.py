@@ -410,7 +410,7 @@ def build_default_tool_map(
         )
         tool_map.update(build_browser_tool_map(mgr))
     if enable_uia:
-        from jarvis.engine.uia_tools import build_uia_tool_map
+        from jarvis.platform.windows.uia import build_uia_tool_map
 
         tool_map.update(build_uia_tool_map(desktop_factory=uia_desktop_factory))
     if enable_vision:

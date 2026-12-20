@@ -11,6 +11,9 @@ Resolution logic
 BASE_DIR / RESOURCE_DIR / APP_DIR - Directory that holds bundled assets / models / ui / config:
            • If running as a PyInstaller frozen exe  → sys._MEIPASS
            • Otherwise                               → project root (walking up from jarvis/core/paths.py)
+UI_DIR   - Active UI static assets directory:
+           • Source mode                             → BASE_DIR / "apps" / "windows" / "ui"
+           • Frozen PyInstaller bundle               → BASE_DIR / "ui"
 DATA_DIR - Mutable runtime data (databases, logs, exports):
            • JARVIS_DATA_DIR env var if set
            • win32: %LOCALAPPDATA%\\Jarvis
@@ -54,6 +57,15 @@ def resolve_data_dir(
     return cur_home / ".local" / "share" / "jarvis"
 
 
+def resolve_ui_dir(base_dir: Optional[Path] = None) -> Path:
+    """Resolve the UI static assets directory for source and PyInstaller frozen layouts."""
+    root = BASE_DIR if base_dir is None else Path(base_dir)
+    win_ui = root / "apps" / "windows" / "ui"
+    if win_ui.exists():
+        return win_ui
+    return root / "ui"
+
+
 # ---------------------------------------------------------------------------
 # BASE_DIR / RESOURCE_DIR / APP_DIR – read-only bundled assets (ui, models, config, etc.)
 # ---------------------------------------------------------------------------
@@ -65,6 +77,7 @@ else:
 
 RESOURCE_DIR: Path = BASE_DIR
 APP_DIR: Path = RESOURCE_DIR
+UI_DIR: Path = resolve_ui_dir(APP_DIR)
 
 # ---------------------------------------------------------------------------
 # DATA_DIR – writable runtime data (db, logs, exports, json backups)
@@ -93,9 +106,11 @@ LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 __all__ = [
     "resolve_data_dir",
+    "resolve_ui_dir",
     "BASE_DIR",
     "RESOURCE_DIR",
     "APP_DIR",
+    "UI_DIR",
     "DATA_DIR",
     "DB_PATH",
     "CHROMA_DIR",

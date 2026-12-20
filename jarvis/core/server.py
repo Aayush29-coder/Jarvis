@@ -391,7 +391,7 @@ def create_app(jarvis) -> FastAPI:
             pass
         return False
 
-    _UI_DIR = paths.APP_DIR / "ui"
+    _UI_DIR = paths.resolve_ui_dir(paths.APP_DIR)
     _HUD_HTML_PATH = _UI_DIR / "hud.html"
     if _UI_DIR.exists():
         app.mount("/ui", StaticFiles(directory=str(_UI_DIR)), name="ui")

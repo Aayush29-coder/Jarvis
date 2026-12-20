@@ -171,8 +171,8 @@ def test_trusted_host_cors_and_security_headers(isolated_data_dir: Path) -> None
 
 
 def test_ui_csp_compliance_and_xss_hygiene() -> None:
-    hud_html = (_ROOT / "ui" / "hud.html").read_text(encoding="utf-8")
-    app_js = (_ROOT / "ui" / "app.js").read_text(encoding="utf-8")
+    hud_html = (_ROOT / "apps" / "windows" / "ui" / "hud.html").read_text(encoding="utf-8")
+    app_js = (_ROOT / "apps" / "windows" / "ui" / "app.js").read_text(encoding="utf-8")
 
     # No inline event handlers in hud.html (strict script-src 'self')
     assert not re.search(r"\son[a-z]+\s*=", hud_html, flags=re.IGNORECASE)
@@ -326,7 +326,7 @@ def test_prompt_injection_boundary_and_secret_redaction(isolated_data_dir: Path)
 
 
 def test_pyinstaller_spec_blocks_sensitive_files() -> None:
-    spec_text = (_ROOT / "packaging" / "jarvis.spec").read_text(encoding="utf-8")
+    spec_text = (_ROOT / "apps" / "windows" / "packaging" / "jarvis.spec").read_text(encoding="utf-8")
     m = re.search(
         r"(_SENSITIVE_BASENAMES\s*=.*?)(?=\na\.datas\s*=)",
         spec_text,
@@ -360,7 +360,7 @@ def test_prompt_safety_boundary_and_targeted_setup_stop() -> None:
         assert "never refuse a task" not in py_file.read_text(encoding="utf-8").lower()
     assert "respect user approval and safety checks" in main_text.lower()
 
-    setup_ps1 = (_ROOT / "scripts" / "setup_jarvis.ps1").read_text(encoding="utf-8")
+    setup_ps1 = (_ROOT / "apps" / "windows" / "scripts" / "setup_jarvis.ps1").read_text(encoding="utf-8")
     assert "Get-Process python" not in setup_ps1
     assert "Win32_Process" in setup_ps1
     assert "CommandLine" in setup_ps1

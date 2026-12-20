@@ -14,7 +14,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from jarvis.desktop.notifier import (
+from jarvis.platform.windows.notifier import (
     WindowsNotifier,
     _decode_toast_action_arg,
     _encode_toast_action_arg,

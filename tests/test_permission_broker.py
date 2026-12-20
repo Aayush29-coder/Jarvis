@@ -412,8 +412,8 @@ def test_websocket_approval_roundtrip_and_ui_elements(isolated_data_dir: Path) -
 
     # HUD static assets must render modal + approval WS hooks cleanly without violating CSP
     root = Path(__file__).resolve().parent.parent
-    hud_html = (root / "ui" / "hud.html").read_text(encoding="utf-8")
-    app_js = (root / "ui" / "app.js").read_text(encoding="utf-8")
+    hud_html = (root / "apps" / "windows" / "ui" / "hud.html").read_text(encoding="utf-8")
+    app_js = (root / "apps" / "windows" / "ui" / "app.js").read_text(encoding="utf-8")
     assert "approvalBackdrop" in hud_html
     assert "approvalApproveBtn" in hud_html
     assert "approvalDenyBtn" in hud_html
@@ -423,7 +423,7 @@ def test_websocket_approval_roundtrip_and_ui_elements(isolated_data_dir: Path) -
     assert "document.hasFocus" in app_js
 
     # HUD module must not steal foreground focus or force on_top=True
-    hud_py = (root / "jarvis" / "desktop" / "hud.py").read_text(encoding="utf-8")
+    hud_py = (root / "apps" / "windows" / "shell" / "hud.py").read_text(encoding="utf-8")
     assert "SetForegroundWindow" not in hud_py
 
 

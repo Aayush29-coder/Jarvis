@@ -14,13 +14,13 @@ from PIL import Image, ImageDraw
 import psutil
 import pystray
 
-BASE_DIR = Path(__file__).resolve().parents[2]
+BASE_DIR = Path(__file__).resolve().parents[3]
 if not getattr(sys, "frozen", False) and str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 MAIN_SCRIPT = BASE_DIR / "main.py"
-HUD_SCRIPT = BASE_DIR / "jarvis" / "desktop" / "hud.py"
-DOT_SCRIPT = BASE_DIR / "jarvis" / "desktop" / "status_dot.py"
+HUD_SCRIPT = BASE_DIR / "apps" / "windows" / "shell" / "hud.py"
+DOT_SCRIPT = BASE_DIR / "apps" / "windows" / "shell" / "status_dot.py"
 BOOT_LOG = BASE_DIR / "jarvis_boot.log"
 SERVER_URL = "http://127.0.0.1:8000"
 CREATE_NO_WINDOW = 0x08000000

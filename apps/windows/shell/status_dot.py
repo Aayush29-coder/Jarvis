@@ -7,7 +7,7 @@ import time
 import tkinter as tk
 import urllib.request
 
-BASE_DIR = Path(__file__).resolve().parents[2]
+BASE_DIR = Path(__file__).resolve().parents[3]
 SERVER_URL = "http://127.0.0.1:8000"
 
 if sys.stdout is None or sys.stderr is None:

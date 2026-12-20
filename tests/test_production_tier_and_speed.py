@@ -589,8 +589,8 @@ def test_warm_mcp_pool_idle_teardown_and_api_hud_contracts(
         assert detail["task"]["estimated_cost_usd"] == pytest.approx(0.0025)
         assert detail["task"]["usage"]["input_tokens"] == 500
 
-        hud_html = (paths.APP_DIR / "ui" / "hud.html").read_text(encoding="utf-8")
-        hud_js = (paths.APP_DIR / "ui" / "app.js").read_text(encoding="utf-8")
+        hud_html = (paths.resolve_ui_dir(paths.APP_DIR) / "hud.html").read_text(encoding="utf-8")
+        hud_js = (paths.resolve_ui_dir(paths.APP_DIR) / "app.js").read_text(encoding="utf-8")
         for elem_id in ("setApiTier", "setBrowserProfileMode", "openJarvisBrowserBtn", "activeTaskUsageBadge"):
             assert f'id="{elem_id}"' in hud_html
         assert "Open Jarvis Browser (Sign In)" in hud_html
